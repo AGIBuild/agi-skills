@@ -1,0 +1,7 @@
+interface:
+  display_name: "Codex Local Model"
+  short_description: "Connect any local LLM engine to Codex and ChatGPT Desktop"
+  default_prompt: "Use $codex-local-model to detect my running local LLM engine, configure Codex and ChatGPT Desktop, and verify it works."
+
+policy:
+  allow_implicit_invocation: true
