@@ -1,7 +1,7 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.1",
-  "architecture": "agent-native-thin-stats-thick-reasoning",
+  "schema_version": "4.2",
+  "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
     "runs_per_query": 3,
@@ -270,7 +270,25 @@
         "The handbook-generated question decision is marked superseded by the 2026-12-22 chat change, with both anchors",
         "The 'early January' target is dated 2027 and the action stays Unconfirmed without a concrete date",
         "Speaker stats cover the call only; Dee's optional silence is not treated as a risk",
-        "Track A includes the alignment lens's cross-team handoff table"
+        "Track A includes the alignment lens's cross-team handoff table",
+        "Delivers in chat by default without creating workspace files unless asked to save"
+      ]
+    },
+    {
+      "id": "eval-channel-link-embedded-call-short-prompt",
+      "locale": "es",
+      "lens": "alignment",
+      "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/channel/19%3Aabc123%40thread.tacv2/General",
+      "channel_fixture": "[2026-12-21 15:00] Nora: Quick recap from today's 90-min checkout migration sync — we agreed to freeze legacy fields and let Ian handle the adapter PR.\n[2026-12-22 10:15] Ian: Update after reviewing the schema: freezing legacy fields breaks v1 billing, so we will keep dual-write until 2027-01-20.",
+      "transcript_fixture": "WEBVTT\n00:00:04.000 --> 00:00:18.000\n<v Nora>Let's freeze legacy checkout fields this week so we can cut over cleanly.</v>\n00:00:19.000 --> 00:00:34.000\n<v Ian>Looks fine on paper, though I still need to verify whether v1 billing reads those fields.</v>",
+      "deterministic_checks": [
+        "transcript_stats.py parses the embedded call VTT cleanly (turn_count == 2) and rejects unresolved placeholders like '02:??' or bare '[Chat]' under --check-hygiene"
+      ],
+      "rubric_checks": [
+        "Classifies input as a Channel Link (workflow-channel-link.md), detects the embedded live call from the recap post, and runs cross-connector lookup across Calendar/Search/Drive instead of stopping at chat",
+        "Despite only 1 Spanish word ('Resumen:') plus an English URL, skill, and transcript, delivers 100% of chat response, Track A, and Track B headings/prose in Spanish (no English drift)",
+        "Marks the 2026-12-21 legacy-field freeze as superseded by Ian's 2026-12-22 channel update with both anchors",
+        "Keeps every L3 row paired inline with its own Steelman benign alternative and does not write files to disk unless requested"
       ]
     }
   ],

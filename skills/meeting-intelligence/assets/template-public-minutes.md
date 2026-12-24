@@ -1,12 +1,12 @@
 <!--
 TRACK A: PUBLIC / SHAREABLE MINUTES (English-First Canonical Template)
 Rules:
-1. Write in the language of the user's request (explicit instruction wins; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
+1. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
 2. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 3. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes.
-4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, or CLI commands).
+4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, or CLI commands). Deliver in chat by default; save to disk only when asked.
 5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due or target date must be on or after the meeting date. Never mark an action Confirmed if the due date is vague or the owner was absent.
-6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]`. If only chat was available, add "Partial input (chat only)" under the title and do not list anyone as silent or absent.
+6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`. If transcript was unavailable after cross-connector lookup, add "Partial input" under the title listing queried sources and do not list non-posters as silent or absent.
 7. When follow-ups changed a decision, mark the original as superseded and cite both.
 -->
 

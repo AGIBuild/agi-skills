@@ -1,0 +1,41 @@
+# Workflow D: Dual-Track Synthesis, Audit & Delivery
+
+Use this workflow after completing one of the Intake Workflows (A, B, or C).
+
+## 1. Lock Output Language First
+
+- Write the **entire response** (executive summary, Track A, Track B, every heading, table header, confidence rating, and action status) in the locked **Target Output Language** determined in Step 0 of `SKILL.md`.
+- **Anti-Drift Rule**: Do NOT switch to English just because this skill, the templates, tool outputs, or the meeting transcript are in English. If the user wrote even 1–2 non-English prompt words (e.g., a single verb asking to summarize), keep 100% of prose and headings in that language.
+- Preserve short verbatim quotes inside evidence anchors in their original language (add a brief gloss in parentheses when different from the output language). Mark obvious ASR typos transparently (e.g., `"right [write] explicitly"`).
+
+## 2. Mandatory Dual-Track Structure (No Ad-Hoc Collapse)
+
+Even under `Partial input` or async chat threads, preserve the complete analytical skeleton — never collapse Track B into vague bullet summaries:
+
+### Track A — Shareable Public Minutes
+- **Header**: Date (scheduled vs. actual duration if known), Participants (Spoke), Required Silent/Absent, Optional/CC Did Not Speak, Meeting Type, Core Objective & Status. If transcript was unavailable after cross-connector lookup, include a 1-line `Partial input` note listing queried sources.
+- **Executive Summary**: 3–5 strictly factual bullets.
+- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors.
+- **Topic Breakdown**: Continuous chronological coverage from start to finish — never silently drop a middle block of turns/messages.
+- **Action Items**: `ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref`.
+  - `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**.
+  - Anything missing any of these (absent assignee, multiple owners, vague/unanchored timeline) MUST be `Unconfirmed`. Resolve year rollover explicitly for Nov–Jan meetings.
+- **Risks, Dependencies & Open Questions** + **Active Lens Track A Additions** (e.g., Cross-Team Handoff Table for Alignment Lens; Approved/Deferred Scope & Rollback Owners for Review Lens).
+
+### Track B — Private Eyes-Only Intelligence Brief
+- **Core Goal Audit**: Stated agenda vs. real underlying stakes, alignment vs. pseudo-alignment, and elephant in the room. Add a concise **User POV Check** (consistent second person) if the user had low/zero airtime or supplied rough `[User Note]` priorities.
+- **Conversation Dynamics Snapshot**: Exact numbers from `transcript_stats.py` (never replace with `—`, never estimate from memory). For chat-only runs, label explicitly as **Async Chat Activity**. Note verified tension hotspots (after reading the turns) and required-attendee silence only (never escalate optional/CC silence).
+- **Topic × Speaker Stance & Intent Matrix**: Every L3 row MUST include its own inline 4-tuple: **Inference + Locatable Verbatim Anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`) + Calibrated Confidence + Genuine Benign Alternative (Steelman)**. Never pool generic benign alternatives at the bottom of the brief.
+- **Pseudo-Commitments & Hidden Blockers**: Audit unclosed promises, absent-assignee traps, and handoff fragilities without duplicating Track A's neutral tables.
+- **Active Lens Track B Additions** (e.g., Incentive & Friction Map / Authority Audit / Buying Committee & MEDDIC).
+- **Prioritized L4 Verification Probes**: Target **other stakeholders** (self-reflection stays in User POV Check), each with Timing, Goal, low-friction phrasing in the target language, and Watch For signal.
+- **Cross-Meeting / Follow-Up Delta (Optional — always last section)** so section numbers stay contiguous when omitted.
+
+## 3. Delivery Mode (Chat-First Default)
+
+- **Default (No Disk Write)**: Deliver both tracks directly in chat under clearly separated Track A and Track B headers, preceded by a brief executive summary. Do **NOT** create files on disk unless the user explicitly asks to save/export files.
+- **When File Saving Is Requested** (or during a correction turn updating previously saved files):
+  - Write two distinct files in the user's workspace: `<meeting-slug>-minutes-public.md` and `<meeting-slug>-intel-private.md`.
+  - Run `<skill_dir>/scripts/transcript_stats.py --check-hygiene <public_file> <private_file>` and fix any exit-code-`2` issue before finishing.
+  - Delete `<run_dir>` after checks pass.
+- **Cross-Language Forwarding Note**: If Track A's output language differs from the meeting's spoken language, add one brief closing line offering a meeting-language version of Track A before forwarding.
