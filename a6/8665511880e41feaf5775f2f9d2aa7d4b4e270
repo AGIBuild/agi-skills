@@ -1,0 +1,21 @@
+skills/meeting-intelligence/scripts/transcript_stats.py
+  s_568fa976937dc0::t_2bfe88e32ae223 67
+skills/meeting-intelligence/assets/eval-suite.json
+  s_568fa976937dc0::t_0fcb15f0a5ad41 242,244,251,253
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a68665511880e41feaf5775f2f9d2aa7d4b4e270",
+  "prompts": {},
+  "sessions": {
+    "s_568fa976937dc0": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "de82c375-1e57-4232-af7d-414cfe9c7aa1",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
