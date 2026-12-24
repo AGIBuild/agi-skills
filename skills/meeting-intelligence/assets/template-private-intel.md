@@ -2,12 +2,12 @@
 TRACK B: PRIVATE / EYES-ONLY INTELLIGENCE BRIEF (English-First Canonical Template)
 Rules:
 1. NEVER distribute raw Track B to general attendees.
-1. Write in the language of the user's request (explicit instruction wins; fall back to the transcript's dominant language only for a bare command). Localize headings/labels naturally (never emit bilingual slash headers). Keep verbatim quotes in their original language and mark obvious ASR typos like "right [write] ...".
-3. Every L3 subtext/latent-intent claim MUST include: Evidence Anchor ([T# 00:00] or [Chat YYYY-MM-DD HH:MM] + short quote; never a bare [Chat]) + Confidence (High/Medium/Low) + Benign Alternative (Steelman).
-4. NEVER mention internal helper scripts, filenames, CLI commands, temp JSON files, or transcript preprocessing/repair steps anywhere in the rendered file.
-5. Paste ALL computed speaker stats numbers (`Turns (Substantive)`, `Talk Share`, `Longest Monologue`); never replace real metrics with '—'.
+2. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command). Localize headings/labels naturally (never emit bilingual slash headers). Keep verbatim quotes in their original language and mark obvious ASR typos like "right [write] ...".
+3. Every L3 subtext/latent-intent claim MUST include inline: Evidence Anchor ([T# 00:00] or [Chat YYYY-MM-DD HH:MM] + short quote; never a bare [Chat] or '??') + Confidence (High/Medium/Low) + Benign Alternative (Steelman). Never dump generic benign alternatives at the bottom.
+4. NEVER mention internal helper scripts, filenames, CLI commands, temp JSON files, or transcript preprocessing/repair steps anywhere in the rendered output.
+5. Paste ALL computed speaker stats numbers (`Turns (Substantive)`, `Talk Share`, `Longest Monologue`); never replace real metrics with '—'. For chat-only runs, label explicitly as Async Chat Activity.
 6. Do NOT duplicate Track A's neutral handoff/action tables — only audit hidden risks, unconfirmed assumptions, and strategic gaps.
-7. L4 probes target other people; questions the user must answer for themself belong in "User POV Check". Keep section numbers sequential if an optional section is omitted.
+7. L4 probes target other people; questions the user must answer for themself belong in "User POV Check". Keep section numbers sequential if an optional section is omitted. Deliver in chat by default; save to disk only when asked.
 -->
 
 # [Meeting Title] — Private Intelligence & Subtext Brief

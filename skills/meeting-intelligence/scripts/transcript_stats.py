@@ -61,6 +61,7 @@ HYGIENE_FORBIDDEN_RE = re.compile(
     r"(?:transcript_stats\.py|parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/transcript_stats|/tmp/mi-[A-Za-z0-9_./-]*)",
     re.IGNORECASE,
 )
+UNRESOLVED_ANCHOR_RE = re.compile(r"(?:\b\d{1,2}:\?\?|\b\?\?:\d{2}|\[T#(?:\s|\b|\])|\[Chat\])")
 NUMBERED_HEADING_RE = re.compile(r"^##\s+(\d+)[.\u3001\uff0e]")
 ESCAPED_VTT_RE = re.compile(r'WEBVTT(?=[^\n"]{0,80}?\\[rn])')
 
@@ -562,11 +563,14 @@ def run_hygiene_check(paths: list[str]) -> int:
                 issues.append({"file": raw_p, "line": ln_no, "code": "INTERNAL_TOOLING_LEAKAGE", "matched": m.group(0), "message": f"Internal script/temp path '{m.group(0)}' leaked at line {ln_no}."})
             if line.lstrip().startswith("```"):
                 in_fence = not in_fence
-            elif not in_fence and (h := NUMBERED_HEADING_RE.match(line)):
-                num = int(h.group(1))
-                if last_num is not None and num != last_num + 1:
-                    issues.append({"file": raw_p, "line": ln_no, "code": "BROKEN_SECTION_NUMBERING", "message": f"Section {num} follows section {last_num} at line {ln_no}; renumber sequentially."})
-                last_num = num
+            elif not in_fence:
+                for m in UNRESOLVED_ANCHOR_RE.finditer(line):
+                    issues.append({"file": raw_p, "line": ln_no, "code": "UNRESOLVED_ANCHOR", "matched": m.group(0), "message": f"Unresolved or bare anchor '{m.group(0)}' at line {ln_no}; replace with a concrete [T# 00:00] or [Chat YYYY-MM-DD HH:MM]."})
+                if h := NUMBERED_HEADING_RE.match(line):
+                    num = int(h.group(1))
+                    if last_num is not None and num != last_num + 1:
+                        issues.append({"file": raw_p, "line": ln_no, "code": "BROKEN_SECTION_NUMBERING", "message": f"Section {num} follows section {last_num} at line {ln_no}; renumber sequentially."})
+                    last_num = num
     passed = len(issues) == 0
     print(json.dumps({"passed": passed, "issue_count": len(issues), "issues": issues}, ensure_ascii=False, indent=2))
     print(f"Hygiene check {'PASSED' if passed else 'FAILED'}: {len(issues)} issue(s).", file=sys.stderr)
