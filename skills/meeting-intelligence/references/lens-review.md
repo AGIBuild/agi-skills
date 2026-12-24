@@ -1,15 +1,15 @@
-# Lens: Product / Technical / Architecture Review（产品/技术评审会）
+# Lens: Product / Technical / Architecture Review
 
-**True Core Goal**: De-risk a concrete design/PRD before engineering investment; surface fatal edge cases, non-functional trade-offs, and ownership gaps early.
+**True Core Goal**: De-risk a concrete design or PRD before engineering investment; surface fatal edge cases, non-functional trade-offs, and ownership gaps early.
 
 ## High-Value Signals to Hunt
 
-1. **Rubber-Stamp Approval（走过场式通过）**: Fast "LGTM / 没问题" without anyone questioning failure modes, migration, rollback, performance, or edge cases. Often masks lack of pre-read rather than genuine endorsement.
-2. **Unowned Tech Debt / Operational Orphan（运维与边界孤儿）**: Everyone agrees "we need monitoring / data backfill / alert handling / security review," yet no one claims ownership.
-3. **Hidden Scope Creep（暗度陈仓式加需求）**: Phrases like "顺手把 X 也支持一下 / while we're in there, could we also..." that silently double complexity without adjusting estimates.
-4. **Silent Dissent from Implementers（执行侧沉默异议）**: Product/Architect dominates talk time (`talk_share_pct > 50%`), while senior engineers who must build and maintain it speak `<10%` or appear in `chunk_silent_speakers` / `disengagement_alerts`.
-5. **Premature Solutioning vs. Unvalidated Problem（跳过问题定方案）**: Heavy debate over implementation details when the underlying user problem, metric, or acceptance criteria was never agreed upon.
-6. **Soft Risk Minimization（风险淡化）**: "大概率不会发生 / edge case only / we can patch it later" without quantifying blast radius or rollback cost.
+1. **Rubber-Stamp Approval**: Fast "LGTM / looks good" without anyone questioning failure modes, migration, rollback, performance, or edge cases. Often masks lack of pre-read rather than genuine endorsement.
+2. **Unowned Tech Debt / Operational Orphan**: Everyone agrees "we need monitoring / data backfill / alert handling / security review," yet no one claims ownership.
+3. **Hidden Scope Creep**: Phrases like "while we're in there, could we also support X?" that silently double complexity without adjusting estimates.
+4. **Silent Dissent from Implementers**: Product or Architect dominates talk time (`talk_share_pct > 50%`), while senior engineers who must build and maintain the system speak `<10%` or appear in `chunk_silent_speakers` / `disengagement_alerts`.
+5. **Premature Solutioning vs. Unvalidated Problem**: Heavy debate over implementation details when the underlying user problem, metric, or acceptance criteria was never agreed upon.
+6. **Soft Risk Minimization**: "Edge case only / unlikely to happen / we can patch it later" without quantifying blast radius or rollback cost.
 
 ## Lens-Specific Output Additions
 
