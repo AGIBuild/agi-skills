@@ -1,6 +1,6 @@
 # Cross-Meeting Memory & Delta Analysis Protocol
 
-Load this reference whenever the user supplies **prior meeting minutes, a previous Action tracker, or historical project context** alongside the current transcript.
+Load this reference when the user supplies **prior meeting minutes, a previous Action tracker, or historical project context**, or when a live meeting is followed by **async chat or follow-up updates** (Section 3).
 
 ## 1. Four Mandatory Delta Checks
 
@@ -37,3 +37,12 @@ Log any quiet changes to target dates, deliverables, or acceptance criteria comp
   1. Commitment Fulfillment Table (highlighting silently dropped & repeatedly slipped items)
   2. Stance Drift & Spinning Topics Watchlist (with before/after quotes and L4 probes)
   3. Concrete recommendation on whether to change the meeting cadence, invite a missing decision-maker, or force an explicit written trade-off.
+
+## 3. Live Meeting + Async Follow-Up Reconciliation
+
+Apply when a call is followed by recaps, chat threads, or execution updates (no prior minutes needed):
+
+1. **Separate the dynamics.** Speaker stats describe the call only. Describe follow-up activity separately; silence in chat never makes a call participant "silent" or "disengaged".
+2. **Build one timeline:** call → written recap → follow-up/execution, each entry with its date.
+3. **Anchor on the latest state.** For every decision and action from the call, state whether it still holds, was **superseded** (cite both the original and the replacing message), was completed, or is still open. Track A lists superseded decisions as such, never as current.
+4. **Flag overrides that bypassed the call's participants** in Track B (e.g., a design changed in chat without the person who raised the original concern), with the usual L3 4-tuple.

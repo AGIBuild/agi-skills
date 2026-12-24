@@ -1,18 +1,21 @@
 <!--
 TRACK A: PUBLIC / SHAREABLE MINUTES (English-First Canonical Template)
 Rules:
-1. Write in the transcript's dominant source language unless the user explicitly requested another language; localize headings/labels naturally into that language (never emit bilingual slash headers).
+1. Write in the language of the user's request (explicit instruction wins; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
 2. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 3. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes.
 4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, or CLI commands).
-5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Never mark an action Confirmed if the due date is vague or the owner was absent.
+5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due or target date must be on or after the meeting date. Never mark an action Confirmed if the due date is vague or the owner was absent.
+6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]`. If only chat was available, add "Partial input (chat only)" under the title and do not list anyone as silent or absent.
+7. When follow-ups changed a decision, mark the original as superseded and cite both.
 -->
 
 # [Meeting Title] — Meeting Minutes
 
 - **Date**: [YYYY-MM-DD HH:MM (TZ); note scheduled vs. actual duration if known]
 - **Participants (Spoke)**: [Confirmed speakers]
-- **Invited — Silent or Absent**: [Names from calendar/roster, or None]
+- **Invited — Silent or Absent**: [Required attendees from calendar/roster, or None]
+- **Optional / CC — Did Not Speak**: [Names, or omit this line]
 - **Meeting Type**: [e.g. Technical Review / Cross-Functional Alignment / Client Commercial]
 - **Core Objective**: [1 sentence stating what this meeting aimed to decide or align]
 - **Objective Status**: [Achieved / Partially Achieved / Deferred] — [1-sentence factual reason]
@@ -46,7 +49,7 @@ Rules:
 | ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | A1 | [Concrete action] | [Single named attending owner] | [Observable output] | [YYYY-MM-DD] | [None or Team/Person] | Confirmed | `[T# 00:00]` |
-| A2 | [Action lacking hard date or assigned to absent person] | [Named or TBD] | [Expected output] | [TBD] | [...] | Unconfirmed | `[T# 00:00]` or `[Chat]` |
+| A2 | [Action lacking hard date or assigned to absent person] | [Named or TBD] | [Expected output] | [TBD] | [...] | Unconfirmed | `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` |
 
 *(If none, state explicitly: "No new action items.")*
 
