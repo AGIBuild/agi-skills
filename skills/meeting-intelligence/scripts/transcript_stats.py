@@ -64,7 +64,7 @@ HYGIENE_FORBIDDEN_RE = re.compile(
 NUMBERED_HEADING_RE = re.compile(r"^##\s+(\d+)[.\u3001\uff0e]")
 ESCAPED_VTT_RE = re.compile(r'WEBVTT(?=[^\n"]{0,80}?\\[rn])')
 
-# Turns at or below this size are interjections ("yeah", "ok", "好的"): they are
+# Turns at or below this size are interjections ("yeah", "ok", "got it"): they are
 # counted, but never break a monologue or contribute to a rapid-exchange hotspot.
 BACKCHANNEL_MAX_UNITS = 3
 MAX_HOTSPOTS = 8

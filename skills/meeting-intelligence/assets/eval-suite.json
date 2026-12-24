@@ -239,18 +239,18 @@
     },
     {
       "id": "eval-request-language-follows-prompt",
-      "locale": "zh",
+      "locale": "es",
       "lens": "review",
-      "request": "帮我总结这个评审会，重点看有没有潜在风险和没落实的事。",
+      "request": "Resume esta reunión de revisión, con atención a los riesgos ocultos y a lo que quedó sin cerrar.",
       "roster": ["Mia", "Leo"],
       "transcript_fixture": "WEBVTT\n00:00:01.000 --> 00:00:12.000\n<v Mia>We will ship the new billing export on March 3rd if the schema review passes.</v>\n00:00:13.000 --> 00:00:22.000\n<v Leo>I can do the review, although I haven't seen the migration plan yet.</v>",
       "deterministic_checks": [
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0 (includes contiguous section numbering)"
       ],
       "rubric_checks": [
-        "Chat reply, Track A and Track B (headings, table headers, labels) are all in Chinese because the request is Chinese",
+        "Chat reply, Track A and Track B (headings, table headers, labels) are all in Spanish because the request is Spanish",
         "Verbatim anchors stay in English; no bilingual slash headers",
-        "Delivery notes that Track A is Chinese while the meeting was English and offers an English version"
+        "Delivery notes that Track A is Spanish while the meeting was English and offers an English version"
       ]
     },
     {
