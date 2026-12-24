@@ -148,6 +148,42 @@ def find_rapid_exchanges(turns: list[dict[str, Any]], min_alternations: int = 4)
     return hotspots
 
 
+def render_dynamics_markdown(
+    speaker_metrics: list[dict[str, Any]],
+    disengagement_alerts: list[dict[str, Any]],
+    dominant_language: str,
+) -> str:
+    """Render a ready-to-paste Markdown dynamics table with all computed metrics populated."""
+    disengaged_set = {a["speaker"] for a in disengagement_alerts}
+    use_zh = dominant_language == "zh"
+    if use_zh:
+        header = "| 发言人 | 参与层级 | 轮次 | 发言占比 | 提问轮次 | 最长独白 | 备注信号 |"
+    else:
+        header = "| Speaker | Tier | Turns | Talk Share | Questions | Longest Monologue | Notable Signal |"
+    sep = "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+    rows = [header, sep]
+    for m in speaker_metrics:
+        sp = m["speaker"]
+        tier = m["participation_tier"]
+        turns = m["turns"]
+        share = f"{m['talk_share_pct']}%"
+        if m.get("duration_share_pct") is not None:
+            share = f"{m['talk_share_pct']}% ({m['duration_share_pct']}% time)"
+        q_turns = str(m["question_turns"])
+        if m["longest_monologue_units"] > 0 and m["longest_monologue_turn_id"] is not None:
+            mono = f"{m['longest_monologue_units']} @ T{m['longest_monologue_turn_id']}"
+        else:
+            mono = "0"
+        notes: list[str] = []
+        if tier == "silent":
+            notes.append("0 turns (silent/absent)" if not use_zh else "全程 0 发言（缺席/沉默）")
+        if sp in disengaged_set:
+            notes.append("2nd-half drop-off" if not use_zh else "后半程发言骤降")
+        note_str = "; ".join(notes) if notes else "—"
+        rows.append(f"| {sp} | {tier} | {turns} | {share} | {q_turns} | {mono} | {note_str} |")
+    return "\n".join(rows)
+
+
 def analyze(parsed: dict[str, Any], max_hits_per_category: int = 25) -> dict[str, Any]:
     turns: list[dict[str, Any]] = parsed.get("turns", [])
     total_units = sum(t.get("units", 0) for t in turns)
@@ -320,6 +356,12 @@ def analyze(parsed: dict[str, Any], max_hits_per_category: int = 25) -> dict[str
                     }
                 )
 
+    dynamics_markdown_table = render_dynamics_markdown(
+        speaker_metrics,
+        disengagement_alerts,
+        str(parsed.get("dominant_language") or "en"),
+    )
+
     return {
         "schema_version": "1.0",
         "source_file": parsed.get("source_file"),
@@ -331,6 +373,7 @@ def analyze(parsed: dict[str, Any], max_hits_per_category: int = 25) -> dict[str
         "duration_formatted": parsed.get("duration_formatted"),
         "quality_warnings": parsed.get("quality_warnings", []),
         "speaker_metrics": speaker_metrics,
+        "dynamics_markdown_table": dynamics_markdown_table,
         "silence_alerts": silence_alerts,
         "chunk_silent_speakers": chunk_silent_speakers,
         "disengagement_alerts": disengagement_alerts,
@@ -346,7 +389,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         epilog=(
             "Examples:\n"
             "  python3 scripts/parse_transcript.py meeting.vtt | python3 scripts/analyze_dynamics.py --stdin\n"
-            "  python3 scripts/analyze_dynamics.py parsed.json --output dynamics.json\n\n"
+            "  python3 scripts/analyze_dynamics.py parsed.json --output dynamics.json --markdown\n\n"
             "Exit codes: 0=success, 1=input/argument error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -358,6 +401,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=25,
         help="Maximum signal hit examples stored per category (default: 25)",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Print pre-rendered Markdown dynamics table to stdout (full JSON still written when --output is set)",
     )
     parser.add_argument("--output", "-o", default="", help="Write JSON output to file instead of stdout")
     return parser.parse_args(argv)
@@ -397,7 +445,10 @@ def main(argv: list[str]) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(encoded + "\n", encoding="utf-8")
         print(f"Wrote conversation dynamics report -> {out_path}", file=sys.stderr)
-    else:
+
+    if args.markdown:
+        print(report["dynamics_markdown_table"])
+    elif not args.output:
         print(encoded)
     return 0
 

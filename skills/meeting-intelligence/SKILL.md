@@ -11,13 +11,14 @@ Turn raw meeting transcripts (plus optional personal notes and prior minutes) in
 
 ## Required Invariants
 
-Enforce these five invariants on every run:
+Enforce these six invariants on every run:
 
-1. **Dual-Track Audience Isolation (Zero Leakage):** Always separate **Track A (Public / Shareable Minutes)** from **Track B (Private / Eyes-Only Intelligence Brief)**. Track A must contain **zero** subtext speculation, office-politics language, confidence ratings, or verification scripts so it can be pasted straight into team channels or client emails.
-2. **Evidence-Grounded Subtext Only (Anti-Hallucination):** Never do baseless mind-reading. Every L3 latent-intent / subtext claim in Track B must include all four elements: **inference + verbatim anchor (`[T#]` / timestamp + short original quote) + confidence (`High`/`Medium`/`Low` or `高`/`中`/`低`) + benign alternative (Steelman check)**.
-3. **Deterministic Dynamics Before Qualitative Inference:** Run `scripts/parse_transcript.py` and `scripts/analyze_dynamics.py` (Python 3 stdlib only, zero external packages) to compute speaker talk ratios, monologues, question rates, silence alerts, and signal phrase hits. Never eyeball or fabricate percentages.
-4. **Source-Language Default + Original-Language Anchors:** Write both tracks in the transcript's dominant source language (`dominant_language` from `parse_transcript.py`) unless the user explicitly specifies another output language. Always preserve short verbatim quotes in their original language so pragmatic nuance is not lost in translation.
-5. **Anti-Fluff Action Discipline & Safe Storage:** A confirmed Action requires a single named Owner + observable Deliverable + concrete Due Date. Classify anything missing these elements as an **Unconfirmed Action / Pseudo-Commitment** — never invent fake dates. Never write generated minutes or temp JSON inside this skill's directory; save output files only in the user's workspace or requested target path.
+1. **Dual-Track Audience Isolation (Zero Leakage):** Always separate **Track A (Public / Shareable Minutes)** from **Track B (Private / Eyes-Only Intelligence Brief)**. Track A must contain **zero** subtext speculation, office-politics language, confidence ratings, or verification probes so it can be pasted straight into team channels or client emails.
+2. **Evidence-Grounded Subtext Only (Anti-Hallucination):** Never do baseless mind-reading. Every L3 latent-intent / subtext claim in Track B must include all four elements: **inference + verbatim anchor (`[T# 00:00]` or `[Chat]` + short original quote) + confidence (`High`/`Medium`/`Low` or `高`/`中`/`低`) + benign alternative (Steelman check)**.
+3. **Deterministic Dynamics Before Qualitative Inference:** Run `parse_transcript.py` and `analyze_dynamics.py` (Python 3 stdlib only, zero external packages) to compute speaker talk ratios, monologues, question rates, silence alerts, and signal phrase hits. Never eyeball percentages or leave computed columns as `—`.
+4. **Source-Language Default + Original-Language Anchors:** Write both tracks in the transcript's dominant source language (`dominant_language`) unless the user explicitly specifies another output language. Preserve short verbatim quotes in their original language, and annotate obvious ASR typos transparently (e.g., `「right [write] explicitly」`).
+5. **Anti-Fluff Action Discipline & Safe Storage:** A `Confirmed` Action requires a **single named attending Owner + observable Deliverable + concrete `YYYY-MM-DD` Due Date**. Classify anything missing these elements — including tasks assigned to **absent** invitees or vague dates (`起 / 方向 / early next year / TBD`) — as **Unconfirmed / 待确认**. Never write outputs or temp files inside this skill's directory.
+6. **Output Hygiene (Zero Internal Script/Tooling Mentions):** Final output files (both Track A and Track B) are human-facing deliverables. **NEVER** mention internal helper script names (`parse_transcript.py`, `analyze_dynamics.py`, `validate_output.py`), `scripts/`, temp JSON files, CLI commands, or transcript preprocessing/repair steps anywhere inside the generated Markdown files.
 
 ## Workflow
 
@@ -27,17 +28,20 @@ Stay in the user's current working directory so relative `<transcript_path>` arg
 
 Identify what the user supplied:
 - **Primary input**: Transcript file (`.vtt`, `.srt`, `.txt`, `.md`) or pasted transcript text.
-- **Optional Granola-style anchors**: User's rough in-meeting notes or specific questions (treat these as highest-priority focus items in Track B).
-- **Optional User POV**: User's role and goal in the meeting (tailors Track B's L4 strategy).
+- **Optional Multi-Source Inputs** (attribute cleanly using explicit source tags):
+  - **Calendar invite metadata** (`[Calendar]`): scheduled duration (to detect overruns) and invited roster (to detect silent/absent stakeholders).
+  - **Meeting / post-meeting chat messages** (`[Chat]`): Teams/Zoom/Feishu chat links, `@mentions`, or follow-up threads.
+  - **Granola-style personal notes** (`[User Note]`): user's rough in-meeting notes or questions (highest-priority focus items in Track B).
+- **Optional User POV**: User's role and goal in the meeting (tailors Track B's L4 strategy and User POV Check).
 - **Optional Cross-Meeting Context**: Prior minutes or open action tracker (triggers Step 3 delta reference).
-- **Optional Roster / Alias Map**: Expected attendees list (for silence detection) or speaker renames (`Speaker 1` → `Alice`).
+- **Optional Alias Map**: Speaker renames (`Speaker 1` → `Alice`).
 - **Requested Scope**: Default to **both Track A + Track B**. If the user explicitly requests only Public Minutes (Track A), skip Track B references and template.
 
 > **Boundary check**: If the user provides only raw audio/video (`.mp3`, `.wav`, `.mp4`, `.m4a`) with no transcript, do not pretend to listen to it. Ask them to transcribe it first (or invoke an available local transcription tool) and then feed the resulting transcript into this workflow.
 
 ### Step 2: Parse Transcript & Compute Deterministic Dynamics
 
-Run both scripts to normalize the transcript (VTT/SRT consecutive caption cues are auto-merged; pass `--no-merge` to disable) and extract objective metrics without flooding stdout:
+Run both scripts to normalize the transcript (Teams/Zoom VTT cues without blank lines and consecutive caption cues are handled automatically; pass `--no-merge` to disable merging) and generate both JSON metrics and a ready-to-paste Markdown dynamics table:
 
 ```bash
 python3 "<skill_dir>/scripts/parse_transcript.py" "<transcript_path>" \
@@ -46,13 +50,14 @@ python3 "<skill_dir>/scripts/parse_transcript.py" "<transcript_path>" \
   --summary-only
 
 python3 "<skill_dir>/scripts/analyze_dynamics.py" "/tmp/mi-parsed.json" \
-  --output "/tmp/mi-dynamics.json"
+  --output "/tmp/mi-dynamics.json" \
+  --markdown
 ```
 
-For pasted transcript text, pass `--stdin` instead of `<transcript_path>`. Inspect the compact summary and `mi-dynamics.json`:
+For pasted transcript text, pass `--stdin` instead of `<transcript_path>`. Inspect the compact summary, the printed dynamics table, and `/tmp/mi-dynamics.json`:
 - `dominant_language`, `has_speaker_labels`, `has_timestamps`, and `quality_warnings`
 - `recommended_map_reduce` and `chunks` (for 2+ hour meetings, pull one chunk at a time with `python3 "<skill_dir>/scripts/parse_transcript.py" "/tmp/mi-parsed.json" --chunk <id>`)
-- `speaker_metrics`, `silence_alerts`, `chunk_silent_speakers`, `disengagement_alerts`, `rapid_exchange_hotspots`, and `signal_hits`
+- `dynamics_markdown_table`, `speaker_metrics`, `silence_alerts`, `chunk_silent_speakers`, `disengagement_alerts`, `rapid_exchange_hotspots`, and `signal_hits`
 
 ### Step 3: Load Only the Needed Reference Playbooks
 
@@ -90,13 +95,14 @@ Save outputs to the user's workspace (default naming: `<meeting-slug>-minutes-pu
 python3 "<skill_dir>/scripts/validate_output.py" \
   --public "<out_dir>/<meeting-slug>-minutes-public.md" \
   --private "<out_dir>/<meeting-slug>-intel-private.md" \
-  --lens "<default|review|alignment|client|other>"
+  --lens "<default|review|alignment|client|other>" \
+  --absent "<comma_separated_absent_invitees_if_known>"
 ```
 
 - Always pass `--lens client` on commercial/sales calls to enforce client-safe leakage screening (`Champion`, `Economic Buyer`, `silent blocker`, `happy ears`, margins).
-- If a meeting legitimately discusses a verbatim domain term flagged in Track A (e.g. an ML review discussing `"confidence: high"`), pass `--allow-term "<exact term>"` rather than distorting factual content.
+- If a meeting legitimately discusses a verbatim domain term flagged by leakage checks (e.g. an ML review discussing `"confidence: high"`), pass `--allow-term "<exact term>"` rather than distorting factual content.
 - Exit code `0`: Passed — proceed to delivery.
-- Exit code `2`: Blocking failure (Track A leakage, missing Track B Markdown matrix, or L3 row missing anchor/confidence/benign alternative). **Fix every blocking error and re-run `validate_output.py` until it exits `0`.**
+- Exit code `2`: Blocking failure (Track A leakage, internal script/tooling mentions in either track, confirmed actions with vague DDL or absent assignees, placeholder dashes in Track B dynamics table, missing Track B matrix, or ungrounded L3 rows). **Fix every blocking error and re-run `validate_output.py` until it exits `0`.**
 - Delete temporary `/tmp/mi-parsed.json` and `/tmp/mi-dynamics.json` files (and any chat-only `/tmp/` staging files) after validation unless the user asked to keep raw JSON.
 
 ### Step 6: Deliver Clearly

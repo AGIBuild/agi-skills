@@ -22,6 +22,10 @@ from typing import Any
 VTT_TIME_RE = re.compile(
     r"(?P<start>(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*(?P<end>(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
 )
+VTT_CUE_ID_RE = re.compile(
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:/\d+-\d+)?|[A-Za-z0-9_.-]+/\d+-\d+)$",
+    re.IGNORECASE,
+)
 VTT_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.DOTALL)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -141,9 +145,34 @@ def parse_vtt_or_srt(lines: list[str], is_vtt: bool, alias_map: dict[str, str]) 
         end_sec = ts_to_seconds(m.group("end"))
         line_start = i + 1
         i += 1
+        # Tolerate a single stray blank line between timecode and cue text
+        if (
+            i < n
+            and lines[i].strip() == ""
+            and (i + 1) < n
+            and lines[i + 1].strip() != ""
+            and not VTT_TIME_RE.search(lines[i + 1])
+            and not VTT_CUE_ID_RE.match(lines[i + 1].strip())
+            and not lines[i + 1].strip().upper().startswith("NOTE")
+            and not ((i + 2) < n and VTT_TIME_RE.search(lines[i + 2]))
+        ):
+            i += 1
         payload_lines: list[str] = []
-        while i < n and lines[i].strip() != "":
-            payload_lines.append(lines[i].strip())
+        while i < n:
+            cur = lines[i].strip()
+            if cur == "":
+                i += 1
+                break
+            if VTT_TIME_RE.search(cur):
+                # Next cue started without a separating blank line (common in Teams VTT)
+                if payload_lines and VTT_CUE_ID_RE.match(payload_lines[-1]):
+                    payload_lines.pop()
+                break
+            # Look ahead: if current line is a cue ID / SRT index directly before a timecode, stop here
+            if VTT_CUE_ID_RE.match(cur) and (i + 1) < n and VTT_TIME_RE.search(lines[i + 1]):
+                i += 1
+                break
+            payload_lines.append(cur)
             i += 1
         line_end = i
         if not payload_lines:

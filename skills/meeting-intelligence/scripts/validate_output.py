@@ -63,6 +63,24 @@ CLIENT_LEAKAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
+# Internal helper script / tooling names that MUST NEVER appear in human-facing output files (Track A or Track B)
+INTERNAL_TOOLING_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "script_filename",
+        re.compile(
+            r"(?:parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/(?:parse_transcript|analyze_dynamics|validate_output)|mi-parsed\.json|mi-dynamics\.json)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "script_execution_narration",
+        re.compile(
+            r"(?:python3\s+[^\n]*(?:parse_transcript|analyze_dynamics|validate_output)|(?:来自|经|通过|运行|由)\s*[`\"']?(?:脚本|空白行修复|预处理|脚本修复|parse_transcript|analyze_dynamics|validate_output)|(?:sourced|generated|parsed|computed|preprocessed)\s+(?:directly\s+)?(?:from|by|via)\s+[`\"']?(?:scripts?/|parse_transcript|analyze_dynamics|validate_output)|blank[- ]line\s+repair)",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
 NO_SUBTEXT_DECL_RE = re.compile(
     r"(?:无明显潜台词|本次会议无潜台词|no subtext detected|no latent intent detected)",
     re.IGNORECASE,
@@ -72,6 +90,17 @@ ACTION_SECTION_RE = re.compile(r"^#{1,4}\s+.*(?:Action|行动项|待办|Next Ste
 NO_ACTION_RE = re.compile(r"(?:无新增\s*Action|无明确行动项|no new action items|none identified)", re.IGNORECASE)
 VAGUE_OWNER_RE = re.compile(r"^(?:大家|所有人|团队|相关方|待定|TBD|All|Team|Everyone|Various|Unassigned|-|—|\?)$", re.IGNORECASE)
 UNCONFIRMED_MARK_RE = re.compile(r"(?:待确认|待固化|伪承诺|unconfirmed|pseudo|tentative|tbd)", re.IGNORECASE)
+CONFIRMED_STATUS_RE = re.compile(r"^(?:confirmed|已确认|确认|locked|agreed)$", re.IGNORECASE)
+VAGUE_DDL_RE = re.compile(
+    r"(?:待确认|待定|未给|未定|方向|明年初|下个?季度|下周再看|回头|尽量|后续|(?:\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}[日号]?)\s*起|\btbd\b|\bsoon\b|\basap\b|\bnext\s+(?:year|quarter)\b|\bstarting\b|\bdirection\b|\bto be confirmed\b|^[-—?]$)",
+    re.IGNORECASE,
+)
+MULTI_OWNER_SPLIT_RE = re.compile(r"(?:/|、|&|\band\b|,|，)", re.IGNORECASE)
+ABSENT_HEADER_RE = re.compile(
+    r"^\s*[-*>]?\s*(?:\*\*)?(?:参会[（(]未发言[^）)]*[）)]|受邀未发言[^:\n：]*|未发言|缺席|Absent|Not Attending|Invited\s*[-–—/]\s*Silent)[^:\n：]*?(?:\*\*)?\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+PLACEHOLDER_DASH_RE = re.compile(r"^(?:-|—|--|n/a|\s)*$", re.IGNORECASE)
 
 EVIDENCE_ANCHOR_RE = re.compile(
     r"(?:\[T\d+|\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?|行\s*\d+|L\d+|「[^」]{2,}」|“[^”]{2,}”|\"[^\"]{2,}\")"
@@ -108,10 +137,58 @@ def extract_markdown_tables(text: str) -> list[dict[str, Any]]:
     return tables
 
 
+def check_internal_tooling_leakage(
+    text: str,
+    track: str,
+    allow_terms: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Reject any internal script filename or script-execution description in human-facing files."""
+    allowed_lower = {t.strip().lower() for t in (allow_terms or set()) if t.strip()}
+    blockers: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        seen_spans: list[tuple[int, int]] = []
+        for code, pat in INTERNAL_TOOLING_PATTERNS:
+            for m in pat.finditer(line):
+                span = m.span()
+                if any(not (span[1] <= s[0] or span[0] >= s[1]) for s in seen_spans):
+                    continue
+                matched = m.group(0)
+                if matched.lower() in allowed_lower or any(a in matched.lower() for a in allowed_lower):
+                    continue
+                seen_spans.append(span)
+                blockers.append(
+                    {
+                        "track": track,
+                        "code": "INTERNAL_TOOLING_LEAKAGE",
+                        "line": line_no,
+                        "matched": matched,
+                        "message": (
+                            f"Internal script/tooling reference '{matched}' found in Track {'A' if track == 'public' else 'B'} "
+                            f"at line {line_no}. Remove all script names and execution descriptions from final output files."
+                        ),
+                    }
+                )
+    return blockers
+
+
+def extract_absent_attendees(text: str, explicit_absent: set[str] | None = None) -> set[str]:
+    names: set[str] = {n.strip() for n in (explicit_absent or set()) if n.strip()}
+    for line in text.splitlines()[:25]:
+        m = ABSENT_HEADER_RE.match(line)
+        if m:
+            raw_list = re.sub(r"[（(][^）)]*[）)]", "", m.group(1))
+            for part in re.split(r"[,，、;；/]", raw_list):
+                cleaned = part.strip().strip("*_`")
+                if cleaned and not re.fullmatch(r"(?:无|none|n/a|-|—)", cleaned, re.IGNORECASE):
+                    names.add(cleaned)
+    return names
+
+
 def validate_public(
     text: str,
     lens: str = "default",
     allow_terms: set[str] | None = None,
+    absent_attendees: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -120,6 +197,9 @@ def validate_public(
     if not text.strip():
         blockers.append({"track": "public", "code": "EMPTY_PUBLIC", "message": "Track A (Public Minutes) is empty."})
         return blockers, warnings
+
+    # 0. Internal tooling/script description leakage check
+    blockers.extend(check_internal_tooling_leakage(text, track="public", allow_terms=allow_terms))
 
     active_patterns = list(PUBLIC_LEAKAGE_PATTERNS)
     if lens == "client":
@@ -171,10 +251,17 @@ def validate_public(
             }
         )
 
+    detected_absent = extract_absent_attendees(text, absent_attendees)
+    absent_lower = {n.lower() for n in detected_absent}
+
     for tbl in action_tables:
         headers = tbl["headers"]
         owner_idx = next(
             (idx for idx, h in enumerate(headers) if re.search(r"(?:Owner|负责人|担当|Assignee)", h, re.IGNORECASE)),
+            None,
+        )
+        ddl_idx = next(
+            (idx for idx, h in enumerate(headers) if re.search(r"(?:Due|DDL|截止|时间|Deadline)", h, re.IGNORECASE)),
             None,
         )
         status_idx = next(
@@ -182,29 +269,99 @@ def validate_public(
             None,
         )
         for row_line, cells in tbl["rows"]:
-            if owner_idx is not None and owner_idx < len(cells):
-                owner_val = cells[owner_idx]
-                status_val = cells[status_idx] if (status_idx is not None and status_idx < len(cells)) else ""
-                if VAGUE_OWNER_RE.match(owner_val) and not UNCONFIRMED_MARK_RE.search(owner_val + " " + status_val):
-                    warnings.append(
+            owner_val = cells[owner_idx] if (owner_idx is not None and owner_idx < len(cells)) else ""
+            ddl_val = cells[ddl_idx] if (ddl_idx is not None and ddl_idx < len(cells)) else ""
+            status_val = cells[status_idx] if (status_idx is not None and status_idx < len(cells)) else ""
+            is_confirmed = bool(CONFIRMED_STATUS_RE.match(status_val.strip()))
+
+            if owner_val and VAGUE_OWNER_RE.match(owner_val) and not UNCONFIRMED_MARK_RE.search(owner_val + " " + status_val):
+                blockers.append(
+                    {
+                        "track": "public",
+                        "code": "UNMARKED_VAGUE_OWNER",
+                        "line": row_line,
+                        "message": f"Action row at line {row_line} has vague owner '{owner_val}' without marking status as 待确认/Unconfirmed.",
+                    }
+                )
+
+            if is_confirmed and ddl_val and VAGUE_DDL_RE.search(ddl_val.strip()):
+                blockers.append(
+                    {
+                        "track": "public",
+                        "code": "CONFIRMED_ACTION_VAGUE_DDL",
+                        "line": row_line,
+                        "matched": ddl_val,
+                        "message": (
+                            f"Action row at line {row_line} has vague/unconfirmed due date '{ddl_val}' "
+                            f"but status is '{status_val}'. Change status to 待确认/Unconfirmed."
+                        ),
+                    }
+                )
+
+            owner_core = re.sub(r"[（(][^）)]*[）)]", "", owner_val).strip()
+            if is_confirmed and owner_core and MULTI_OWNER_SPLIT_RE.search(owner_core):
+                warnings.append(
+                    {
+                        "track": "public",
+                        "code": "SHARED_ACTION_OWNER",
+                        "line": row_line,
+                        "matched": owner_val,
+                        "message": (
+                            f"Action row at line {row_line} assigns multiple owners '{owner_val}' with status '{status_val}'. "
+                            "Name a single primary owner or mark status as 待确认/Unconfirmed."
+                        ),
+                    }
+                )
+
+            if is_confirmed and owner_core and absent_lower:
+                owner_parts = [p.strip() for p in MULTI_OWNER_SPLIT_RE.split(owner_core) if p.strip()]
+                matched_absent = None
+                for a in detected_absent:
+                    a_low = a.lower()
+                    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", a))
+                    for part in owner_parts:
+                        p_low = part.lower()
+                        if p_low == a_low:
+                            matched_absent = a
+                            break
+                        if has_cjk and len(a) >= 2 and a_low in p_low:
+                            matched_absent = a
+                            break
+                        if not has_cjk and len(a) >= 4 and re.search(rf"\b{re.escape(a_low)}\b", p_low):
+                            matched_absent = a
+                            break
+                    if matched_absent:
+                        break
+                if matched_absent:
+                    blockers.append(
                         {
                             "track": "public",
-                            "code": "UNMARKED_VAGUE_OWNER",
+                            "code": "ABSENT_ASSIGNEE_CONFIRMED",
                             "line": row_line,
-                            "message": f"Action row at line {row_line} has vague owner '{owner_val}' without marking status as 待确认/Unconfirmed.",
+                            "matched": matched_absent,
+                            "message": (
+                                f"Action row at line {row_line} assigns '{matched_absent}' (absent/silent in this meeting) "
+                                f"with status '{status_val}'. Mark as 待确认/Unconfirmed until the assignee confirms."
+                            ),
                         }
                     )
 
     return blockers, warnings
 
 
-def validate_private(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def validate_private(
+    text: str,
+    allow_terms: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
     if not text.strip():
         blockers.append({"track": "private", "code": "EMPTY_PRIVATE", "message": "Track B (Private Intelligence Brief) is empty."})
         return blockers, warnings
+
+    # 0. Internal tooling/script description leakage check
+    blockers.extend(check_internal_tooling_leakage(text, track="private", allow_terms=allow_terms))
 
     lines = text.splitlines()
     if not any(GOAL_SECTION_RE.match(ln.strip()) for ln in lines):
@@ -225,6 +382,37 @@ def validate_private(text: str) -> tuple[list[dict[str, Any]], list[dict[str, An
         )
 
     tables = extract_markdown_tables(text)
+
+    # Check dynamics table for lazy placeholder dashes in computed metric columns
+    for tbl in tables:
+        headers = tbl["headers"]
+        turns_idx = next((i for i, h in enumerate(headers) if re.search(r"(?:Turns|轮次)", h, re.IGNORECASE)), None)
+        q_idx = next((i for i, h in enumerate(headers) if re.search(r"(?:Questions|提问)", h, re.IGNORECASE)), None)
+        mono_idx = next((i for i, h in enumerate(headers) if re.search(r"(?:Monologue|独白)", h, re.IGNORECASE)), None)
+        if turns_idx is not None and (q_idx is not None or mono_idx is not None):
+            active_rows = []
+            for row_line, cells in tbl["rows"]:
+                t_val = cells[turns_idx].strip() if turns_idx < len(cells) else ""
+                m_num = re.search(r"\d+", t_val)
+                if m_num and int(m_num.group(0)) > 0:
+                    active_rows.append((row_line, cells))
+            if active_rows:
+                for col_name, col_idx in (("Questions/提问轮次", q_idx), ("Longest Monologue/最长独白", mono_idx)):
+                    if col_idx is not None:
+                        col_vals = [c[col_idx].strip() if col_idx < len(c) else "" for _, c in active_rows]
+                        if all(PLACEHOLDER_DASH_RE.match(v) for v in col_vals):
+                            blockers.append(
+                                {
+                                    "track": "private",
+                                    "code": "DYNAMICS_PLACEHOLDER_DASHES",
+                                    "line": tbl["header_line"],
+                                    "message": (
+                                        f"Dynamics table at line {tbl['header_line']} has placeholder dashes for all active speakers in '{col_name}'. "
+                                        "Populate real computed metrics from the dynamics report instead of '—'."
+                                    ),
+                                }
+                            )
+
     subtext_tables = [
         t for t in tables if any(SUBTEXT_TABLE_HEADER_RE.search(h) for h in t["headers"])
     ]
@@ -330,10 +518,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Meeting lens for extra Track A safety checks (use 'client' for commercial calls)",
     )
     parser.add_argument(
+        "--absent",
+        default="",
+        help="Comma-separated absent/silent attendees (flags confirmed actions assigned to absent people)",
+    )
+    parser.add_argument(
         "--allow-term",
         action="append",
         default=[],
-        help="Repeatable whitelist for verbatim meeting domain terms that would otherwise trigger Track A leakage",
+        help="Repeatable whitelist for verbatim meeting domain terms that would otherwise trigger leakage checks",
     )
     return parser.parse_args(argv)
 
@@ -346,6 +539,8 @@ def main(argv: list[str]) -> int:
 
     all_blockers: list[dict[str, Any]] = []
     all_warnings: list[dict[str, Any]] = []
+    explicit_absent = {n.strip() for n in re.split(r"[,，;；]", args.absent) if n.strip()}
+    allow_terms = set(args.allow_term)
 
     if args.public:
         p = Path(args.public)
@@ -355,7 +550,8 @@ def main(argv: list[str]) -> int:
         b, w = validate_public(
             p.read_text(encoding="utf-8", errors="replace"),
             lens=args.lens,
-            allow_terms=set(args.allow_term),
+            allow_terms=allow_terms,
+            absent_attendees=explicit_absent,
         )
         all_blockers.extend(b)
         all_warnings.extend(w)
@@ -365,7 +561,10 @@ def main(argv: list[str]) -> int:
         if not p.exists():
             print(f"Error: private file not found: {p}", file=sys.stderr)
             return 1
-        b, w = validate_private(p.read_text(encoding="utf-8", errors="replace"))
+        b, w = validate_private(
+            p.read_text(encoding="utf-8", errors="replace"),
+            allow_terms=allow_terms,
+        )
         all_blockers.extend(b)
         all_warnings.extend(w)
 
