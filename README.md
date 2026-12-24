@@ -1,10 +1,20 @@
 # agi-skills
 
-Unified repository for custom Agent Skills across **Codex**, **ChatGPT Desktop**, **GitHub Copilot**, **Claude Code**, and other Agent Skills-compatible tools.
+Custom Agent Skills for Codex, ChatGPT Desktop, GitHub Copilot, Claude Code, and other tools that support the Agent Skills format.
 
-## Quick Install
+## Installation
 
-### Option 1: Zero-dependency Git + Symlink (macOS / Linux)
+### Option 1: `skills` CLI (recommended)
+
+Install directly with one command:
+
+```bash
+npx skills add AGIBuild/agi-skills
+```
+
+### Option 2: Git + symlinks (macOS / Linux, no Node.js required)
+
+Clone the repository and run `install.sh` if you prefer local symlinks or want to edit skills directly:
 
 ```bash
 git clone https://github.com/AGIBuild/agi-skills.git ~/projects/agi-skills
@@ -13,10 +23,10 @@ git clone https://github.com/AGIBuild/agi-skills.git ~/projects/agi-skills
 
 By default, `install.sh` links every skill under `skills/` into:
 
-- `~/.agents/skills/<skill>` (canonical shared location)
-- Any detected client skill directory that already exists (`~/.codex/skills`, `~/.copilot/skills`, `~/.claude/skills`)
+- `~/.agents/skills/<skill>` (shared location)
+- Existing client skill directories on your machine (`~/.codex/skills`, `~/.copilot/skills`, `~/.claude/skills`, `~/.cursor/skills`)
 
-Target specific clients or uninstall:
+To target specific clients, update, or uninstall:
 
 ```bash
 # Link into Codex and Copilot explicitly (creates dirs if missing)
@@ -29,17 +39,12 @@ git -C ~/projects/agi-skills pull --ff-only && ~/projects/agi-skills/install.sh
 ~/projects/agi-skills/install.sh --uninstall
 ```
 
-### Option 2: `skills` CLI
-
-```bash
-npx skills add AGIBuild/agi-skills
-```
-
 ## Available Skills
 
 | Skill | Purpose |
 | :--- | :--- |
 | [`codex-local-model`](./skills/codex-local-model/SKILL.md) | Configure, verify, and toggle any local LLM engine (Ollama, LM Studio, Splash, oMLX, llama.cpp, vLLM, SGLang, or any OpenAI-compatible server) for Codex CLI and ChatGPT Desktop. |
+| [`meeting-intelligence`](./skills/meeting-intelligence/SKILL.md) | Turn meeting transcripts into shareable public minutes and a separate private brief covering speaker talk ratios, evidence-backed subtext and latent intent, vague commitments, and follow-up questions. |
 
 ## Repository Conventions
 
