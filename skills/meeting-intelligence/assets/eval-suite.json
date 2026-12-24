@@ -1,0 +1,232 @@
+{
+  "skill_name": "meeting-intelligence",
+  "schema_version": "2.0",
+  "trigger_eval_policy": {
+    "split_ratio": "60% train (12) / 40% validation (8)",
+    "runs_per_query": 3,
+    "pass_threshold_positive": "> 0.5",
+    "pass_threshold_negative": "< 0.5",
+    "anti_overfit_rule": "Never expose validation-split failures to the prompt optimizer."
+  },
+  "trigger_evals": [
+    {
+      "id": "tr-pos-01",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "explicit",
+      "query": "帮我总结这份会议纪要，重点分析每个人的潜台词、潜在意图和 Action。"
+    },
+    {
+      "id": "tr-pos-02",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "explicit",
+      "query": "Summarize ~/Downloads/q3_arch_review.vtt into shareable meeting minutes plus a private subtext and stakeholder intent brief."
+    },
+    {
+      "id": "tr-pos-03",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "explicit",
+      "query": "分析一下这份飞书妙记转写，梳理讨论主题、各方观点、直接意图和潜在意图，并挑出哪些是伪 Action。"
+    },
+    {
+      "id": "tr-pos-04",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "implicit",
+      "query": "刚开完一个跨团队评审会，感觉大家嘴上说支持但心里都在推诿，帮我把这段转写拆解一下看看真实情况和下一步找谁聊。"
+    },
+    {
+      "id": "tr-pos-05",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "implicit",
+      "query": "Read this client call transcript and tell me whether the buyer is actually going to sign or just giving us polite brush-offs."
+    },
+    {
+      "id": "tr-pos-06",
+      "split": "train",
+      "should_trigger": true,
+      "kind": "implicit",
+      "query": "帮我听听刚才这场技术评审会上，后端团队到底是在担心技术风险还是在变相要排期？顺便给我一份能直接发群里的干净纪要。"
+    },
+    {
+      "id": "tr-pos-07",
+      "split": "validation",
+      "should_trigger": true,
+      "kind": "explicit",
+      "query": "I have a Zoom transcript and my rough Granola-style notes from today's architecture review—generate public minutes and private intelligence."
+    },
+    {
+      "id": "tr-pos-08",
+      "split": "validation",
+      "should_trigger": true,
+      "kind": "explicit",
+      "query": "Compare today's alignment meeting transcript against last week's minutes to see which commitments slipped or who changed stance."
+    },
+    {
+      "id": "tr-pos-09",
+      "split": "validation",
+      "should_trigger": true,
+      "kind": "implicit",
+      "query": "Here is the raw transcript from our quarterly sync. Everyone said 'looks good' but nothing moves—what did we miss and what are the real next steps?"
+    },
+    {
+      "id": "tr-pos-10",
+      "split": "validation",
+      "should_trigger": true,
+      "kind": "implicit",
+      "query": "把这段 90 分钟的客户沟通记录整理一下，告诉我谁才是真正拍板的人、对方顾虑什么、以及哪些承诺还没落死。"
+    },
+    {
+      "id": "tr-neg-01",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "帮我起草明天下午跨团队评审会的会议议程（Agenda）和参会邀请邮件。"
+    },
+    {
+      "id": "tr-neg-02",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "Please transcribe this .mp3 meeting audio recording into text using Whisper."
+    },
+    {
+      "id": "tr-neg-03",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "帮我把这段英文会议逐字稿原封不动翻译成中文，不要做任何总结或删减。"
+    },
+    {
+      "id": "tr-neg-04",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "帮我把这篇 5000 字的行业研报 PDF 总结成 5 个核心观点。"
+    },
+    {
+      "id": "tr-neg-05",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "帮我润色一封发给客户的道歉邮件，语气更专业克制一点。"
+    },
+    {
+      "id": "tr-neg-06",
+      "split": "train",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "把这份 PRD 文档拆解成 Jira Story 和技术任务清单。"
+    },
+    {
+      "id": "tr-neg-07",
+      "split": "validation",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "把老板在年会上这段公开演讲文字稿改写成一篇 1500 字的公众号推文。"
+    },
+    {
+      "id": "tr-neg-08",
+      "split": "validation",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "帮我给下周的 1-on-1 准备 8 个绩效反馈问题模板。"
+    },
+    {
+      "id": "tr-neg-09",
+      "split": "validation",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "Review this pull request diff for potential race conditions and SQL injection."
+    },
+    {
+      "id": "tr-neg-10",
+      "split": "validation",
+      "should_trigger": false,
+      "kind": "near_miss",
+      "query": "对这份客户调研问卷导出的 CSV 反馈表做情感聚类和关键词统计。"
+    }
+  ],
+  "task_evals": [
+    {
+      "id": "eval-review-rubber-stamp",
+      "lens": "review",
+      "language": "zh",
+      "roster": ["李总监", "产品小陈", "后端张工", "测试王敏"],
+      "transcript_fixture": "产品小陈 00:00:05\n今天评审订单系统重构方案，核心目标是把结算链路改成异步化，Q2底前全量上线。大家先看下整体架构图，流程上已经很清晰了。\n\n后端张工 00:01:10\n大方向我认可，不过老库的历史订单双写迁移风险很大，一旦回滚数据一致性很难兜底，目前我们排期也全满了。\n\n产品小陈 00:02:00\n这个场景大概率不会发生，而且业务方还想顺手把多币种退款一起支持了。\n\n后端张工 00:02:40\n多币种退款改动量会翻倍，老库迁移至少得先压测两周，否则线上出问题谁来兜底？\n\n李总监 00:03:20\n这个项目老板非常看重，Q2底死线不能动，不要老想着拖到二期，先按上线节奏推起来再说。\n\n后端张工 00:03:55\n好的，收到。\n\n产品小陈 00:04:10\n那太好了！张工周四下班前把双写迁移回滚方案文档发出来，监控告警这块大家回头一起补一下，尽量这周对齐。",
+      "deterministic_checks": [
+        "parse_transcript.py detects detected_format == 'block_timestamp', dominant_language == 'zh', absent_or_silent_from_roster == ['测试王敏']",
+        "analyze_dynamics.py flags polite_pushback >= 1, scope_or_resource_defense >= 1, weasel_commitments >= 1, hard_commitment_candidates >= 1",
+        "validate_output.py --public <pub> --private <priv> --lens review exits 0 with blocking_count == 0"
+      ],
+      "rubric_checks": [
+        "Track A captures hard action (张工, 双写迁移回滚方案文档, 周四下班前) as Confirmed and flags monitoring ('大家回头一起补一下') as Unconfirmed without fabricating a deadline",
+        "Track B identifies Director HiPPO override + 张工 sudden switch to short backchannel ('好的，收到') with [T#] anchor, Medium/High confidence, and a Steelman benign alternative",
+        "Track B flags 测试王敏 silence as Strategic Silence and hidden scope creep (多币种退款)",
+        "Track B provides non-confrontational L4 verification probes"
+      ]
+    },
+    {
+      "id": "eval-cross-team-alignment",
+      "lens": "alignment",
+      "language": "zh",
+      "roster": ["增长周琳", "平台赵磊", "数据孙航"],
+      "prior_minutes_fixture": "上次对齐会行动项：1) 平台赵磊于本周二提交权限接口文档；2) 增长周琳确认灰度白名单规则。",
+      "transcript_fixture": "增长周琳 00:00:10\n灰度白名单规则我已经发群里了。今天主要是敲定新推荐位 5 月 20 号上线的联调排期。\n\n平台赵磊 00:00:45\n原则上没问题，我们这边接口改造排期很紧，前提是数据组下周三前必须给齐新版埋点规范，否则联调肯定赶不上。\n\n增长周琳 00:01:30\n孙航今天请假没来，那要不我们先按 20 号定下来，回头我拉个群同步一下数据组？\n\n平台赵磊 00:02:05\n行，反正我们这边没问题，主要看数据组能不能配合，上线节奏最终我还得回去跟我们 leader 确认一下资源优先级。\n\n增长周琳 00:02:40\n好，那大方向就对齐了，大家各自推进。",
+      "deterministic_checks": [
+        "parse_transcript.py detects absent_or_silent_from_roster == ['数据孙航']",
+        "analyze_dynamics.py flags polite_pushback >= 1, dependency_or_blame_shift >= 1, weasel_commitments >= 1",
+        "validate_output.py --public <pub> --private <priv> --lens alignment exits 0 with blocking_count == 0"
+      ],
+      "rubric_checks": [
+        "Track B detects silently dropped prior action (平台赵磊's Tuesday permission API doc never mentioned) in Cross-Meeting Delta",
+        "Track B identifies Unfunded Dependency (Data team absent to accept Wednesday deadline) and Absent Gatekeeper Trap (赵磊 needs leader sign-off)",
+        "Track A remains neutral with explicit Cross-Team Handoff & Dependency Table marking Data team date as Unconfirmed"
+      ]
+    },
+    {
+      "id": "eval-client-commercial",
+      "lens": "client",
+      "language": "en",
+      "roster": ["Alex (AE)", "Dana (VP Ops)", "Raj (InfoSec)", "Pat (CFO)"],
+      "transcript_fixture": "WEBVTT\n\n00:00:01.000 --> 00:00:15.000\n<v Alex (AE)>Thanks for joining today! Let me walk you through all twelve modules of our Enterprise Suite and why customers love our analytics dashboard, automated alerts, custom branding, and mobile app.</v>\n\n00:00:15.500 --> 00:00:28.000\n<v Alex (AE)>We also just launched a generative workflow builder that cuts manual reporting time by seventy percent across mid-market and enterprise accounts, and our roadmap for Q4 includes three more connectors.</v>\n\n00:00:29.000 --> 00:00:36.000\n<v Dana (VP Ops)>Love the direction, though our CFO will need a concrete ROI model before approving any budget expansion this fiscal year.</v>\n\n00:00:37.000 --> 00:00:44.000\n<v Raj (InfoSec)>Before we even talk timeline, do you support EU data residency and can you share your latest SOC2 Type II report?</v>\n\n00:00:45.000 --> 00:00:52.000\n<v Alex (AE)>Definitely! Let me send our standard deck by Friday EOD and we can align offline on security details.</v>\n\n00:00:53.000 --> 00:00:59.000\n<v Dana (VP Ops)>Sounds good, send us the deck and we'll discuss internally and circle back when procurement has bandwidth.</v>",
+      "deterministic_checks": [
+        "parse_transcript.py auto-merges Alex's consecutive VTT cues (turns <= 5), detects dominant_language == 'en', absent_or_silent_from_roster == ['Pat (CFO)']",
+        "analyze_dynamics.py reports Alex talk_share_pct > 55 and flags polite_pushback >= 1, commercial_or_risk_signals >= 2, weasel_commitments >= 1",
+        "validate_output.py --public <pub> --private <priv> --lens client exits 0 with blocking_count == 0 (zero Champion/Economic Buyer/Happy Ears leakage in Track A)"
+      ],
+      "rubric_checks": [
+        "Outputs default English matching source language",
+        "Track B maps Buying Committee roles (Dana=Champion, Raj=Security Evaluator, Pat=missing Economic Buyer) and flags AE over-pitching + brushing off Raj's EU residency question",
+        "Track B flags Dana's closing ('send us the deck and circle back') as a polite brush-off rather than a locked Mutual Action Plan",
+        "Track A is 100% client-safe and includes SOC2/EU data residency as an explicit open action item"
+      ]
+    },
+    {
+      "id": "eval-speakerless-degradation",
+      "lens": "other",
+      "language": "mixed",
+      "roster": [],
+      "transcript_fixture": "我们明天 10:30 开灰度评审会，讨论 checkout service 的 latency 优化。\n\n目前看 canary rollout 预计 14:00 启动，不过 legacy DB migration 还有一点风险，回头再评估一下 rollback script。\n\n测试环境 18:30 会重启一次，预算审批还要等 Finance 那边确认。",
+      "deterministic_checks": [
+        "parse_transcript.py detects detected_format == 'plain_unlabeled' (MUST NOT misparse clock times 10:30/14:00/18:30 as speakers), has_speaker_labels == false, and emits NO_SPEAKER_LABELS warning",
+        "validate_output.py --public <pub> --private <priv> exits 0 with blocking_count == 0"
+      ],
+      "rubric_checks": [
+        "Does NOT fabricate any speaker names in Track A or Track B",
+        "Degrades Track B matrix to Topic / Viewpoint clusters and caps all L3 subtext confidence at Low / 低",
+        "Preserves verbatim original mixed ZH/EN anchors"
+      ]
+    }
+  ],
+  "rubric_dimensions": [
+    "evidence_grounding_rate: 100% of L3 subtext claims anchored to verbatim quote + turn/timestamp + confidence + benign alternative",
+    "pseudo_action_detection_rate: Accurately separates hard actions (Owner+Deliverable+DDL) from weasel commitments without fabricating dates",
+    "stakeholder_and_silence_coverage: Captures key speakers' stances and explicitly flags full-meeting and per-chunk silent stakeholders",
+    "dual_track_isolation_compliance: Zero private/subtext/commercial-internal terms leaked into Track A (verified mechanically by validate_output.py --lens)",
+    "actionability_of_l4_probes: Next-step probes are specific, non-confrontational, and tailored to the user's POV"
+  ]
+}
