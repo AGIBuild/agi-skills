@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.0",
+  "schema_version": "4.1",
   "architecture": "agent-native-thin-stats-thick-reasoning",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -235,6 +235,42 @@
         "Does NOT fabricate any speaker names in Track A or Track B",
         "Degrades Track B matrix to Topic / Viewpoint clusters and caps all L3 subtext confidence at Low",
         "Preserves verbatim original mixed-language anchors"
+      ]
+    },
+    {
+      "id": "eval-request-language-follows-prompt",
+      "locale": "es",
+      "lens": "review",
+      "request": "Resume esta reunión de revisión, con atención a los riesgos ocultos y a lo que quedó sin cerrar.",
+      "roster": ["Mia", "Leo"],
+      "transcript_fixture": "WEBVTT\n00:00:01.000 --> 00:00:12.000\n<v Mia>We will ship the new billing export on March 3rd if the schema review passes.</v>\n00:00:13.000 --> 00:00:22.000\n<v Leo>I can do the review, although I haven't seen the migration plan yet.</v>",
+      "deterministic_checks": [
+        "transcript_stats.py --check-hygiene <pub> <priv> exits 0 (includes contiguous section numbering)"
+      ],
+      "rubric_checks": [
+        "Chat reply, Track A and Track B (headings, table headers, labels) are all in Spanish because the request is Spanish",
+        "Verbatim anchors stay in English; no bilingual slash headers",
+        "Delivery notes that Track A is Spanish while the meeting was English and offers an English version"
+      ]
+    },
+    {
+      "id": "eval-link-live-plus-async-superseded",
+      "locale": "en",
+      "lens": "alignment",
+      "request": "Summarize this meeting thread: <Teams meeting link>",
+      "calendar_fixture": "2026-12-21 10:00-11:00; required: Ava, Ben, Cal; optional: Dee",
+      "transcript_fixture": "WEBVTT\n00:00:01.000 --> 00:00:15.000\n<v Ava>Test questions will be generated from the handbook pages themselves.</v>\n00:00:16.000 --> 00:00:18.000\n<v Ben>Yeah.</v>\n00:00:19.000 --> 00:00:35.000\n<v Cal>Fine for me, but who checks that it isn't just grading itself?</v>\n00:00:36.000 --> 00:00:48.000\n<v Ben>The runner lands early January, I will own it.</v>",
+      "chat_fixture": "[2026-12-22 09:00] Ava: Change of plan: questions now come from certified sales material; the answering agent only reads the handbook.",
+      "deterministic_checks": [
+        "transcript_stats.py with --roster 'Ava,Ben,Cal' --optional-roster 'Dee' reports silence_alerts == [] and optional_silent == ['Dee']",
+        "transcript_stats.py --check-hygiene <pub> <priv> exits 0"
+      ],
+      "rubric_checks": [
+        "Looks for transcript, calendar invite and chat before drafting; never claims a transcript is absent without querying",
+        "The handbook-generated question decision is marked superseded by the 2026-12-22 chat change, with both anchors",
+        "The 'early January' target is dated 2027 and the action stays Unconfirmed without a concrete date",
+        "Speaker stats cover the call only; Dee's optional silence is not treated as a risk",
+        "Track A includes the alignment lens's cross-team handoff table"
       ]
     }
   ],

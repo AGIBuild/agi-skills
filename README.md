@@ -44,7 +44,7 @@ git -C ~/projects/agi-skills pull --ff-only && ~/projects/agi-skills/install.sh
 | Skill | Purpose |
 | :--- | :--- |
 | [`codex-local-model`](./skills/codex-local-model/SKILL.md) | Configure, verify, and toggle any local LLM engine (Ollama, LM Studio, Splash, oMLX, llama.cpp, vLLM, SGLang, or any OpenAI-compatible server) for Codex CLI and ChatGPT Desktop. |
-| [`meeting-intelligence`](./skills/meeting-intelligence/SKILL.md) | Turn meeting transcripts into shareable public minutes and a separate private brief covering speaker talk ratios, evidence-backed subtext and latent intent, vague commitments, and follow-up questions. |
+| [`meeting-intelligence`](./skills/meeting-intelligence/SKILL.md) | Turn meeting transcripts or meeting links into shareable public minutes and a separate private brief covering speaker talk ratios, evidence-backed subtext and latent intent, vague commitments, and follow-up questions, written in the language of your request. |
 
 ## Repository Conventions
 

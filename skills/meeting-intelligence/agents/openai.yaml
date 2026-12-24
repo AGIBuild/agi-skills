@@ -1,7 +1,7 @@
 interface:
   display_name: "Meeting Intelligence"
   short_description: "Dual-track meeting minutes + evidence-backed subtext & intent analysis"
-  default_prompt: "Use $meeting-intelligence to parse this meeting transcript, compute speaker dynamics, and produce separated Public Minutes and a Private Subtext & Intent Intelligence Brief."
+  default_prompt: "Use $meeting-intelligence to analyze this meeting (transcript, link, or chat), compute speaker dynamics, and produce separated Public Minutes and a Private Subtext & Intent Intelligence Brief in the language of my request."
 
 policy:
   allow_implicit_invocation: true

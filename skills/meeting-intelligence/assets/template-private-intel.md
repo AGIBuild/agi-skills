@@ -2,11 +2,12 @@
 TRACK B: PRIVATE / EYES-ONLY INTELLIGENCE BRIEF (English-First Canonical Template)
 Rules:
 1. NEVER distribute raw Track B to general attendees.
-2. Write in the transcript's dominant source language unless the user explicitly requested another language; localize headings/labels naturally (never emit bilingual slash headers). Keep verbatim quotes in their original language and mark obvious ASR typos like "right [write] ...".
-3. Every L3 subtext/latent-intent claim MUST include: Evidence Anchor ([T# 00:00] or [Chat] + short quote) + Confidence (High/Medium/Low) + Benign Alternative (Steelman).
+1. Write in the language of the user's request (explicit instruction wins; fall back to the transcript's dominant language only for a bare command). Localize headings/labels naturally (never emit bilingual slash headers). Keep verbatim quotes in their original language and mark obvious ASR typos like "right [write] ...".
+3. Every L3 subtext/latent-intent claim MUST include: Evidence Anchor ([T# 00:00] or [Chat YYYY-MM-DD HH:MM] + short quote; never a bare [Chat]) + Confidence (High/Medium/Low) + Benign Alternative (Steelman).
 4. NEVER mention internal helper scripts, filenames, CLI commands, temp JSON files, or transcript preprocessing/repair steps anywhere in the rendered file.
-5. Paste ALL computed speaker stats numbers (`Turns`, `Talk Share`, `Longest Monologue`); never replace real metrics with '—'.
+5. Paste ALL computed speaker stats numbers (`Turns (Substantive)`, `Talk Share`, `Longest Monologue`); never replace real metrics with '—'.
 6. Do NOT duplicate Track A's neutral handoff/action tables — only audit hidden risks, unconfirmed assumptions, and strategic gaps.
+7. L4 probes target other people; questions the user must answer for themself belong in "User POV Check". Keep section numbers sequential if an optional section is omitted.
 -->
 
 # [Meeting Title] — Private Intelligence & Subtext Brief
@@ -27,12 +28,12 @@ Rules:
 
 ## 2. Conversation Dynamics Snapshot
 
-| Speaker | Tier | Turns | Talk Share | Longest Monologue | Notable Signal |
+| Speaker | Tier | Turns (Substantive) | Talk Share | Longest Monologue | Notable Signal |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [Name] | dominant / active / low / silent | [#] | [XX.X%] | [# @ T#] | [e.g. 2nd-half drop-off / Silent on Topic 2] |
+| [Name] | dominant / active / low / silent | [# (#)] | [XX.X%] | [# @ T#] | [e.g. 2nd-half drop-off / Silent on Topic 2] |
 
-- **Tension / Rapid-Exchange Hotspots**: [e.g., `[T14–T23, 00:15:18–00:22:10]` between Alice & Bob]
-- **Silence / Missing-Voice Alerts**: [Expected roster members with 0 turns, absent decision-makers, or absent assignees]
+- **Tension / Rapid-Exchange Hotspots**: [e.g., `[T14–T23, 00:15:18–00:22:10]` between Alice & Bob — only those that reading the turns confirms as real tension]
+- **Silence / Missing-Voice Alerts**: [Required attendees with 0 turns, absent decision-makers, or absent assignees; optional/CC silence is not a risk on its own]
 
 ## 3. Topic × Speaker Stance & Intent Matrix
 
@@ -44,16 +45,9 @@ Rules:
 
 | Item | Raw Anchor | Why It's Unclosed | Likely Blocker | Required Fix |
 | :--- | :--- | :--- | :--- | :--- |
-| [Item] | `[T# 00:00]` or `[Chat]` "short quote" | Missing owner sign-off, concrete deliverable, or hard DDL | [e.g. Assignee absent / unconfirmed upstream dependency] | [Confirm single owner + exact artifact + YYYY-MM-DD] |
+| [Item] | `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` "short quote" | Missing owner sign-off, concrete deliverable, or hard DDL | [e.g. Assignee absent / unconfirmed upstream dependency] | [Confirm single owner + exact artifact + YYYY-MM-DD] |
 
-<!-- Optional: Include only when prior minutes/actions were provided -->
-## 5. Cross-Meeting Delta (Optional)
-
-- **Fulfillment Audit**: [Completed / Slipped / Silently Dropped items]
-- **Stance Drift**: [Who shifted from Agree → Hedge, or Object → Silent]
-- **Spinning Topics**: [Topics repeating without decision + structural reason]
-
-## 6. Next-Step Strategy & Verification Probes (L4)
+## 5. Next-Step Strategy & Verification Probes (L4)
 
 Prioritized actions within the next 24–48 hours (framed as constructive alignment, never accusatory):
 
@@ -63,3 +57,11 @@ Prioritized actions within the next 24–48 hours (framed as constructive alignm
    - **Watch For**: [What answer confirms vs. refutes the risk]
 2. **[Priority 2 — Target: Name | Timing: ...]**
    - ...
+
+<!-- Optional: Include only when prior minutes/actions were provided or a call has async follow-ups -->
+## 6. Cross-Meeting & Follow-Up Delta (Optional)
+
+- **Fulfillment Audit**: [Completed / Slipped / Silently Dropped items]
+- **Superseded Decisions**: [Original → replacement, with both anchors]
+- **Stance Drift**: [Who shifted from Agree → Hedge, or Object → Silent]
+- **Spinning Topics**: [Topics repeating without decision + structural reason]
