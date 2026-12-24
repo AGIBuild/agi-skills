@@ -1,0 +1,57 @@
+skills/meeting-intelligence/assets/eval-suite.json
+  s_568fa976937dc0::t_805fabf31321bc 3-9,11-152,156,158-169,174,176-187,192,194-205,210,212-221,228-229
+  s_568fa976937dc0::t_fb1663afe63258 1-2,10,153-155,157,170-173,175,188-191,193,206-209,211,222-227,230-232
+skills/meeting-intelligence/agents/openai.yaml
+  s_568fa976937dc0::t_115fed20c83849 1-7
+skills/meeting-intelligence/references/lens-alignment.md
+  s_568fa976937dc0::t_874ce023e2b6bb 1-20
+skills/meeting-intelligence/references/cross-meeting-diff.md
+  s_568fa976937dc0::t_dbcd944fff915e 1-39
+skills/meeting-intelligence/scripts/validate_output.py
+  s_568fa976937dc0::t_8f0a2c8a805f6d 53
+  s_568fa976937dc0::t_ac2f957e5d5c73 1-25,33-35,61-64,70-110,116-117,119-122,127-129,131,135-139,145-231,234-235,242-317,320-325,338-354,360-390
+  s_568fa976937dc0::t_657bc263c479b2 26-32,36-52,54-60,65-69,111-115,118,123-126,130,132-134,140-144,232-233,236-241,318-319,326-337,355-359
+skills/meeting-intelligence/references/subtext-playbook.md
+  s_568fa976937dc0::t_4787071426d0ed 1-112
+skills/meeting-intelligence/assets/template-public-minutes.md
+  s_568fa976937dc0::t_6ea5db55f0a27e 1-59
+skills/meeting-intelligence/references/lens-review.md
+  s_568fa976937dc0::t_d9ca369b375ffe 1-25
+skills/meeting-intelligence/assets/template-private-intel.md
+  s_568fa976937dc0::t_4ff0e60bc0659a 1-65
+README.md
+  s_568fa976937dc0::t_d2fc0c1110009f 3,5,7-17,26-27,29,47
+skills/meeting-intelligence/scripts/analyze_dynamics.py
+  s_568fa976937dc0::t_ee6737d98fa26f 22,300-322,335
+  s_568fa976937dc0::t_4f8452487c47ac 1-21,23-43,45-299,323-334,336-406
+  s_568fa976937dc0::t_e9e441086358ae 44
+skills/meeting-intelligence/SKILL.md
+  s_568fa976937dc0::t_3bc6ce4cd14434 24,32,34,40,43,45-49,52,54-55,59,61-67,71,76,83,87,90,92-93,96-97,99-100
+  s_568fa976937dc0::t_9b6f15300e4572 1-2,4-23,25-31,33,35-39,41-42,44,50-51,53,56-58,60,68-70,72-75,77-82,84-86,88-89,91,94-95,98,101-111
+  s_568fa976937dc0::t_7e074f27087588 3
+skills/meeting-intelligence/references/lens-other.md
+  s_568fa976937dc0::t_20bc4628f41348 1-15
+skills/meeting-intelligence/references/lens-client.md
+  s_568fa976937dc0::t_af8498d3e9b2b8 1-33
+skills/meeting-intelligence/scripts/parse_transcript.py
+  s_568fa976937dc0::t_1e20e4676cdce5 339-340,344-352,361,443,445-464,471-472,479,489-493,495,503-514,555-572,575-576,633,657,660-670
+  s_568fa976937dc0::t_892007d5f34180 1-27,29,31-43,45,47-226,229-338,341-343,353-360,362-442,444,465-470,473-478,480-488,494,496-502,515-554,573-574,577-632,634-656,658-659,671-676
+  s_568fa976937dc0::t_ec626a5b518ad8 28,30,227-228
+  s_568fa976937dc0::t_289d7a071332b2 44,46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a4bf91d08464767475e01f7f71eac8e2c616ca50",
+  "prompts": {},
+  "sessions": {
+    "s_568fa976937dc0": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "de82c375-1e57-4232-af7d-414cfe9c7aa1",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
