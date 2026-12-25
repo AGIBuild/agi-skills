@@ -13,9 +13,9 @@ Use this workflow after completing one of the Intake Workflows (A, B, or C).
 Even under `Partial input` or async chat threads, preserve the complete analytical skeleton — never collapse Track B into vague bullet summaries:
 
 ### Track A — Shareable Public Minutes
-- **Header**: Date (scheduled vs. actual duration if known), Participants (Spoke), Required Silent/Absent, Optional/CC Did Not Speak, Meeting Type, Core Objective & Status. If transcript was unavailable after cross-connector lookup, include a 1-line `Partial input` note listing queried sources.
+- **Header**: Date (scheduled vs. actual duration if known), Participants (Spoke), Required Silent/Absent (only when the invite provides role metadata; otherwise label `Invited — Did Not Speak (role unspecified)`), Optional/CC Did Not Speak, Meeting Type, Core Objective & Status.
 - **Executive Summary**: 3–5 strictly factual bullets.
-- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors.
+- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors. Verify every anchor year matches the real meeting date (never drift back a year).
 - **Topic Breakdown**: Continuous chronological coverage from start to finish — never silently drop a middle block of turns/messages.
 - **Action Items**: `ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref`.
   - `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**.
@@ -24,11 +24,11 @@ Even under `Partial input` or async chat threads, preserve the complete analytic
 
 ### Track B — Private Eyes-Only Intelligence Brief
 - **Core Goal Audit**: Stated agenda vs. real underlying stakes, alignment vs. pseudo-alignment, and elephant in the room. Add a concise **User POV Check** (consistent second person) if the user had low/zero airtime or supplied rough `[User Note]` priorities.
-- **Conversation Dynamics Snapshot**: Exact numbers from `transcript_stats.py` (never replace with `—`, never estimate from memory). For chat-only runs, label explicitly as **Async Chat Activity**. Note verified tension hotspots (after reading the turns) and required-attendee silence only (never escalate optional/CC silence).
+- **Conversation Dynamics Snapshot**: Exact numbers from `transcript_stats.py` (never replace with `—`, never estimate from memory, and never add meta-comments such as "not a script" or "computed by script"). For explicitly requested chat-only runs, label as **Async Chat Activity**. Note verified tension hotspots (after reading the turns) and required-attendee silence only (never escalate optional/CC silence).
 - **Topic × Speaker Stance & Intent Matrix**: Every L3 row MUST include its own inline 4-tuple: **Inference + Locatable Verbatim Anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`) + Calibrated Confidence + Genuine Benign Alternative (Steelman)**. Never pool generic benign alternatives at the bottom of the brief.
 - **Pseudo-Commitments & Hidden Blockers**: Audit unclosed promises, absent-assignee traps, and handoff fragilities without duplicating Track A's neutral tables.
 - **Active Lens Track B Additions** (e.g., Incentive & Friction Map / Authority Audit / Buying Committee & MEDDIC).
-- **Prioritized L4 Verification Probes**: Target **other stakeholders** (self-reflection stays in User POV Check), each with Timing, Goal, low-friction phrasing in the target language, and Watch For signal.
+- **Prioritized L4 Verification Probes**: Target **other stakeholders** (self-reflection stays in User POV Check), drafted in **first person** (`I / my / we`, never referring to the user by third-person name), each with Timing, Goal, low-friction phrasing in the target language, and Watch For signal.
 - **Cross-Meeting / Follow-Up Delta (Optional — always last section)** so section numbers stay contiguous when omitted.
 
 ## 3. Delivery Mode (Chat-First Default)
@@ -39,3 +39,8 @@ Even under `Partial input` or async chat threads, preserve the complete analytic
   - Run `<skill_dir>/scripts/transcript_stats.py --check-hygiene <public_file> <private_file>` and fix any exit-code-`2` issue before finishing.
   - Delete `<run_dir>` after checks pass.
 - **Cross-Language Forwarding Note**: If Track A's output language differs from the meeting's spoken language, add one brief closing line offering a meeting-language version of Track A before forwarding.
+
+## Final Recency Check (Read Immediately Before Generating Your Response)
+
+- **STOP AND CHECK OUTPUT LANGUAGE NOW**: Look back at the user's original prompt words (even 1–2 non-English words). Your very first sentence, every section heading, every table column header, and all prose MUST be written in that exact Target Output Language — **translate every English heading above; NEVER copy English reference headings verbatim into a non-English response.**
+- **STOP AND CHECK YEARS**: Confirm every `[Chat YYYY-MM-DD]` anchor and every due/target date uses the real meeting year (and next year for Nov–Jan rollover), never an outdated prior year.

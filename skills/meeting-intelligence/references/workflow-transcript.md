@@ -14,6 +14,8 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
      python3 "<skill_dir>/scripts/transcript_stats.py" "<transcript_path>" ["<segment_2>" ...] \
        --roster "<required_attendees_if_known>" \
        --optional-roster "<optional_or_cc_attendees>" \
+       --scheduled-minutes "<scheduled_duration_if_known>" \
+       --output-lang "<locked_target_language>" \
        --output "<run_dir>/stats.json" \
        --summary-only
      ```
