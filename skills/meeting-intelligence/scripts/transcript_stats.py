@@ -58,7 +58,7 @@ SPEAKER_COLON_RE = re.compile(
 )
 
 HYGIENE_FORBIDDEN_RE = re.compile(
-    r"(?:transcript_stats\.py|parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/transcript_stats|/tmp/mi-[A-Za-z0-9_./-]*)",
+    r"(?:transcript_stats\.py|parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/transcript_stats|/tmp/mi-[A-Za-z0-9_./-]*|\b(?:not\s+a\s+script|(?:from|via)\s+(?:a|the)\s+(?:helper\s+)?script)\b)",
     re.IGNORECASE,
 )
 UNRESOLVED_ANCHOR_RE = re.compile(r"(?:\b\d{1,2}:\?\?|\b\?\?:\d{2}|\[T#(?:\s|\b|\])|\[Chat\])")
@@ -647,6 +647,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--merge-consecutive", action="store_true", help="Force merging adjacent same-speaker turns within 5s (auto-enabled for VTT/SRT)")
     parser.add_argument("--no-merge", action="store_true", help="Disable automatic VTT/SRT consecutive cue merging")
     parser.add_argument("--chunk-minutes", type=int, default=15, help="Chunk window in minutes (default: 15)")
+    parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Optional scheduled meeting duration in minutes; warns if captured duration is <25%% of scheduled")
+    parser.add_argument("--output-lang", default="", help="Optional target output language passthrough echoed in output as a recency reminder")
     parser.add_argument("--summary-only", action="store_true", help="Print stats + chunk index (without turns) to stdout; full JSON still saved if --output is set")
     parser.add_argument("--markdown", action="store_true", help="Print pre-rendered Markdown stats table to stdout")
     parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format")
@@ -769,12 +771,21 @@ def main(argv: list[str]) -> int:
         warnings.append("SINGLE_SPEAKER_DETECTED: Verify whether diarization collapsed multiple participants.")
     if not has_ts:
         warnings.append("NO_TIMESTAMPS: Use line numbers and [T<turn_id>] anchors.")
+    coverage_ratio_pct: float | None = None
+    if args.scheduled_minutes > 0 and dur_sec is not None:
+        coverage_ratio_pct = round((dur_sec / (args.scheduled_minutes * 60.0)) * 100.0, 1)
+        if coverage_ratio_pct < 25.0:
+            warnings.append(
+                f"INCOMPLETE_TRANSCRIPT_DURATION: Captured {format_ts(dur_sec)} ({coverage_ratio_pct}%) of scheduled "
+                f"{args.scheduled_minutes:g}m; re-search native recordings/transcripts for missing segments or STOP and ask the user for the full transcript."
+            )
     if total_units > 12000 or (dur_sec is not None and dur_sec > 5400):
         warnings.append("LONG_MEETING: Process chunk-by-chunk via --chunk <id> to prevent middle-section drop.")
 
     stats = compute_stats(turns, chunks, roster, silent_roster, optional_silent)
     result = {
-        "schema_version": "2.1",
+        "schema_version": "2.2",
+        **({"target_output_language": args.output_lang.strip()} if args.output_lang.strip() else {}),
         "source_files": [k["name"] for k in kept],
         "deduplicated_sources": deduplicated,
         "detected_format": "+".join(sorted({k["format"] for k in kept})),
@@ -785,6 +796,8 @@ def main(argv: list[str]) -> int:
         "total_units": total_units,
         "duration_seconds": dur_sec,
         "duration_formatted": format_ts(dur_sec) if dur_sec is not None else None,
+        "scheduled_minutes": args.scheduled_minutes if args.scheduled_minutes > 0 else None,
+        "coverage_ratio_pct": coverage_ratio_pct,
         "speaker_count": len(speakers),
         "speakers": speakers,
         "expected_roster": roster,
@@ -802,6 +815,8 @@ def main(argv: list[str]) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(encoded + "\n", encoding="utf-8")
         print(f"Parsed {len(turns)} turns ({result['detected_format']}, merged={result['merged_consecutive']}) -> {out_path}", file=sys.stderr)
+    if args.output_lang.strip():
+        print(f"Target output language: {args.output_lang.strip()}", file=sys.stderr)
 
     if args.chunk > 0:
         ok, out = format_chunk_text(result, args.chunk)

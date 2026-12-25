@@ -18,9 +18,10 @@ A channel is a **multi-topic collaboration stream**, not a single call. It may c
    - Inspect posts, replies, system messages, and attachments for any sign of a live call: meeting start/end cards, recording/transcript links, recap posts ("summary from today's call"), or references to an earlier live review.
    - **If an embedded live call is detected**:
      - Extract the call's title, date, and participants.
-     - Run cross-connector discovery across **Calendar**, **Enterprise / Workspace Search**, and **Cloud Drive** connectors to locate the live transcript and required/optional invitee roster (do not stop just because the chat API has no transcript endpoint).
-     - Stage any retrieved transcript in `<run_dir>` (`mktemp -d /tmp/mi-XXXXXX`), run `<skill_dir>/scripts/transcript_stats.py` on the **synchronous call transcript(s) only**, and treat channel replies as async follow-up execution and decision overrides.
-     - If cross-connector lookups return empty or no access, mark both tracks **Partial input** and state which sources and search keys were queried.
+     - Run cross-connector discovery across native **Calendar**, **Enterprise / Workspace Search**, and **Cloud Drive** connectors to locate **all** recording/transcript segments and the attendee list (do not stop at the chat API, and do not treat unrelated third-party note apps as prerequisites).
+     - Stage retrieved transcript(s) in `<run_dir>` (`mktemp -d /tmp/mi-XXXXXX`) and run `<skill_dir>/scripts/transcript_stats.py` on the **synchronous call transcript(s) only** with `--scheduled-minutes <N>` and `--output-lang "<locked_target_language>"`.
+     - **Duration-mismatch re-search & stop gate**: If captured duration is `< 25%` of the scheduled call (even if only 1 transcript URL came back from calendar lookup), re-search native recordings/system events for additional segments. If the full call transcript remains missing or `< 25%` of scheduled duration after exhausting native sources, **STOP** — report the checked sources and duration gap in the locked Target Output Language, and ask whether to wait for the full transcript or explicitly summarize the channel posts only.
+     - When full transcript coverage is obtained, treat subsequent channel replies as async follow-up execution and decision overrides.
 
 3. **Handle Purely Async Channel Threads**
    - If verified that no live call is attached to the discussion:

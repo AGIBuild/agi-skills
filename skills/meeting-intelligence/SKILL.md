@@ -19,7 +19,7 @@ Before calling any tool, classify the request along four dimensions and hold the
    - An explicit language instruction wins (including per-track choices).
    - Otherwise, **match the language of the user's own prompt words** — even 1–2 words in another language override everything else. Ignore `/meeting-intelligence`, URLs, file paths, this English skill text, English tool outputs, and English transcripts.
    - Fall back to the transcript's dominant language **only** when the user gave zero natural-language words (bare command + path/URL).
-   - **Never drift to English** after reading English tools, templates, or transcripts.
+   - **Start Anchor (prevents drift across long tool chains):** Emit your first brief progress update **in the locked Target Output Language** before calling retrieval tools, and pass `--output-lang "<target language>"` when running `scripts/transcript_stats.py`. Never copy English headings from this skill or its references verbatim when the target language is non-English.
 2. **Determine User Intent & Scope:**
    - Default: **Track A (Shareable Public Minutes) + Track B (Private Eyes-Only Brief)**.
    - Honor narrower asks (e.g., Public Minutes only, or a focused diagnostic question).
@@ -60,15 +60,15 @@ Load strictly on demand (every link is one level deep from this file):
 1. **Language Lock**: Every heading, table header, label, and prose line matches the locked Target Output Language (no bilingual slash headers); short verbatim quotes stay in their original language.
 2. **Dual-Track Isolation**: Track A must pass a strict **Audience Test** (safe to forward verbatim to every attendee, absent invitee, or client CFO — zero subtext, confidence tags, or internal framing). Track B is eyes-only.
 3. **Grounded L3 Subtext (4-Tuple)**: Every L3 claim in Track B MUST pair inline: **inference + locatable anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` + quote) + calibrated confidence + genuine benign alternative (Steelman)**.
-4. **Hard Commitments & Chronology**: `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**; everything else (absent owner, vague timeline) is `Unconfirmed`. Check Nov–Jan year rollover.
-5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); **never** mention script names, `scripts/`, temp paths, CLI commands, or preprocessing steps in outputs; never write temp files inside this skill's directory.
+4. **Hard Commitments & Chronology**: `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**; everything else (absent owner, vague timeline) is `Unconfirmed`. Every date and `[Chat YYYY-MM-DD]` anchor must match the real meeting year (check Nov–Jan rollover; never drift back a year).
+5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); **never** mention script names, `scripts/`, temp paths, CLI commands, preprocessing steps, or meta-notes like "not a script" in outputs; never write temp files inside this skill's directory.
 
 ## Step 3: 4-Gate Pre-Delivery Check
 
 Before responding (for high-stakes executive or client calls, run via a fresh-context Critic subagent when available):
 
-1. **Language Gate (Blocking)**: Does your first sentence, every heading, and all body prose match the user's locked prompt language? If you drifted to English on a non-English prompt, rewrite completely before sending.
-2. **Discovery Gate (Blocking for Links)**: If you only have chat for a link that indicates a live call, did you actually query available Calendar, Enterprise/Workspace Search, and Cloud Drive connectors by title, date, and participants? If not, stop and run that lookup now.
-3. **Structure, Evidence & Chronology Gate**: Are Track A and Track B strictly isolated, continuously covering all topics, with lens additions included, all dates `>= meeting date`, zero bare `[Chat]` or `??` anchors, inline L3 4-tuples, L4 probes targeting other people (not the user), and no escalated optional/CC silence?
+1. **Language Gate (Blocking)**: Does your first sentence, every heading (translated — never copied verbatim from English references), and all body prose match the user's locked prompt language? If you drifted to English on a non-English prompt, rewrite completely before sending.
+2. **Coverage & Discovery Gate (Blocking for Links)**: If a live call exists, did you verify that captured transcript duration matches the scheduled/actual call (re-searching native recordings/transcripts if truncated)? If the full transcript is still missing or covers `< 25%` of the scheduled call, **STOP** — do not synthesize speculative Track A/B or L3 subtext; ask the user for access or the full transcript first.
+3. **Structure, Evidence & Chronology Gate**: Are Track A and Track B strictly isolated, continuously covering all topics, with active lens additions included, all dates AND `[Chat YYYY-MM-DD]` anchor years verified against the meeting date, zero bare `[Chat]` or `??` anchors, honest attendee roles (never label everyone `Required` when the invite lacks role metadata), inline L3 4-tuples, first-person L4 probes targeting other people (never calling the user by third-person name), and no escalated optional/CC silence?
 4. **Hygiene & Cleanup Gate**: If files were requested and saved, run `python3 "<skill_dir>/scripts/transcript_stats.py" --check-hygiene <public_file> <private_file>` and fix any exit-code-`2` finding. Delete `<run_dir>` before finishing. If Track A's language differs from the meeting's spoken language, add one brief line offering a meeting-language version before forwarding.
 

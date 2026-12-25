@@ -4,9 +4,9 @@ Rules:
 1. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
 2. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 3. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes.
-4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, or CLI commands). Deliver in chat by default; save to disk only when asked.
-5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due or target date must be on or after the meeting date. Never mark an action Confirmed if the due date is vague or the owner was absent.
-6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`. If transcript was unavailable after cross-connector lookup, add "Partial input" under the title listing queried sources and do not list non-posters as silent or absent.
+4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, CLI commands, or meta-notes like "not a script"). Deliver in chat by default; save to disk only when asked.
+5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due/target date must be on or after the meeting date, and every `[Chat YYYY-MM-DD]` anchor must match the real meeting year. Never mark an action Confirmed if the due date is vague or the owner was absent.
+6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`. Do not synthesize a full meeting report if the live transcript is missing or covers `<25%` of the scheduled call — stop and ask the user first.
 7. When follow-ups changed a decision, mark the original as superseded and cite both.
 -->
 
@@ -14,7 +14,7 @@ Rules:
 
 - **Date**: [YYYY-MM-DD HH:MM (TZ); note scheduled vs. actual duration if known]
 - **Participants (Spoke)**: [Confirmed speakers]
-- **Invited — Silent or Absent**: [Required attendees from calendar/roster, or None]
+- **Invited — Silent or Absent**: [Required attendees if invite specifies roles, else "Invited — Did Not Speak (role unspecified)", or None]
 - **Optional / CC — Did Not Speak**: [Names, or omit this line]
 - **Meeting Type**: [e.g. Technical Review / Cross-Functional Alignment / Client Commercial]
 - **Core Objective**: [1 sentence stating what this meeting aimed to decide or align]
