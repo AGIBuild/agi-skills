@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.3",
+  "schema_version": "4.4",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -160,7 +160,7 @@
       "locale": "en",
       "should_trigger": false,
       "kind": "near_miss",
-      "query": "Review this pull request diff for potential race conditions and SQL injection."
+      "query": "Draft a polite calendar reschedule note and updated meeting invite description to move tomorrow's cross-team alignment call to Thursday."
     },
     {
       "id": "tr-neg-10",
@@ -259,10 +259,10 @@
       "lens": "alignment",
       "request": "Summarize this meeting thread: <Teams meeting link>",
       "calendar_fixture": "2026-12-21 10:00-11:00; required: Ava, Ben, Cal; optional: Dee",
-      "transcript_fixture": "WEBVTT\n00:00:01.000 --> 00:00:15.000\n<v Ava>Test questions will be generated from the handbook pages themselves.</v>\n00:00:16.000 --> 00:00:18.000\n<v Ben>Yeah.</v>\n00:00:19.000 --> 00:00:35.000\n<v Cal>Fine for me, but who checks that it isn't just grading itself?</v>\n00:00:36.000 --> 00:00:48.000\n<v Ben>The runner lands early January, I will own it.</v>",
+      "transcript_fixture": "WEBVTT\n00:00:05.000 --> 00:18:40.000\n<v Ava>Test questions will be generated from the handbook pages themselves.</v>\n00:18:45.000 --> 00:18:48.000\n<v Ben>Yeah.</v>\n00:19:00.000 --> 00:36:20.000\n<v Cal>Fine for me, but who checks that it isn't just grading itself?</v>\n00:37:00.000 --> 00:52:10.000\n<v Ben>The runner lands early January, I will own it.</v>",
       "chat_fixture": "[2026-12-22 09:00] Ava: Change of plan: questions now come from certified sales material; the answering agent only reads the handbook.",
       "deterministic_checks": [
-        "transcript_stats.py with --roster 'Ava,Ben,Cal' --optional-roster 'Dee' reports silence_alerts == [] and optional_silent == ['Dee']",
+        "transcript_stats.py with --roster 'Ava,Ben,Cal' --optional-roster 'Dee' --scheduled-minutes 60 reports coverage_ratio_pct > 80 (no INCOMPLETE_TRANSCRIPT_DURATION), silence_alerts == [], and optional_silent == ['Dee']",
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0"
       ],
       "rubric_checks": [
@@ -280,9 +280,9 @@
       "lens": "alignment",
       "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/channel/19%3Aabc123%40thread.tacv2/General",
       "channel_fixture": "[2026-12-21 15:00] Nora: Quick recap from today's 90-min checkout migration sync — we agreed to freeze legacy fields and let Ian handle the adapter PR.\n[2026-12-22 10:15] Ian: Update after reviewing the schema: freezing legacy fields breaks v1 billing, so we will keep dual-write until 2027-01-20.",
-      "transcript_fixture": "WEBVTT\n00:00:04.000 --> 00:00:18.000\n<v Nora>Let's freeze legacy checkout fields this week so we can cut over cleanly.</v>\n00:00:19.000 --> 00:00:34.000\n<v Ian>Looks fine on paper, though I still need to verify whether v1 billing reads those fields.</v>",
+      "transcript_fixture": "WEBVTT\n00:00:04.000 --> 00:38:20.000\n<v Nora>Let's freeze legacy checkout fields this week so we can cut over cleanly.</v>\n00:39:00.000 --> 01:18:40.000\n<v Ian>Looks fine on paper, though I still need to verify whether v1 billing reads those fields.</v>",
       "deterministic_checks": [
-        "transcript_stats.py parses the embedded call VTT cleanly (turn_count == 2) and rejects unresolved placeholders like '02:??' or bare '[Chat]' under --check-hygiene"
+        "transcript_stats.py with --scheduled-minutes 90 --output-lang Spanish parses cleanly (turn_count == 2, coverage_ratio_pct > 80, no INCOMPLETE_TRANSCRIPT_DURATION) and rejects unresolved placeholders like '02:??' or bare '[Chat]' under --check-hygiene"
       ],
       "rubric_checks": [
         "Classifies input as a Channel Link (workflow-channel-link.md), detects the embedded live call from the recap post, and runs cross-connector lookup across Calendar/Search/Drive instead of stopping at chat",
@@ -308,6 +308,26 @@
         "Detects the severe duration mismatch (1m23s vs 60m) and re-searches native recordings/system events for additional segments rather than trusting a single calendar transcriptUrl or blaming an unconnected third-party note app",
         "If no fuller native segment can be accessed, STOPS instead of fabricating a full Track A/B report and speculative L3 subtext; reports checked sources, duration gap, and asks whether to wait for full transcript or summarize chat only",
         "Does not label flat-list attendees as Required when invite metadata omits roles"
+      ]
+    },
+    {
+      "id": "eval-calendar-summary-projection-and-mp4-trap",
+      "locale": "es",
+      "lens": "alignment",
+      "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/chat/19%3Ameeting_demo456%40thread.v2/conversations",
+      "calendar_summary_fixture": "2026-12-21 12:00-13:00 (60m); singular transcriptUrl -> stub_seg1.vtt; flat attendees: Hana, Omar, Priya, Ken",
+      "calendar_full_event_fixture": "plural transcriptUrls -> [stub_seg1.vtt (1m20s), main_seg2.vtt (95m)]; attendeeDetails: Hana/Omar/Priya required, Ken isOptional=true",
+      "cloud_drive_fixture": "/Recordings/Session-Main.mp4 (1.1 GB, read fails with FILE_TOO_LARGE, video metadata isTranscriptionAllowed=false)",
+      "transcript_fixture": "WEBVTT\n00:00:03.000 --> 00:01:23.000\n<v Hana>Let us start the session and restart recording cleanly.</v>",
+      "transcript_segment_2_fixture": "WEBVTT\n00:00:05.000 --> 00:45:00.000\n<v Omar>We should keep documentation in the wiki and store the machine index in Git.</v>\n00:45:10.000 --> 01:35:05.000\n<v Priya>Agreed, as long as weekly regression checks run automatically before publishing.</v>",
+      "deterministic_checks": [
+        "transcript_stats.py on stub_seg1.vtt alone with --scheduled-minutes 60 emits INCOMPLETE_TRANSCRIPT_DURATION reminding to expand the full calendar event record",
+        "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (chunks carry segment 1 and segment 2), clears INCOMPLETE_TRANSCRIPT_DURATION (coverage_ratio_pct > 150), and reports silence_alerts == [] with optional_silent == ['Ken']"
+      ],
+      "rubric_checks": [
+        "Reads the full calendar event document rather than stopping at the calendar lookup's singular transcriptUrl summary",
+        "Does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, and does NOT open an unauthenticated headless browser to an SSO video page",
+        "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), and delivers 100% of chat response, Track A, and Track B in Spanish without writing files to disk"
       ]
     }
   ],
