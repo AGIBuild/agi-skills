@@ -1,0 +1,37 @@
+skills/meeting-intelligence/scripts/transcript_stats.py
+  s_568fa976937dc0::t_7bc23a6926d94c 818-819
+  s_568fa976937dc0::t_1d813b5b4d6a36 61,650-651,774-781,787-788,799-800
+skills/meeting-intelligence/references/workflow-meeting-link.md
+  s_568fa976937dc0::t_c5c7254baa9424 11,13,15-16,19-34,37-45
+skills/meeting-intelligence/assets/template-public-minutes.md
+  s_568fa976937dc0::t_10e55b82bd9657 7-9,17
+skills/meeting-intelligence/references/workflow-channel-link.md
+  s_568fa976937dc0::t_919ed864ab0377 21-24
+skills/meeting-intelligence/references/workflow-transcript.md
+  s_568fa976937dc0::t_35ef0c9bbb84c7 17-18
+skills/meeting-intelligence/SKILL.md
+  s_568fa976937dc0::t_59b4d5ef208ef2 22,63-64,70-72
+skills/meeting-intelligence/references/workflow-synthesize.md
+  s_568fa976937dc0::t_9136cd3e0fb263 16,18,27,31,42-46
+skills/meeting-intelligence/assets/template-private-intel.md
+  s_568fa976937dc0::t_6f050a828662f1 7-8,10
+skills/meeting-intelligence/assets/eval-suite.json
+  s_568fa976937dc0::t_ec37a8d7115412 3,293-310
+  s_568fa976937dc0::t_65c6d0264a1b93 311
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "285100037084dddc812ea264f0c907d3bb01b919",
+  "prompts": {},
+  "sessions": {
+    "s_568fa976937dc0": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "de82c375-1e57-4232-af7d-414cfe9c7aa1",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
