@@ -1,0 +1,48 @@
+skills/meeting-intelligence/scripts/transcript_stats.py
+  s_568fa976937dc0::t_54b9d4b84c6b65 509,515-516,558-560,562,658,662,736-738,748-751,757,770-782,800,802,810,813,816-819,821,825,827
+  s_568fa976937dc0::t_e536c66ad6d416 69,250-252,258-270,272
+  s_568fa976937dc0::t_679e0f9c035db7 287,308
+  s_568fa976937dc0::t_e77ad8a8197f8e 440,465-469,489-490
+  s_568fa976937dc0::t_9afd310ae1c549 4-12,14-15,62
+README.md
+  s_568fa976937dc0::t_8acb04d7d284d7 49-60
+skills/meeting-intelligence/references/workflow-transcript.md
+  s_568fa976937dc0::t_835e59ad5fb2d1 22,26,28
+skills/meeting-intelligence/references/subtext-playbook.md
+  s_568fa976937dc0::t_ffed4cb4000548 28,47,52
+skills/meeting-intelligence/references/lens-review.md
+  s_568fa976937dc0::t_5c213480a3b641 10
+skills/meeting-intelligence/assets/eval-suite.json
+  s_568fa976937dc0::t_ba85586403343f 302-304,324-325
+  s_568fa976937dc0::t_8cd7356f21f2a8 215,265,285
+  s_568fa976937dc0::t_1360eaada4e5c2 3
+  s_568fa976937dc0::t_e62a92a7952728 332-347
+skills/meeting-intelligence/assets/template-private-intel.md
+  s_568fa976937dc0::t_ccf3813941c12b 7-8,31-33,35
+skills/meeting-intelligence/references/workflow-synthesize.md
+  s_568fa976937dc0::t_febef527569b94 27
+skills/meeting-intelligence/references/workflow-meeting-link.md
+  s_568fa976937dc0::t_db7c27875367fc 5-31
+skills/meeting-intelligence/references/workflow-channel-link.md
+  s_568fa976937dc0::t_46e1349d20189a 17,20-23,29
+skills/meeting-intelligence/assets/template-public-minutes.md
+  s_568fa976937dc0::t_b17e5ebb1a6973 7,9
+skills/meeting-intelligence/SKILL.md
+  s_568fa976937dc0::t_1c7b46792153f4 12,22,64,66,68,70-81,88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3226474a7a3151418d6d77784129b819ad518c0c",
+  "prompts": {},
+  "sessions": {
+    "s_568fa976937dc0": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "de82c375-1e57-4232-af7d-414cfe9c7aa1",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
