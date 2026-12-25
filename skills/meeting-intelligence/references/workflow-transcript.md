@@ -15,17 +15,17 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
        --roster "<required_attendees_if_known>" \
        --optional-roster "<optional_or_cc_attendees>" \
        --scheduled-minutes "<scheduled_duration_if_known>" \
-       --output-lang "<locked_target_language>" \
        --output "<run_dir>/stats.json" \
        --summary-only
      ```
    - For pasted text, pass `--stdin` instead of file paths.
+   - Only VTT and SRT are detected automatically. For other layouts, read the first lines yourself and name one with `--format inline|block|colon`. Leave it unset for notes: in `Decision: ...` or `Risk: ...` the prefix is a label, not a person.
    - **Hard parse gate**: Exit code `1` means the transcript envelope could not be parsed faithfully. Inspect and fix the source — never synthesize from a broken 1-turn parse.
 
 3. **Inspect Signals Before Reading Full Text**
-   - Check `has_speaker_labels`, `has_timestamps`, `duration_formatted`, `deduplicated_sources`, and `quality_warnings`.
+   - Check `has_speaker_labels`, `has_timestamps`, `duration_formatted`, `sources`, `deduplicated_sources`, and `quality_warnings`.
    - Record `stats_markdown_table` (localize column headers into the locked output language during synthesis; never estimate or retype shares from memory).
-   - Review `silence_alerts` (required attendees with 0 turns), `optional_silent` (informational only, never a risk alert on its own), `chunk_silent_speakers`, `disengagement_alerts`, and `rapid_exchange_hotspots` (leads to inspect, not proof of conflict).
+   - Review `silence_alerts` (required attendees with 0 turns), `optional_silent` (informational only, never a risk alert on its own), `chunk_silent_speakers`, and each speaker's first/second-half volume. These are raw facts: decide from the text whether anything is drop-off, dominance, or conflict.
 
 4. **Handle Long Meetings Without Middle-Section Drop**
    - If `recommended_map_reduce: true`, read every chunk sequentially so middle sections are never skipped:

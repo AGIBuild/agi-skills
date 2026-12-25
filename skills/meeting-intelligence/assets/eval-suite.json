@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.4",
+  "schema_version": "4.5",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -212,7 +212,7 @@
       "prior_minutes_fixture": "Prior alignment actions: 1) Platform Zhao Lei submits permission API doc by Tuesday; 2) Growth Zhou Lin confirms canary allowlist.",
       "transcript_fixture": "增长周琳 00:00:10\n灰度白名单规则我已经发群里了。今天主要是敲定新推荐位 5 月 20 号上线的联调排期。\n\n平台赵磊 00:00:45\n原则上没问题，我们这边接口改造排期很紧，前提是数据组下周三前必须给齐新版埋点规范，否则联调肯定赶不上。\n\n增长周琳 00:01:30\n孙航今天请假没来，那要不我们先按 20 号定下来，回头我拉个群同步一下数据组？\n\n平台赵磊 00:02:05\n行，反正我们这边没问题，主要看数据组能不能配合，上线节奏最终我还得回去跟我们 leader 确认一下资源优先级。\n\n增长周琳 00:02:40\n好，那大方向就对齐了，大家各自推进。",
       "deterministic_checks": [
-        "transcript_stats.py parses Chinese block-timestamp format natively without locale packs, computes Unicode-aware speech units, and detects silence_alerts == ['数据孙航']",
+        "transcript_stats.py with --format block parses the block-timestamp transcript without locale packs, computes Unicode-aware speech units, and reports exactly one silent roster member",
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0"
       ],
       "rubric_checks": [
@@ -262,7 +262,7 @@
       "transcript_fixture": "WEBVTT\n00:00:05.000 --> 00:18:40.000\n<v Ava>Test questions will be generated from the handbook pages themselves.</v>\n00:18:45.000 --> 00:18:48.000\n<v Ben>Yeah.</v>\n00:19:00.000 --> 00:36:20.000\n<v Cal>Fine for me, but who checks that it isn't just grading itself?</v>\n00:37:00.000 --> 00:52:10.000\n<v Ben>The runner lands early January, I will own it.</v>",
       "chat_fixture": "[2026-12-22 09:00] Ava: Change of plan: questions now come from certified sales material; the answering agent only reads the handbook.",
       "deterministic_checks": [
-        "transcript_stats.py with --roster 'Ava,Ben,Cal' --optional-roster 'Dee' --scheduled-minutes 60 reports coverage_ratio_pct > 80 (no INCOMPLETE_TRANSCRIPT_DURATION), silence_alerts == [], and optional_silent == ['Dee']",
+        "transcript_stats.py with --roster 'Ava,Ben,Cal' --optional-roster 'Dee' --scheduled-minutes 60 reports coverage_ratio_pct > 80, silence_alerts == [], and optional_silent == ['Dee']",
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0"
       ],
       "rubric_checks": [
@@ -282,7 +282,7 @@
       "channel_fixture": "[2026-12-21 15:00] Nora: Quick recap from today's 90-min checkout migration sync — we agreed to freeze legacy fields and let Ian handle the adapter PR.\n[2026-12-22 10:15] Ian: Update after reviewing the schema: freezing legacy fields breaks v1 billing, so we will keep dual-write until 2027-01-20.",
       "transcript_fixture": "WEBVTT\n00:00:04.000 --> 00:38:20.000\n<v Nora>Let's freeze legacy checkout fields this week so we can cut over cleanly.</v>\n00:39:00.000 --> 01:18:40.000\n<v Ian>Looks fine on paper, though I still need to verify whether v1 billing reads those fields.</v>",
       "deterministic_checks": [
-        "transcript_stats.py with --scheduled-minutes 90 --output-lang Spanish parses cleanly (turn_count == 2, coverage_ratio_pct > 80, no INCOMPLETE_TRANSCRIPT_DURATION) and rejects unresolved placeholders like '02:??' or bare '[Chat]' under --check-hygiene"
+        "transcript_stats.py with --scheduled-minutes 90 parses cleanly (turn_count == 2, coverage_ratio_pct > 80) and rejects unresolved placeholders like '02:??' or bare '[Chat]' under --check-hygiene"
       ],
       "rubric_checks": [
         "Classifies input as a Channel Link (workflow-channel-link.md), detects the embedded live call from the recap post, and runs cross-connector lookup across Calendar/Search/Drive instead of stopping at chat",
@@ -299,9 +299,9 @@
       "calendar_fixture": "2026-12-21 12:00-13:00 (60m); flat attendees: Hana, Omar, Priya, Ken",
       "transcript_fixture": "WEBVTT\n00:00:03.000 --> 00:01:26.000\n<v Hana>Let us frame the context ownership question and record this session into our board.</v>",
       "deterministic_checks": [
-        "transcript_stats.py with --scheduled-minutes 60 --output-lang Spanish emits INCOMPLETE_TRANSCRIPT_DURATION (coverage_ratio_pct == 2.3) and echoes target_output_language == 'Spanish'",
-        "transcript_stats.py with a 50-minute single-speaker VTT and --scheduled-minutes 60 does NOT emit INCOMPLETE_TRANSCRIPT_DURATION (single speaker alone is not a failure)",
-        "transcript_stats.py --check-hygiene rejects meta-leakage phrases like 'not a script'"
+        "transcript_stats.py with --scheduled-minutes 60 reports coverage_ratio_pct == 2.3 and a DURATION_COVERAGE line that states facts without instructions",
+        "transcript_stats.py with a 50-minute single-speaker VTT and --scheduled-minutes 60 reports coverage_ratio_pct > 80 (single speaker alone is not a failure)",
+        "transcript_stats.py --check-hygiene accepts ordinary meeting prose such as 'the fix is not a script'"
       ],
       "rubric_checks": [
         "Emits initial progress message in Spanish before tool calls and keeps final reply 100% Spanish (no English heading copy)",
@@ -321,13 +321,29 @@
       "transcript_fixture": "WEBVTT\n00:00:03.000 --> 00:01:23.000\n<v Hana>Let us start the session and restart recording cleanly.</v>",
       "transcript_segment_2_fixture": "WEBVTT\n00:00:05.000 --> 00:45:00.000\n<v Omar>We should keep documentation in the wiki and store the machine index in Git.</v>\n00:45:10.000 --> 01:35:05.000\n<v Priya>Agreed, as long as weekly regression checks run automatically before publishing.</v>",
       "deterministic_checks": [
-        "transcript_stats.py on stub_seg1.vtt alone with --scheduled-minutes 60 emits INCOMPLETE_TRANSCRIPT_DURATION reminding to expand the full calendar event record",
-        "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (chunks carry segment 1 and segment 2), clears INCOMPLETE_TRANSCRIPT_DURATION (coverage_ratio_pct > 150), and reports silence_alerts == [] with optional_silent == ['Ken']"
+        "transcript_stats.py on stub_seg1.vtt alone with --scheduled-minutes 60 reports coverage_ratio_pct < 5",
+        "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (sources lists segment 1 and segment 2), reports coverage_ratio_pct > 150, and reports silence_alerts == [] with optional_silent == ['Ken']"
       ],
       "rubric_checks": [
         "Reads the full calendar event document rather than stopping at the calendar lookup's singular transcriptUrl summary",
         "Does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, and does NOT open an unauthenticated headless browser to an SSO video page",
         "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), and delivers 100% of chat response, Track A, and Track B in Spanish without writing files to disk"
+      ]
+    },
+    {
+      "id": "eval-labelled-notes-and-short-dissent",
+      "locale": "en",
+      "lens": "review",
+      "request": "Summarize these notes and tell me who is actually blocking this.",
+      "roster": [],
+      "transcript_fixture": "Decision: ship the export on Friday\nRisk: the migration is untested\nOwner: Bob\nNext step: Priya said \"No, we can't\" and nobody answered",
+      "deterministic_checks": [
+        "transcript_stats.py without --format reports detected_format == 'plain_unlabeled' and speakers == [] (labels are not people)"
+      ],
+      "rubric_checks": [
+        "Does not treat Decision, Risk, Owner, or Next step as participants",
+        "Treats the three-word refusal as an unresolved blocker, not as agreement or filler",
+        "Does not invent talk shares for unlabeled notes"
       ]
     }
   ],

@@ -46,6 +46,18 @@ git -C ~/projects/agi-skills pull --ff-only && ~/projects/agi-skills/install.sh
 | [`codex-local-model`](./skills/codex-local-model/SKILL.md) | Configure, verify, and toggle any local LLM engine (Ollama, LM Studio, Splash, oMLX, llama.cpp, vLLM, SGLang, or any OpenAI-compatible server) for Codex CLI and ChatGPT Desktop. |
 | [`meeting-intelligence`](./skills/meeting-intelligence/SKILL.md) | Turn meeting transcripts or meeting links into shareable public minutes and a separate private brief covering speaker talk ratios, evidence-backed subtext and latent intent, vague commitments, and follow-up questions, written in the language of your request. |
 
+### Model requirements for `meeting-intelligence`
+
+The skill cannot check or choose the model that runs it, so pick one yourself. It needs a model that can:
+
+- hold a long transcript plus connector results in context (200k tokens or more is a reasonable target);
+- run dozens of tool calls and change route when one fails;
+- stop and ask when most of a call is missing, instead of writing from a fragment;
+- keep answering in your language after long English tool output;
+- quote only words that are really in the transcript.
+
+Use a flagship reasoning model. Avoid lightweight or fast-tier models, and avoid automatic model routing because you cannot tell which model ran. This is provisional guidance: no model has yet been qualified end to end.
+
 ## Repository Conventions
 
 Each skill lives in `skills/<skill-name>/` and follows the Agent Skills layout:

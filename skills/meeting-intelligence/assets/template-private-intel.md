@@ -4,8 +4,8 @@ Rules:
 1. NEVER distribute raw Track B to general attendees.
 2. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command). Localize headings/labels naturally (never emit bilingual slash headers). Keep verbatim quotes in their original language and mark obvious ASR typos like "right [write] ...".
 3. Every L3 subtext/latent-intent claim MUST include inline: Evidence Anchor ([T# 00:00] or [Chat YYYY-MM-DD HH:MM] + short quote; never a bare [Chat] or '??') + Confidence (High/Medium/Low) + Benign Alternative (Steelman). Never dump generic benign alternatives at the bottom.
-4. NEVER mention internal helper scripts, filenames, CLI commands, temp JSON files, preprocessing/repair steps, or meta-notes like "not a script" anywhere in the rendered output.
-5. Paste ALL computed speaker stats numbers (`Turns (Substantive)`, `Talk Share`, `Longest Monologue`); never replace real metrics with '—'. For explicitly requested chat-only runs, label as Async Chat Activity.
+4. NEVER mention internal helper scripts, filenames, CLI commands, temp JSON files, preprocessing/repair steps, or meta-notes about tooling anywhere in the rendered output.
+5. Paste ALL computed speaker stats numbers (`Turns`, `Talk Share`, `Longest Uninterrupted Run`); never replace real metrics with '—'. `Notable Signal` is your own judgement from reading the turns. For explicitly requested chat-only runs, label as Async Chat Activity.
 6. Do NOT duplicate Track A's neutral handoff/action tables — only audit hidden risks, unconfirmed assumptions, and strategic gaps.
 7. L4 probes target other people in first person ("I / my / we", never referring to the user by third-person name); questions the user must answer for themself belong in "User POV Check". Keep section numbers sequential if an optional section is omitted. Deliver in chat by default; save to disk only when asked.
 -->
@@ -28,11 +28,11 @@ Rules:
 
 ## 2. Conversation Dynamics Snapshot
 
-| Speaker | Tier | Turns (Substantive) | Talk Share | Longest Monologue | Notable Signal |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| [Name] | dominant / active / low / silent | [# (#)] | [XX.X%] | [# @ T#] | [e.g. 2nd-half drop-off / Silent on Topic 2] |
+| Speaker | Turns | Talk Share | Longest Uninterrupted Run | Notable Signal |
+| :--- | :--- | :--- | :--- | :--- |
+| [Name] | [#] | [XX.X%] | [# @ T#] | [e.g. 2nd-half drop-off / Silent on Topic 2] |
 
-- **Tension / Rapid-Exchange Hotspots**: [e.g., `[T14–T23, 00:15:18–00:22:10]` between Alice & Bob — only those that reading the turns confirms as real tension]
+- **Tension Points**: [e.g., `[T14–T23, 00:15:18–00:22:10]` between Alice & Bob — only where reading the turns confirms real tension]
 - **Silence / Missing-Voice Alerts**: [Required attendees with 0 turns, absent decision-makers, or absent assignees; optional/CC silence is not a risk on its own]
 
 ## 3. Topic × Speaker Stance & Intent Matrix
