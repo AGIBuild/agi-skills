@@ -4,18 +4,18 @@ Use this workflow after completing one of the Intake Workflows (A, B, or C).
 
 ## 1. Lock Output Language First
 
-- Write the **entire response** (executive summary, Track A, Track B, every heading, table header, confidence rating, and action status) in the locked **Target Output Language** determined in Step 0 of `SKILL.md`.
-- **Anti-Drift Rule**: Do NOT switch to English just because this skill, the templates, tool outputs, or the meeting transcript are in English. If the user wrote even 1–2 non-English prompt words (e.g., a single verb asking to summarize), keep 100% of prose and headings in that language.
+- Write the **entire response** (executive summary, requested track(s), every heading, table header, confidence rating, and action status) in the locked **Target Output Language** determined in Step 0 of `SKILL.md` — honoring any explicit per-track language split requested by the user (e.g., Track A in English, Track B in Spanish).
+- **Anti-Drift Rule**: Do NOT switch to English just because this skill, the templates, tool outputs, or the meeting transcript are in English. If the user wrote even 1–2 non-English prompt words (e.g., a single verb asking to summarize), keep 100% of prose and headings in that language (unless the user explicitly requested a different language for a specific track).
 - Preserve short verbatim quotes inside evidence anchors in their original language (add a brief gloss in parentheses when different from the output language). Mark obvious ASR typos transparently (e.g., `"right [write] explicitly"`).
 
-## 2. Mandatory Dual-Track Structure (No Ad-Hoc Collapse)
+## 2. Mandatory Structure for Requested Track(s) (No Ad-Hoc Collapse)
 
-Even under `Partial input` or async chat threads, preserve the complete analytical skeleton — never collapse Track B into vague bullet summaries:
+Deliver both Track A and Track B by default, or only the narrower scope explicitly requested by the user (e.g., Public Minutes only, or a focused diagnostic answer). For every track included — even under async chat threads — preserve its complete analytical skeleton and never collapse Track B into vague bullet summaries:
 
 ### Track A — Shareable Public Minutes
 - **Header**: Date (scheduled vs. actual duration if known), Participants (Spoke), Required Silent/Absent (only when the invite provides role metadata; otherwise label `Invited — Did Not Speak (role unspecified)`), Optional/CC Did Not Speak, Meeting Type, Core Objective & Status.
 - **Executive Summary**: 3–5 strictly factual bullets.
-- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors. Verify every anchor year matches the real meeting date (never drift back a year).
+- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors. Verify every `[Chat YYYY-MM-DD]` anchor matches its true source message date (never drift back a year).
 - **Topic Breakdown**: Continuous chronological coverage from start to finish — never silently drop a middle block of turns/messages.
 - **Action Items**: `ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref`.
   - `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**.
@@ -33,14 +33,14 @@ Even under `Partial input` or async chat threads, preserve the complete analytic
 
 ## 3. Delivery Mode (Chat-First Default)
 
-- **Default (No Disk Write)**: Deliver both tracks directly in chat under clearly separated Track A and Track B headers, preceded by a brief executive summary. Do **NOT** create files on disk unless the user explicitly asks to save/export files.
+- **Default (No Disk Write)**: Deliver the requested track(s) directly in chat under clearly separated headers, preceded by a brief executive summary. Do **NOT** create files on disk unless the user explicitly asks to save/export files.
 - **When File Saving Is Requested** (or during a correction turn updating previously saved files):
-  - Write two distinct files in the user's workspace: `<meeting-slug>-minutes-public.md` and `<meeting-slug>-intel-private.md`.
-  - Run `<skill_dir>/scripts/transcript_stats.py --check-hygiene <public_file> <private_file>` and fix any exit-code-`2` issue before finishing.
+  - Write the requested deliverable file(s) in the user's workspace (by default `<meeting-slug>-minutes-public.md` and `<meeting-slug>-intel-private.md`).
+  - Run `<skill_dir>/scripts/transcript_stats.py --check-hygiene <saved_file(s)>` and fix any exit-code-`2` issue before finishing.
   - Delete `<run_dir>` after checks pass.
 - **Cross-Language Forwarding Note**: If Track A's output language differs from the meeting's spoken language, add one brief closing line offering a meeting-language version of Track A before forwarding.
 
 ## Final Recency Check (Read Immediately Before Generating Your Response)
 
-- **STOP AND CHECK OUTPUT LANGUAGE NOW**: Look back at the user's original prompt words (even 1–2 non-English words). Your very first sentence, every section heading, every table column header, and all prose MUST be written in that exact Target Output Language — **translate every English heading above; NEVER copy English reference headings verbatim into a non-English response.**
-- **STOP AND CHECK YEARS**: Confirm every `[Chat YYYY-MM-DD]` anchor and every due/target date uses the real meeting year (and next year for Nov–Jan rollover), never an outdated prior year.
+- **STOP AND CHECK OUTPUT LANGUAGE NOW**: Look back at the user's original prompt words (even 1–2 non-English words) and any explicit per-track language override. Your very first sentence, every section heading, every table column header, and all prose MUST match the locked target language for each track — **translate every English heading above; NEVER copy English reference headings verbatim into a non-English section.**
+- **STOP AND CHECK YEARS**: Confirm every `[Chat YYYY-MM-DD]` anchor matches its true source message date and every due/target date resolves cleanly against the real meeting date (including next year for Nov–Jan rollover), never drifting back to an outdated prior year.
