@@ -7,7 +7,7 @@
 1. **Rubber-Stamp Approval**: Fast "LGTM / looks good" without anyone questioning failure modes, migration, rollback, performance, or edge cases. Often masks lack of pre-read rather than genuine endorsement.
 2. **Unowned Tech Debt / Operational Orphan**: Everyone agrees "we need monitoring / data backfill / alert handling / security review," yet no one claims ownership.
 3. **Hidden Scope Creep**: Phrases like "while we're in there, could we also support X?" that silently double complexity without adjusting estimates.
-4. **Silent Dissent from Implementers**: Product or Architect dominates talk time (`talk_share_pct > 50%`), while senior engineers who must build and maintain the system speak `<10%` or appear in `chunk_silent_speakers` or drop off in the second half.
+4. **Silent Dissent from Implementers**: When Product or Architecture carries most of the airtime while the senior engineers who must build and maintain the system speak very little, appear in `chunk_silent_speakers`, or drop off in the second half, check whether quietness reflects unvoiced risk rather than agreement.
 5. **Premature Solutioning vs. Unvalidated Problem**: Heavy debate over implementation details when the underlying user problem, metric, or acceptance criteria was never agreed upon.
 6. **Soft Risk Minimization**: "Edge case only / unlikely to happen / we can patch it later" without quantifying blast radius or rollback cost.
 

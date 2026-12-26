@@ -61,11 +61,11 @@ Load strictly on demand (every link is one level deep from this file):
 2. **Dual-Track Isolation**: Track A must pass a strict **Audience Test** (safe to forward verbatim to every attendee, absent invitee, or client CFO — zero subtext, confidence tags, or internal framing). Track B is eyes-only.
 3. **Grounded L3 Subtext (4-Tuple)**: Every L3 claim in Track B MUST pair inline: **inference + locatable anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` + quote) + calibrated confidence + genuine benign alternative (Steelman)**.
 4. **Hard Commitments & Chronology**: `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**; everything else (absent owner, vague timeline) is `Unconfirmed`. Anchor every `[Chat YYYY-MM-DD]` to its true source message date and resolve future deadlines explicitly against the real meeting date (including Nov–Jan year rollover; never drift back a year).
-5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); **never** mention script names, `scripts/`, temp paths, CLI commands, preprocessing steps, or meta-notes about tooling in outputs; never write temp files inside this skill's directory.
+5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); if the host environment has no shell/Python runtime, state transparently that exact numeric talk-share metrics could not be computed and give qualitative participation observations only. **Never** mention script names, `scripts/`, temp paths, CLI commands, preprocessing steps, or meta-notes about tooling in outputs; never write temp files inside this skill's directory.
 
-## Coverage Rule (Blocking)
+## Coverage Rule (Blocking for Link Discovery)
 
-Never write call-level minutes or subtext when most of the live call is missing: the conclusions come out inverted.
+When retrieving a live call from a **meeting or channel link**, never write call-level minutes or subtext when most of the call is missing: the conclusions come out inverted. (If the user intentionally pasted or supplied a local excerpt in Workflow A, analyze what they gave and state the partial scope transparently.)
 
 - Compare what you captured with how long the call actually ran. Recording metadata and chat cues come first; the scheduled length is the fallback (`--scheduled-minutes` reports the ratios).
 - **Stop** if there is no live-call transcript, or it holds less than about a quarter of the call.

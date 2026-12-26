@@ -42,20 +42,20 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 # Universal punctuation-aware transcript header patterns (ASCII + Unicode fullwidth colon)
 BLOCK_SPEAKER_TS_RE = re.compile(
-    r"^(?P<speaker>[^\s:\uff1a\[\]()\uff08\uff09][^:\uff1a\n]{0,40}?)\s+(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})(?:\s*[:\uff1a\-–—]\s+(?P<text>.+)|\s*)$"
+    r"^(?P<speaker>[^\s:\uff1a\[\]()\uff08\uff09][^:\uff1a\n]{0,120}?)\s+(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})(?:\s*[:\uff1a\-–—]\s+(?P<text>.+)|\s*)$"
 )
 BLOCK_TS_SPEAKER_RE = re.compile(
-    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})[\])]?\s+(?P<speaker>[^:\uff1a\n]{1,40})$"
+    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})[\])]?\s+(?P<speaker>[^:\uff1a\n]{1,120})$"
 )
 INLINE_TS_SPEAKER_RE = re.compile(
-    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]?\s*(?:[-–—]\s*)?(?P<speaker>[^:\uff1a\n]{1,40}?)\s*[:\uff1a]\s*(?P<text>.+)$"
+    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]?\s*(?:[-–—]\s*)?(?P<speaker>[^:\uff1a\n]{1,120}?)\s*[:\uff1a]\s*(?P<text>.+)$"
 )
 INLINE_SPEAKER_TS_RE = re.compile(
-    r"^(?P<speaker>[^:\uff1a\[\]()\uff08\uff09\n]{1,40}?)\s*[\[(](?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]\s*[:\uff1a]?\s*(?P<text>.+)$"
+    r"^(?P<speaker>[^:\uff1a\[\]()\uff08\uff09\n]{1,120}?)\s*[\[(](?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]\s*[:\uff1a]?\s*(?P<text>.+)$"
 )
 # Never split clock times or host:port ratios like "10:30" or "localhost:8080"
 SPEAKER_COLON_RE = re.compile(
-    r"^(?P<speaker>(?!https?://)(?!\d{1,2}:\d{2})[^\s:\uff1a\n][^:\uff1a\n]{0,36}?)\s*(?:(?<!\d)[:\uff1a]\s*|(?<=\d)[:\uff1a]\s+)(?P<text>.+)$"
+    r"^(?P<speaker>(?!https?://)(?!\d{1,2}:\d{2})[^\s:\uff1a\n][^:\uff1a\n]{0,120}?)\s*(?:(?<!\d)[:\uff1a]\s*|(?<=\d)[:\uff1a]\s+)(?P<text>.+)$"
 )
 
 HYGIENE_FORBIDDEN_RE = re.compile(
@@ -161,11 +161,11 @@ def normalize_speaker(name: str | None, alias_map: dict[str, str]) -> str:
 
 def looks_like_speaker_name(candidate: str) -> bool:
     c = candidate.strip()
-    if not c or len(c) > 40 or c.startswith(("#", "-", "*", ">", "•")):
+    if not c or len(c) > 120 or c.startswith(("#", "-", "*", ">", "•")):
         return False
     if any(p in c for p in ("!", "?", ";", "\u3002", "\uff01", "\uff1f", "\uff1b", "http", "www.")):
         return False
-    if len(c.split()) > 5 or re.fullmatch(r"\d+(?:\.\d+)?", c):
+    if re.fullmatch(r"\d+(?:\.\d+)?", c):
         return False
     return True
 
@@ -505,19 +505,8 @@ def compute_stats(
             if missing:
                 chunk_silent.append({"chunk_id": ch["chunk_id"], "turn_range": [ch["start_turn"], ch["end_turn"]], "silent_speakers": missing})
 
-    md_rows = [
-        "| Speaker | Turns | Talk Share | Longest Uninterrupted Run | 1st / 2nd Half Units | Note |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
-    for m in speaker_metrics:
-        share = f"{m['talk_share_pct']}%" + (f" ({m['duration_share_pct']}% time)" if m["duration_share_pct"] is not None else "")
-        mono = f"{m['longest_monologue_units']} @ T{m['longest_monologue_turn_id']}" if m["longest_monologue_units"] > 0 else "0"
-        note = ("optional attendee, 0 turns" if m["optional"] else "0 turns") if m["turns"] == 0 else "—"
-        md_rows.append(f"| {m['speaker']} | {m['turns']} | {share} | {mono} | {m['first_half_units']} / {m['second_half_units']} | {note} |")
-
     return {
         "speaker_metrics": speaker_metrics,
-        "stats_markdown_table": "\n".join(md_rows),
         "silence_alerts": silent_roster,
         "optional_silent": optional_silent,
         "chunk_silent_speakers": chunk_silent,
@@ -565,15 +554,11 @@ def parse_source(
     timecodes = len(VTT_TIME_RE.findall(text))
     if timecodes >= 3 and len(raw_turns) < timecodes * 0.5:
         raise ValueError(f"MALFORMED_TRANSCRIPT: found {timecodes} timecodes but parsed only {len(raw_turns)} cues; check the export encoding/line breaks.")
-    # Measure true spoken time strictly from explicit cue [start_sec, end_sec] before merging or gap inference.
+    # Measure spoken time strictly from explicit cue [start_sec, end_sec] before merging;
+    # never infer end_sec from the next turn's start_sec (silent gaps are not speech).
     raw_spoken_sec = merged_spoken_seconds(raw_turns)
     should_merge = (fmt in ("vtt", "srt")) if merge is None else merge
     turns = merge_consecutive(raw_turns) if should_merge else raw_turns
-    for i, t in enumerate(turns):
-        if t["start_sec"] is not None and t["end_sec"] is None and i + 1 < len(turns):
-            nxt = turns[i + 1]["start_sec"]
-            if nxt is not None and nxt >= t["start_sec"]:
-                t["end_sec"], t["end_ts"] = nxt, format_ts(nxt)
     return fmt, turns, should_merge, raw_spoken_sec
 
 
@@ -661,8 +646,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--chunk-minutes", type=int, default=15, help="Chunk window in minutes (default: 15)")
     parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Meeting length in minutes to compare against; reports coverage ratios")
     parser.add_argument("--summary-only", action="store_true", help="Print stats + chunk index (without turns) to stdout; full JSON still saved if --output is set")
-    parser.add_argument("--markdown", action="store_true", help="Print pre-rendered Markdown stats table to stdout")
-    parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format")
+    parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format when the transcript is too large for a single read")
     parser.add_argument("--output", "-o", default="", help="Save full JSON output to file")
     parser.add_argument("--check-hygiene", nargs="+", metavar="FILE", help="Verify final Markdown files exist, are non-empty, leak no internal script/temp paths, and number sections contiguously")
     return parser.parse_args(argv)
@@ -704,7 +688,7 @@ def main(argv: list[str]) -> int:
             return 1
 
     _, first_suffix, first_text = raw_inputs[0]
-    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only or args.markdown):
+    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only):
         try:
             existing = json.loads(first_text)
             if isinstance(existing, dict) and "turns" in existing and "chunks" in existing:
@@ -714,9 +698,6 @@ def main(argv: list[str]) -> int:
                         print(out, file=sys.stderr)
                         return 1
                     print(out)
-                    return 0
-                if args.markdown and "stats_markdown_table" in existing:
-                    print(existing["stats_markdown_table"])
                     return 0
                 print(json.dumps({k: v for k, v in existing.items() if k != "turns"}, ensure_ascii=False, indent=2))
                 return 0
@@ -817,12 +798,10 @@ def main(argv: list[str]) -> int:
             warnings.append(
                 f"DURATION_COVERAGE: captured {format_ts(dur_sec)} of {args.scheduled_minutes:g}m ({coverage_ratio_pct}%){spoken_note}."
             )
-    if total_units > 12000 or (dur_sec is not None and dur_sec > 5400):
-        warnings.append(f"LONG_MEETING: {len(chunks)} chunks; read each with --chunk <id> so no section is skipped.")
 
     stats = compute_stats(turns, chunks, roster, silent_roster, optional_silent)
     result = {
-        "schema_version": "3.0",
+        "schema_version": "3.1",
         "source_files": [k["name"] for k in kept],
         "sources": source_facts,
         "deduplicated_sources": deduplicated,
@@ -842,7 +821,6 @@ def main(argv: list[str]) -> int:
         "speakers": speakers,
         "expected_roster": roster,
         "optional_roster": optional_roster,
-        "recommended_map_reduce": len(chunks) >= 4 or total_units > 12000,
         "quality_warnings": warnings,
         **stats,
         "chunks": chunks,
@@ -862,8 +840,6 @@ def main(argv: list[str]) -> int:
             print(out, file=sys.stderr)
             return 1
         print(out)
-    elif args.markdown:
-        print(result["stats_markdown_table"])
     elif args.summary_only:
         print(json.dumps({k: v for k, v in result.items() if k != "turns"}, ensure_ascii=False, indent=2))
     elif not args.output:

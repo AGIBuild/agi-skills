@@ -18,8 +18,8 @@
    - **Polite brush-offs ("Happy Ears" trap)**: "Great demo — send over the deck and we'll discuss internally and get back to you" with no calendar hold or named next step.
 5. **Concession & Leverage Signals**:
    - Watch what the client reacts strongly to (pricing structure, implementation speed, custom feature, lock-in period) vs. what they brush past.
-6. **Talk-Ratio Coaching Check (Gong benchmark)**:
-   - On discovery/commercial calls, if our team's `talk_share_pct > 60%`, flag **Over-pitching / Under-discovering Risk** — we likely talked past hidden client objections.
+6. **Talk-Ratio Coaching Check**:
+   - On discovery calls (not formal product demos or trainings), a heavily skewed seller talk share (roughly >60% as a rule of thumb) often signals **Over-pitching / Under-discovering Risk** — judge by call purpose and whether buyer questions/objections actually got space.
 
 ## Lens-Specific Output Additions & Client-Safe Audience Gate
 

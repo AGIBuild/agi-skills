@@ -27,5 +27,5 @@ If the record gives no attendee roles, check `To:`/`Cc:` in the invite body; oth
 - Re-run it over the complete set whenever you recover another segment.
 - When it concatenates more than one input, check `sources`: two exports of the same recording must not both be counted, so keep the fuller one and re-run.
 - Apply the **Coverage Rule** in `SKILL.md`.
-- For long calls (`recommended_map_reduce: true`), read every chunk with `--chunk <id>`.
+- Read the transcript in full when it fits cleanly in context; use `--chunk <id>` only if it is too large for a single read or truncated by host limits, reading every chunk sequentially so no middle section is skipped.
 - Keep post-meeting chat as a separate timeline layer to reconcile progress and superseded decisions. Delete `<run_dir>` when done.

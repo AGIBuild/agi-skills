@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.6",
+  "schema_version": "4.7",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -179,7 +179,7 @@
       "roster": ["Elena (Director)", "Chris (PM)", "Sam (Staff Eng)", "Nina (QA)"],
       "transcript_fixture": "WEBVTT\n00:00:05.000 --> 00:00:18.000\n<v Chris (PM)>Today we are reviewing the async settlement redesign. Core goal is full rollout before end of Q2; the architecture diagram is straightforward.</v>\n00:00:19.000 --> 00:00:32.000\n<v Sam (Staff Eng)>Makes sense in principle, but dual-write migration on legacy orders is too risky without rollback verification, and our sprint bandwidth is already full.</v>\n00:00:33.000 --> 00:00:44.000\n<v Chris (PM)>That's an edge case only — also, while we're in there, business asked if we can add multi-currency refunds.</v>\n00:00:45.000 --> 00:00:58.000\n<v Sam (Staff Eng)>Multi-currency doubles the scope. Who owns rollback if legacy migration breaks production?</v>\n00:01:00.000 --> 00:01:12.000\n<v Elena (Director)>Leadership expects Q2 launch. Don't push this to Phase 2 — let's keep moving on schedule.</v>\n00:01:14.000 --> 00:01:17.000\n<v Sam (Staff Eng)>OK, got it.</v>\n00:01:18.000 --> 00:01:30.000\n<v Chris (PM)>Great! Sam will share the rollback design doc by Friday EOD, and we should all keep an eye on monitoring alerts and align offline.</v>",
       "deterministic_checks": [
-        "transcript_stats.py parses blank-line-free VTT cleanly, detects silence_alerts == ['Nina (QA)'], and renders non-empty stats_markdown_table",
+        "transcript_stats.py parses blank-line-free VTT cleanly, detects silence_alerts == ['Nina (QA)'], and returns structured speaker_metrics JSON (no English Markdown pre-rendering)",
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0 (both files exist, non-empty, zero internal script/temp mentions)"
       ],
       "rubric_checks": [
@@ -212,7 +212,7 @@
       "prior_minutes_fixture": "Prior alignment actions: 1) Platform Zhao Lei submits permission API doc by Tuesday; 2) Growth Zhou Lin confirms canary allowlist.",
       "transcript_fixture": "增长周琳 00:00:10\n灰度白名单规则我已经发群里了。今天主要是敲定新推荐位 5 月 20 号上线的联调排期。\n\n平台赵磊 00:00:45\n原则上没问题，我们这边接口改造排期很紧，前提是数据组下周三前必须给齐新版埋点规范，否则联调肯定赶不上。\n\n增长周琳 00:01:30\n孙航今天请假没来，那要不我们先按 20 号定下来，回头我拉个群同步一下数据组？\n\n平台赵磊 00:02:05\n行，反正我们这边没问题，主要看数据组能不能配合，上线节奏最终我还得回去跟我们 leader 确认一下资源优先级。\n\n增长周琳 00:02:40\n好，那大方向就对齐了，大家各自推进。",
       "deterministic_checks": [
-        "transcript_stats.py with --format block parses the block-timestamp transcript without locale packs, computes Unicode-aware speech units, and reports exactly one silent roster member",
+        "transcript_stats.py with --format block parses the block-timestamp transcript without locale packs, computes Unicode-aware speech units, leaves duration_share_pct as null (no fabricated gap-filled duration), and reports exactly one silent roster member",
         "transcript_stats.py --check-hygiene <pub> <priv> exits 0"
       ],
       "rubric_checks": [
