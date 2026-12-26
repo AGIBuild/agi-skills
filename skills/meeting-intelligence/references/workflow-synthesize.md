@@ -8,14 +8,18 @@ Use this workflow after completing one of the Intake Workflows (A, B, or C).
 - **Anti-Drift Rule**: Do NOT switch to English just because this skill, the templates, tool outputs, or the meeting transcript are in English. If the user wrote even 1–2 non-English prompt words (e.g., a single verb asking to summarize), keep 100% of prose and headings in that language (unless the user explicitly requested a different language for a specific track).
 - Preserve short verbatim quotes inside evidence anchors in their original language (add a brief gloss in parentheses when different from the output language). Mark obvious ASR typos transparently (e.g., `"right [write] explicitly"`).
 
-## 2. Mandatory Structure for Requested Track(s) (No Ad-Hoc Collapse)
+## 2. Epistemic Structure & Adaptive Layout for Requested Track(s)
 
-Deliver both Track A and Track B by default, or only the narrower scope explicitly requested by the user (e.g., Public Minutes only, or a focused diagnostic answer). For every track included — even under async chat threads — preserve its complete analytical skeleton and never collapse Track B into vague bullet summaries:
+Deliver both Track A and Track B by default, or only the narrower scope explicitly requested by the user (e.g., Public Minutes only, or a focused diagnostic answer).
+
+**Contracts over rigid layout**: Hold every epistemic contract (strict Track A/B isolation, exact computed metrics when available, verifiable anchors, hard vs. unconfirmed actions, inline 4-tuples for every L3 claim), while **scaling depth and layout to signal density and delivery medium**:
+- In **chat delivery** (default), prefer scannable per-topic/per-speaker structured blocks or compact tables over ultra-wide 9-column tables that wrap poorly in narrow chat panes; reserve the full multi-column matrix in `assets/template-private-intel.md` for saved file exports or wide formal documents.
+- **Never manufacture subtext to fill a table**: If a meeting or async thread is genuinely straightforward and aligned, state explicitly *"No material subtext detected"* rather than padding Track B with speculative L3 rows.
 
 ### Track A — Shareable Public Minutes
 - **Header**: Date (scheduled vs. actual duration if known), Participants (Spoke), Required Silent/Absent (only when the invite provides role metadata; otherwise label `Invited — Did Not Speak (role unspecified)`), Optional/CC Did Not Speak, Meeting Type, Core Objective & Status.
 - **Executive Summary**: 3–5 strictly factual bullets.
-- **Decisions**: Table with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors. Verify every `[Chat YYYY-MM-DD]` anchor matches its true source message date (never drift back a year).
+- **Decisions**: Table or concise list with Scope/Boundary, Rationale, and locatable anchors (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`). Explicitly mark any decision **superseded** by later follow-ups and cite both anchors. Verify every `[Chat YYYY-MM-DD]` anchor matches its true source message date (never drift back a year).
 - **Topic Breakdown**: Continuous chronological coverage from start to finish — never silently drop a middle block of turns/messages.
 - **Action Items**: `ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref`.
   - `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**.
@@ -24,8 +28,8 @@ Deliver both Track A and Track B by default, or only the narrower scope explicit
 
 ### Track B — Private Eyes-Only Intelligence Brief
 - **Core Goal Audit**: Stated agenda vs. real underlying stakes, alignment vs. pseudo-alignment, and elephant in the room. Add a concise **User POV Check** (consistent second person) if the user had low/zero airtime or supplied rough `[User Note]` priorities.
-- **Conversation Dynamics Snapshot**: Exact numbers from `transcript_stats.py` (never replace with `—`, never estimate from memory, and never add meta-comments such as "not a script" or "computed by script"). For explicitly requested chat-only runs, label as **Async Chat Activity**. Note verified tension hotspots (after reading the turns) and required-attendee silence only (never escalate optional/CC silence).
-- **Topic × Speaker Stance & Intent Matrix**: Every L3 row MUST include its own inline 4-tuple: **Inference + Locatable Verbatim Anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`) + Calibrated Confidence + Genuine Benign Alternative (Steelman)**. Never pool generic benign alternatives at the bottom of the brief.
+- **Conversation Dynamics Snapshot**: Exact numbers rendered from `speaker_metrics` (never replace with `—`, never estimate from memory, never add meta-comments about tooling; if no shell runtime was available, state that exact ratios were not computed and keep observations qualitative). For explicitly requested chat-only runs, label as **Async Chat Activity**. Note tension or drop-off only where reading the turns supports it, and required-attendee silence only (never escalate optional/CC silence).
+- **Topic × Speaker Stance & Intent**: Render as compact per-topic structured blocks in chat (or the formal matrix when exporting files). Every L3 claim MUST include its own inline 4-tuple: **Inference + Locatable Verbatim Anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`) + Calibrated Confidence + Genuine Benign Alternative (Steelman)**. Never pool generic benign alternatives at the bottom of the brief; if no material subtext surfaced, state so explicitly.
 - **Pseudo-Commitments & Hidden Blockers**: Audit unclosed promises, absent-assignee traps, and handoff fragilities without duplicating Track A's neutral tables.
 - **Active Lens Track B Additions** (e.g., Incentive & Friction Map / Authority Audit / Buying Committee & MEDDIC).
 - **Prioritized L4 Verification Probes**: Target **other stakeholders** (self-reflection stays in User POV Check), drafted in **first person** (`I / my / we`, never referring to the user by third-person name), each with Timing, Goal, low-friction phrasing in the target language, and Watch For signal.

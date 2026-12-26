@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Language-agnostic transcript parser, deterministic speaker stats, and chunk reader.
 
-Handles only what code does strictly better than an LLM:
-1. Lossless protocol parsing (WebVTT including blank-line-free Teams VTT with UUID
-   cue IDs and JSON-escaped connector exports, SubRip SRT, block/inline timestamps,
-   Speaker: text, or unlabeled text), plus de-duplication of repeated exports.
-2. Deterministic arithmetic: speaker talk ratios (Unicode-aware volume + duration),
-   turn counts, longest monologues, required/optional silence alerts, per-chunk
-   silence, second-half disengagement drops, and rapid back-and-forth hotspots.
-   Short interjections never break a monologue or create a hotspot.
+Handles only what code does strictly better than an LLM, and reports facts only;
+every judgement (who dissented, who dropped off, whether coverage is enough,
+whether two inputs are the same recording) belongs to the model.
+1. Protocol parsing: WebVTT (including blank-line-free Teams VTT and JSON-escaped
+   connector exports) and SubRip SRT are detected automatically. Other layouts are
+   parsed only when the caller names one with `--format`. Exact or subset repeats
+   of an export are dropped.
+2. Arithmetic: talk share (Unicode-aware volume and duration), turn counts, longest
+   uninterrupted runs, first/second-half volume, roster silence, coverage ratios.
 3. Low-token chunk extraction (`--summary-only` / `--chunk <id>`) for long meetings.
-4. Minimal output-hygiene check (`--check-hygiene`) ensuring no internal script
-   filenames or temp paths leaked and numbered sections are contiguous.
+4. Output-hygiene check (`--check-hygiene`): no script filenames or temp paths, no
+   unresolved anchors, contiguous section numbering.
 
 Zero semantic regexes. Zero locale packs. Zero external dependencies (Python 3 stdlib).
 """
@@ -41,34 +42,31 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 # Universal punctuation-aware transcript header patterns (ASCII + Unicode fullwidth colon)
 BLOCK_SPEAKER_TS_RE = re.compile(
-    r"^(?P<speaker>[^\s:\uff1a\[\]()\uff08\uff09][^:\uff1a\n]{0,40}?)\s+(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})(?:\s*[:\uff1a\-–—]\s+(?P<text>.+)|\s*)$"
+    r"^(?P<speaker>[^\s:\uff1a\[\]()\uff08\uff09][^:\uff1a\n]{0,120}?)\s+(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})(?:\s*[:\uff1a\-–—]\s+(?P<text>.+)|\s*)$"
 )
 BLOCK_TS_SPEAKER_RE = re.compile(
-    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})[\])]?\s+(?P<speaker>[^:\uff1a\n]{1,40})$"
+    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2})[\])]?\s+(?P<speaker>[^:\uff1a\n]{1,120})$"
 )
 INLINE_TS_SPEAKER_RE = re.compile(
-    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]?\s*(?:[-–—]\s*)?(?P<speaker>[^:\uff1a\n]{1,40}?)\s*[:\uff1a]\s*(?P<text>.+)$"
+    r"^[\[(]?(?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]?\s*(?:[-–—]\s*)?(?P<speaker>[^:\uff1a\n]{1,120}?)\s*[:\uff1a]\s*(?P<text>.+)$"
 )
 INLINE_SPEAKER_TS_RE = re.compile(
-    r"^(?P<speaker>[^:\uff1a\[\]()\uff08\uff09\n]{1,40}?)\s*[\[(](?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]\s*[:\uff1a]?\s*(?P<text>.+)$"
+    r"^(?P<speaker>[^:\uff1a\[\]()\uff08\uff09\n]{1,120}?)\s*[\[(](?P<ts>(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?)[)\]]\s*[:\uff1a]?\s*(?P<text>.+)$"
 )
 # Never split clock times or host:port ratios like "10:30" or "localhost:8080"
 SPEAKER_COLON_RE = re.compile(
-    r"^(?P<speaker>(?!https?://)(?!\d{1,2}:\d{2})[^\s:\uff1a\n][^:\uff1a\n]{0,36}?)\s*(?:(?<!\d)[:\uff1a]\s*|(?<=\d)[:\uff1a]\s+)(?P<text>.+)$"
+    r"^(?P<speaker>(?!https?://)(?!\d{1,2}:\d{2})[^\s:\uff1a\n][^:\uff1a\n]{0,120}?)\s*(?:(?<!\d)[:\uff1a]\s*|(?<=\d)[:\uff1a]\s+)(?P<text>.+)$"
 )
 
 HYGIENE_FORBIDDEN_RE = re.compile(
-    r"(?:transcript_stats\.py|parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/transcript_stats|/tmp/mi-[A-Za-z0-9_./-]*|\b(?:not\s+a\s+script|(?:from|via)\s+(?:a|the)\s+(?:helper\s+)?script)\b)",
+    r"(?:transcript_stats\.py|parse_transcript\.py|analyze_dynamics\.py|validate_output\.py|scripts/transcript_stats|/tmp/mi-[A-Za-z0-9_./-]*)",
     re.IGNORECASE,
 )
 UNRESOLVED_ANCHOR_RE = re.compile(r"(?:\b\d{1,2}:\?\?|\b\?\?:\d{2}|\[T#(?:\s|\b|\])|\[Chat\])")
 NUMBERED_HEADING_RE = re.compile(r"^##\s+(\d+)[.\u3001\uff0e]")
 ESCAPED_VTT_RE = re.compile(r'WEBVTT(?=[^\n"]{0,80}?\\+[rn])')
 
-# Turns at or below this size are interjections ("yeah", "ok", "got it"): they are
-# counted, but never break a monologue or contribute to a rapid-exchange hotspot.
-BACKCHANNEL_MAX_UNITS = 3
-MAX_HOTSPOTS = 8
+INPUT_FORMATS = ("auto", "vtt", "srt", "inline", "block", "colon", "plain")
 MAX_MERGED_TURN_SECONDS = 300.0
 MAX_MERGED_TURN_UNITS = 1200
 
@@ -163,11 +161,11 @@ def normalize_speaker(name: str | None, alias_map: dict[str, str]) -> str:
 
 def looks_like_speaker_name(candidate: str) -> bool:
     c = candidate.strip()
-    if not c or len(c) > 40 or c.startswith(("#", "-", "*", ">", "•")):
+    if not c or len(c) > 120 or c.startswith(("#", "-", "*", ">", "•")):
         return False
     if any(p in c for p in ("!", "?", ";", "\u3002", "\uff01", "\uff1f", "\uff1b", "http", "www.")):
         return False
-    if len(c.split()) > 5 or re.fullmatch(r"\d+(?:\.\d+)?", c):
+    if re.fullmatch(r"\d+(?:\.\d+)?", c):
         return False
     return True
 
@@ -249,41 +247,29 @@ def parse_vtt_or_srt(lines: list[str], alias_map: dict[str, str]) -> list[dict[s
     return turns
 
 
-def detect_and_parse(text: str, suffix: str, alias_map: dict[str, str]) -> tuple[str, list[dict[str, Any]]]:
+def detect_and_parse(
+    text: str, suffix: str, alias_map: dict[str, str], input_format: str = "auto"
+) -> tuple[str, list[dict[str, Any]]]:
     lines = text.splitlines()
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     if not non_empty:
         return "empty", []
 
-    first = non_empty[0].lstrip("\ufeff")
-    tc_hits = sum(1 for ln in non_empty if VTT_TIME_RE.search(ln))
-    if suffix == ".vtt" or first.upper().startswith("WEBVTT") or (
-        tc_hits >= 2 and any("." in ln for ln in non_empty if VTT_TIME_RE.search(ln))
-    ):
-        return "vtt", parse_vtt_or_srt(lines, alias_map)
-    if suffix == ".srt" or tc_hits >= 2:
-        return "srt", parse_vtt_or_srt(lines, alias_map)
+    if input_format == "auto":
+        first = non_empty[0].lstrip("\ufeff")
+        tc_hits = sum(1 for ln in non_empty if VTT_TIME_RE.search(ln))
+        if suffix == ".vtt" or first.upper().startswith("WEBVTT") or (
+            tc_hits >= 2 and any("." in ln for ln in non_empty if VTT_TIME_RE.search(ln))
+        ):
+            input_format = "vtt"
+        elif suffix == ".srt" or tc_hits >= 2:
+            input_format = "srt"
+        else:
+            input_format = "plain"
+    if input_format in ("vtt", "srt"):
+        return input_format, parse_vtt_or_srt(lines, alias_map)
 
-    inline_hits = sum(
-        1 for ln in non_empty
-        if (m := (INLINE_TS_SPEAKER_RE.match(ln) or INLINE_SPEAKER_TS_RE.match(ln)))
-        and looks_like_speaker_name(m.group("speaker"))
-    )
-    block_matches = [
-        m for ln in non_empty
-        if (m := (BLOCK_SPEAKER_TS_RE.match(ln) or BLOCK_TS_SPEAKER_RE.match(ln)))
-        and looks_like_speaker_name(m.group("speaker"))
-    ]
-    ts_vals = [v for m in block_matches if (v := ts_to_seconds(m.group("ts"))) is not None]
-    block_monotonic = True if len(ts_vals) < 2 else (
-        sum(1 for a, b in zip(ts_vals, ts_vals[1:]) if b >= a) / (len(ts_vals) - 1) >= 0.7
-    )
-    colon_hits = sum(
-        1 for ln in non_empty
-        if (m := SPEAKER_COLON_RE.match(ln)) and looks_like_speaker_name(m.group("speaker"))
-    )
-
-    if inline_hits >= 2 and inline_hits >= len(block_matches):
+    if input_format == "inline":
         turns: list[dict[str, Any]] = []
         for idx, raw in enumerate(lines, 1):
             ln = raw.strip()
@@ -298,7 +284,7 @@ def detect_and_parse(text: str, suffix: str, alias_map: dict[str, str]) -> tuple
                 turns[-1]["line_end"] = idx
         return "inline_timestamp", turns
 
-    if len(block_matches) >= 2 and block_monotonic:
+    if input_format == "block":
         turns, cur = [], None
         for idx, raw in enumerate(lines, 1):
             ln = raw.strip()
@@ -319,7 +305,7 @@ def detect_and_parse(text: str, suffix: str, alias_map: dict[str, str]) -> tuple
             turns.append(cur)
         return "block_timestamp", turns
 
-    if colon_hits >= 2 and colon_hits / max(1, len(non_empty)) >= 0.2:
+    if input_format == "colon":
         turns = []
         for idx, raw in enumerate(lines, 1):
             ln = raw.strip()
@@ -451,37 +437,7 @@ def format_chunk_text(data: dict[str, Any], chunk_id: int) -> tuple[bool, str]:
 
 
 def _new_speaker_stats(name: str) -> dict[str, Any]:
-    return {"speaker": name, "turns": 0, "substantive_turns": 0, "units": 0, "duration_sec": 0.0, "longest_monologue_units": 0, "longest_monologue_turn_id": None}
-
-
-def find_hotspots(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rapid two-speaker exchanges among substantive turns, strongest first."""
-    core = [t for t in turns if t["units"] > BACKCHANNEL_MAX_UNITS]
-    hotspots: list[dict[str, Any]] = []
-    i, n = 0, len(core)
-    while i < n:
-        sp_a, seg = core[i]["speaker"], core[i]["segment"]
-        if sp_a == "UNKNOWN":
-            i += 1
-            continue
-        j, pair, alts, prev = i + 1, {sp_a}, 1, sp_a
-        while j < n and core[j]["speaker"] != "UNKNOWN" and core[j]["segment"] == seg:
-            sp = core[j]["speaker"]
-            if sp not in pair:
-                if len(pair) < 2:
-                    pair.add(sp)
-                else:
-                    break
-            if sp != prev:
-                alts, prev = alts + 1, sp
-            j += 1
-        if len(pair) == 2 and alts >= 4:
-            sl = core[i:j]
-            hotspots.append({"speakers": sorted(pair), "turn_range": [sl[0]["turn_id"], sl[-1]["turn_id"]], "start_ts": sl[0]["start_ts"], "end_ts": sl[-1]["end_ts"] or sl[-1]["start_ts"], "alternations": alts})
-            i = j
-        else:
-            i += 1
-    return sorted(hotspots, key=lambda h: (-h["alternations"], h["turn_range"][0]))
+    return {"speaker": name, "turns": 0, "units": 0, "duration_sec": 0.0, "longest_monologue_units": 0, "longest_monologue_turn_id": None}
 
 
 def compute_stats(
@@ -505,17 +461,12 @@ def compute_stats(
         st = per_sp.setdefault(sp, _new_speaker_stats(sp))
         st["turns"] += 1
         st["units"] += u
-        if u > BACKCHANNEL_MAX_UNITS:
-            st["substantive_turns"] += 1
-        if u > st["longest_monologue_units"]:
-            st["longest_monologue_units"], st["longest_monologue_turn_id"] = u, t["turn_id"]
         key = (sp, t["segment"])
-        if u > BACKCHANNEL_MAX_UNITS or (run_key and key == run_key):
-            if key != run_key or sp == "UNKNOWN":
-                run_key, run_units, run_start = key, 0, t["turn_id"]
-            run_units += u
-            if run_units > st["longest_monologue_units"]:
-                st["longest_monologue_units"], st["longest_monologue_turn_id"] = run_units, run_start
+        if key != run_key or sp == "UNKNOWN":
+            run_key, run_units, run_start = key, 0, t["turn_id"]
+        run_units += u
+        if run_units > st["longest_monologue_units"]:
+            st["longest_monologue_units"], st["longest_monologue_turn_id"] = run_units, run_start
         if t["start_sec"] is not None and t["end_sec"] is not None:
             dur = max(0.0, t["end_sec"] - t["start_sec"])
             if dur > 0:
@@ -527,28 +478,22 @@ def compute_stats(
         per_sp.setdefault(name, _new_speaker_stats(name))
 
     speaker_metrics: list[dict[str, Any]] = []
-    disengagement_alerts: list[dict[str, Any]] = []
     for sp, st in sorted(per_sp.items(), key=lambda kv: (-kv[1]["units"], kv[0])):
         share = round((st["units"] / total_units) * 100, 1) if total_units > 0 else 0.0
         dur_share = round((st["duration_sec"] / total_dur) * 100, 1) if (has_dur and total_dur > 0) else None
-        tier = "silent" if st["turns"] == 0 else ("dominant" if share >= 35.0 else ("low" if share < 5.0 and sp != "UNKNOWN" else "active"))
-        if sp != "UNKNOWN" and early_u[sp] >= 80 and late_u[sp] <= early_u[sp] * 0.25 and len(turns) >= 12:
-            disengagement_alerts.append({"speaker": sp, "early_half_units": early_u[sp], "late_half_units": late_u[sp]})
         speaker_metrics.append({
             "speaker": sp,
-            "participation_tier": tier,
             "optional": sp in optional_silent,
             "turns": st["turns"],
-            "substantive_turns": st["substantive_turns"],
             "units": st["units"],
+            "first_half_units": early_u.get(sp, 0),
+            "second_half_units": late_u.get(sp, 0),
             "talk_share_pct": share,
             "duration_sec": round(st["duration_sec"], 1) if has_dur else None,
             "duration_share_pct": dur_share,
             "longest_monologue_units": st["longest_monologue_units"],
             "longest_monologue_turn_id": st["longest_monologue_turn_id"],
         })
-
-    hotspots = find_hotspots(turns)
 
     # Per-chunk silence alerts
     all_people = sorted({sp for sp in per_sp if sp != "UNKNOWN" and sp not in optional_silent} | set(roster))
@@ -560,27 +505,11 @@ def compute_stats(
             if missing:
                 chunk_silent.append({"chunk_id": ch["chunk_id"], "turn_range": [ch["start_turn"], ch["end_turn"]], "silent_speakers": missing})
 
-    disengaged = {a["speaker"] for a in disengagement_alerts}
-    md_rows = [
-        "| Speaker | Tier | Turns (Substantive) | Talk Share | Longest Monologue | Notable Signal |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
-    for m in speaker_metrics:
-        share = f"{m['talk_share_pct']}%" + (f" ({m['duration_share_pct']}% time)" if m["duration_share_pct"] is not None else "")
-        mono = f"{m['longest_monologue_units']} @ T{m['longest_monologue_turn_id']}" if m["longest_monologue_units"] > 0 else "0"
-        silent_note = "optional attendee, 0 turns" if m["optional"] else "0 turns (silent/absent)"
-        notes = [n for cond, n in ((m["participation_tier"] == "silent", silent_note), (m["speaker"] in disengaged, "2nd-half drop-off")) if cond]
-        md_rows.append(f"| {m['speaker']} | {m['participation_tier']} | {m['turns']} ({m['substantive_turns']}) | {share} | {mono} | {'; '.join(notes) or '—'} |")
-
     return {
         "speaker_metrics": speaker_metrics,
-        "stats_markdown_table": "\n".join(md_rows),
         "silence_alerts": silent_roster,
         "optional_silent": optional_silent,
         "chunk_silent_speakers": chunk_silent,
-        "disengagement_alerts": disengagement_alerts,
-        "rapid_exchange_hotspots": sorted(hotspots[:MAX_HOTSPOTS], key=lambda h: h["turn_range"][0]),
-        "rapid_exchange_hotspot_total": len(hotspots),
     }
 
 
@@ -615,23 +544,21 @@ def run_hygiene_check(paths: list[str]) -> int:
     return 0 if passed else 2
 
 
-def parse_source(text: str, suffix: str, alias_map: dict[str, str], merge: bool | None) -> tuple[str, list[dict[str, Any]], bool, float | None]:
+def parse_source(
+    text: str, suffix: str, alias_map: dict[str, str], merge: bool | None, input_format: str = "auto"
+) -> tuple[str, list[dict[str, Any]], bool, float | None]:
     """Parse one transcript payload; raise ValueError rather than silently dropping content."""
-    fmt, raw_turns = detect_and_parse(text, suffix, alias_map)
+    fmt, raw_turns = detect_and_parse(text, suffix, alias_map, input_format)
     if not raw_turns:
         raise ValueError("EMPTY_PARSE: non-empty input yielded 0 parsed turns; verify transcript format or export envelope.")
     timecodes = len(VTT_TIME_RE.findall(text))
     if timecodes >= 3 and len(raw_turns) < timecodes * 0.5:
         raise ValueError(f"MALFORMED_TRANSCRIPT: found {timecodes} timecodes but parsed only {len(raw_turns)} cues; check the export encoding/line breaks.")
-    # Measure true spoken time strictly from explicit cue [start_sec, end_sec] before merging or gap inference.
+    # Measure spoken time strictly from explicit cue [start_sec, end_sec] before merging;
+    # never infer end_sec from the next turn's start_sec (silent gaps are not speech).
     raw_spoken_sec = merged_spoken_seconds(raw_turns)
     should_merge = (fmt in ("vtt", "srt")) if merge is None else merge
     turns = merge_consecutive(raw_turns) if should_merge else raw_turns
-    for i, t in enumerate(turns):
-        if t["start_sec"] is not None and t["end_sec"] is None and i + 1 < len(turns):
-            nxt = turns[i + 1]["start_sec"]
-            if nxt is not None and nxt >= t["start_sec"]:
-                t["end_sec"], t["end_ts"] = nxt, format_ts(nxt)
     return fmt, turns, should_merge, raw_spoken_sec
 
 
@@ -644,22 +571,6 @@ def cue_signature(turns: list[dict[str, Any]]) -> set[tuple[Any, ...]]:
             re.sub(r"\s+", " ", t["text"]).strip(),
         )
         for t in turns
-    }
-
-
-def timing_keys(turns: list[dict[str, Any]]) -> set[tuple[Any, ...]]:
-    return {
-        (round(t["start_sec"], 1), t["speaker"])
-        for t in turns
-        if t["start_sec"] is not None
-    }
-
-
-def text_keys(turns: list[dict[str, Any]]) -> set[tuple[str, str]]:
-    return {
-        (t["speaker"], re.sub(r"\s+", " ", t["text"]).strip())
-        for t in turns
-        if t["text"].strip()
     }
 
 
@@ -729,14 +640,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--roster", default="", help="Comma/semicolon-separated required attendee names")
     parser.add_argument("--optional-roster", default="", help="Comma/semicolon-separated optional/CC attendee names")
     parser.add_argument("--alias-map", default="", help='JSON map of raw speaker labels to canonical names')
+    parser.add_argument("--format", dest="input_format", choices=INPUT_FORMATS, default="auto", help="Input layout. auto detects VTT/SRT and treats everything else as plain text. Name a layout only after reading the file: inline ('[00:01] Name: text'), block ('Name 00:01' then text lines), colon ('Name: text')")
     parser.add_argument("--merge-consecutive", action="store_true", help="Force merging adjacent same-speaker turns within 5s (auto-enabled for VTT/SRT)")
     parser.add_argument("--no-merge", action="store_true", help="Disable automatic VTT/SRT consecutive cue merging")
     parser.add_argument("--chunk-minutes", type=int, default=15, help="Chunk window in minutes (default: 15)")
-    parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Optional scheduled meeting duration in minutes; warns if captured duration is <25%% of scheduled")
-    parser.add_argument("--output-lang", default="", help="Optional target output language passthrough echoed in output as a recency reminder")
+    parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Meeting length in minutes to compare against; reports coverage ratios")
     parser.add_argument("--summary-only", action="store_true", help="Print stats + chunk index (without turns) to stdout; full JSON still saved if --output is set")
-    parser.add_argument("--markdown", action="store_true", help="Print pre-rendered Markdown stats table to stdout")
-    parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format")
+    parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format when the transcript is too large for a single read")
     parser.add_argument("--output", "-o", default="", help="Save full JSON output to file")
     parser.add_argument("--check-hygiene", nargs="+", metavar="FILE", help="Verify final Markdown files exist, are non-empty, leak no internal script/temp paths, and number sections contiguously")
     return parser.parse_args(argv)
@@ -778,7 +688,7 @@ def main(argv: list[str]) -> int:
             return 1
 
     _, first_suffix, first_text = raw_inputs[0]
-    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only or args.markdown):
+    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only):
         try:
             existing = json.loads(first_text)
             if isinstance(existing, dict) and "turns" in existing and "chunks" in existing:
@@ -788,9 +698,6 @@ def main(argv: list[str]) -> int:
                         print(out, file=sys.stderr)
                         return 1
                     print(out)
-                    return 0
-                if args.markdown and "stats_markdown_table" in existing:
-                    print(existing["stats_markdown_table"])
                     return 0
                 print(json.dumps({k: v for k, v in existing.items() if k != "turns"}, ensure_ascii=False, indent=2))
                 return 0
@@ -807,7 +714,9 @@ def main(argv: list[str]) -> int:
         for k, payload in enumerate(payloads or [raw_text], 1):
             label = name if len(payloads) <= 1 else f"{name}#{k}"
             try:
-                fmt, parsed, merged, raw_spoken = parse_source(payload, ".vtt" if payloads else suffix, alias_map, merge)
+                fmt, parsed, merged, raw_spoken = parse_source(
+                    payload, ".vtt" if payloads else suffix, alias_map, merge, "auto" if payloads else args.input_format
+                )
             except ValueError as exc:
                 print(f"Error: {label}: {exc}", file=sys.stderr)
                 return 1
@@ -817,14 +726,16 @@ def main(argv: list[str]) -> int:
     if deduplicated:
         warnings.append(f"DUPLICATE_SOURCES_DROPPED: {', '.join(deduplicated)} repeat another export of the same transcript.")
     if len(kept) > 1:
-        warnings.append("MULTIPLE_SEGMENTS: distinct transcripts were concatenated; confirm order and whether they belong to the same meeting.")
+        warnings.append(
+            "MULTIPLE_SEGMENTS: inputs that are not exact repeats were concatenated and their durations summed; "
+            "compare `sources` to confirm they are different recordings of one meeting, not two exports of the same one."
+        )
 
     turns: list[dict[str, Any]] = []
     chunks: list[dict[str, Any]] = []
     dur_sec: float | None = None
     spoken_dur_sec: float | None = None
-    counted_groups: list[dict[str, Any]] = []
-    overlapping_variants = False
+    source_facts: list[dict[str, Any]] = []
     for seg, src in enumerate(kept, 1):
         for t in src["turns"]:
             t["segment"] = seg
@@ -837,38 +748,19 @@ def main(argv: list[str]) -> int:
         ts_vals = [v for t in src["turns"] for v in (t["start_sec"], t["end_sec"]) if v is not None]
         seg_span = round(max(ts_vals) - min(ts_vals), 2) if len(ts_vals) >= 2 else None
         seg_spoken = src["raw_spoken_sec"]
-        tkeys = timing_keys(src["turns"])
-        xkeys = text_keys(src["turns"])
-        overlap_grp = next(
-            (
-                g for g in counted_groups
-                if (tkeys and g["tkeys"] and len(tkeys & g["tkeys"]) >= 0.5 * min(len(tkeys), len(g["tkeys"])))
-                or (xkeys and g["xkeys"] and len(xkeys & g["xkeys"]) >= 0.5 * min(len(xkeys), len(g["xkeys"])))
-            ),
-            None,
-        )
-        if overlap_grp is not None:
-            overlapping_variants = True
-            overlap_grp["tkeys"] |= tkeys
-            overlap_grp["xkeys"] |= xkeys
-            if seg_span is not None:
-                overlap_grp["span"] = max(overlap_grp["span"] or 0.0, seg_span)
-            if seg_spoken is not None:
-                overlap_grp["spoken"] = max(overlap_grp["spoken"] or 0.0, seg_spoken)
-        else:
-            counted_groups.append({"tkeys": set(tkeys), "xkeys": set(xkeys), "span": seg_span, "spoken": seg_spoken})
-
-    if overlapping_variants:
-        warnings.append(
-            "OVERLAPPING_NEAR_DUPLICATE_SOURCES: multiple inputs share >=50% cue timestamps/speakers; "
-            "all unique turns were retained without double-counting overlapping duration."
-        )
-    spans_present = [g["span"] for g in counted_groups if g["span"] is not None]
-    if spans_present:
-        dur_sec = round(sum(spans_present), 2)
-    spokens_present = [g["spoken"] for g in counted_groups if g["spoken"] is not None]
-    if spokens_present:
-        spoken_dur_sec = round(sum(spokens_present), 2)
+        if seg_span is not None:
+            dur_sec = round((dur_sec or 0.0) + seg_span, 2)
+        if seg_spoken is not None:
+            spoken_dur_sec = round((spoken_dur_sec or 0.0) + seg_spoken, 2)
+        source_facts.append({
+            "segment": seg,
+            "name": src["name"],
+            "turns": len(src["turns"]),
+            "first_ts": format_ts(min(ts_vals)) if ts_vals else None,
+            "last_ts": format_ts(max(ts_vals)) if ts_vals else None,
+            "span_seconds": seg_span,
+            "spoken_seconds": seg_spoken,
+        })
 
     speakers = sorted({t["speaker"] for t in turns if t["speaker"] != "UNKNOWN"})
     has_speakers = len(speakers) > 0
@@ -886,9 +778,9 @@ def main(argv: list[str]) -> int:
     total_units = sum(t["units"] for t in turns)
 
     if not has_speakers:
-        warnings.append("NO_SPEAKER_LABELS: Degrade speaker attribution to topic clusters and cap subtext confidence at Low.")
+        warnings.append("NO_SPEAKER_LABELS: parsed without speaker attribution; if the source does label speakers, re-run with --format.")
     elif len(speakers) == 1:
-        warnings.append("SINGLE_SPEAKER_DETECTED: Verify whether diarization collapsed multiple participants.")
+        warnings.append("SINGLE_SPEAKER_DETECTED: the transcript carries only one speaker label.")
     if not has_ts:
         warnings.append("NO_TIMESTAMPS: Use line numbers and [T<turn_id>] anchors.")
     coverage_ratio_pct: float | None = None
@@ -896,34 +788,22 @@ def main(argv: list[str]) -> int:
     if args.scheduled_minutes > 0:
         sched_sec = args.scheduled_minutes * 60.0
         if dur_sec is None:
-            warnings.append(
-                f"COVERAGE_UNVERIFIABLE: Transcript lacks timestamps to verify coverage against scheduled "
-                f"{args.scheduled_minutes:g}m; verify completeness against calendar/recording metadata before synthesizing full subtext."
-            )
+            warnings.append(f"DURATION_COVERAGE: captured length unknown (no timestamps) against {args.scheduled_minutes:g}m.")
         else:
             coverage_ratio_pct = round((dur_sec / sched_sec) * 100.0, 1)
+            spoken_note = ""
             if spoken_dur_sec is not None:
                 spoken_coverage_ratio_pct = round((spoken_dur_sec / sched_sec) * 100.0, 1)
-            if coverage_ratio_pct < 25.0 or (spoken_coverage_ratio_pct is not None and spoken_coverage_ratio_pct < 10.0):
-                spoken_note = f", spoken {format_ts(spoken_dur_sec)} ({spoken_coverage_ratio_pct}%)" if spoken_coverage_ratio_pct is not None else ""
-                warnings.append(
-                    f"INCOMPLETE_TRANSCRIPT_DURATION: Captured span {format_ts(dur_sec)} ({coverage_ratio_pct}%{spoken_note}) of scheduled "
-                    f"{args.scheduled_minutes:g}m; expand the full calendar event record for plural transcript URLs and check native text-transcript sources "
-                    f"(do not treat video-file metadata as proof no transcript exists) before stopping to ask the user."
-                )
-            elif coverage_ratio_pct < 60.0:
-                warnings.append(
-                    f"PARTIAL_COVERAGE_CHECK: Captured span {format_ts(dur_sec)} ({coverage_ratio_pct}%) of scheduled "
-                    f"{args.scheduled_minutes:g}m; verify against full calendar/recording metadata that no additional segments were missed."
-                )
-    if total_units > 12000 or (dur_sec is not None and dur_sec > 5400):
-        warnings.append("LONG_MEETING: Process chunk-by-chunk via --chunk <id> to prevent middle-section drop.")
+                spoken_note = f"; spoken {format_ts(spoken_dur_sec)} ({spoken_coverage_ratio_pct}%)"
+            warnings.append(
+                f"DURATION_COVERAGE: captured {format_ts(dur_sec)} of {args.scheduled_minutes:g}m ({coverage_ratio_pct}%){spoken_note}."
+            )
 
     stats = compute_stats(turns, chunks, roster, silent_roster, optional_silent)
     result = {
-        "schema_version": "2.3",
-        **({"target_output_language": args.output_lang.strip()} if args.output_lang.strip() else {}),
+        "schema_version": "3.1",
         "source_files": [k["name"] for k in kept],
+        "sources": source_facts,
         "deduplicated_sources": deduplicated,
         "detected_format": "+".join(sorted({k["format"] for k in kept})),
         "merged_consecutive": any(k["merged"] for k in kept),
@@ -941,7 +821,6 @@ def main(argv: list[str]) -> int:
         "speakers": speakers,
         "expected_roster": roster,
         "optional_roster": optional_roster,
-        "recommended_map_reduce": len(chunks) >= 4 or total_units > 12000,
         "quality_warnings": warnings,
         **stats,
         "chunks": chunks,
@@ -954,8 +833,6 @@ def main(argv: list[str]) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(encoded + "\n", encoding="utf-8")
         print(f"Parsed {len(turns)} turns ({result['detected_format']}, merged={result['merged_consecutive']}) -> {out_path}", file=sys.stderr)
-    if args.output_lang.strip():
-        print(f"Target output language: {args.output_lang.strip()}", file=sys.stderr)
 
     if args.chunk > 0:
         ok, out = format_chunk_text(result, args.chunk)
@@ -963,8 +840,6 @@ def main(argv: list[str]) -> int:
             print(out, file=sys.stderr)
             return 1
         print(out)
-    elif args.markdown:
-        print(result["stats_markdown_table"])
     elif args.summary_only:
         print(json.dumps({k: v for k, v in result.items() if k != "turns"}, ensure_ascii=False, indent=2))
     elif not args.output:

@@ -4,9 +4,9 @@ Rules:
 1. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
 2. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 3. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes.
-4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, CLI commands, or meta-notes like "not a script"). Deliver in chat by default; save to disk only when asked.
+4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, CLI commands, or meta-notes about tooling). Deliver in chat by default; save to disk only when asked.
 5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due/target date must be on or after the meeting date, and every `[Chat YYYY-MM-DD]` anchor must match its true source message date (never drift back a year). Never mark an action Confirmed if the due date is vague or the owner was absent.
-6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`. Do not synthesize a full meeting report if the live transcript is missing or covers `<25%` of the scheduled call — stop and ask the user first.
+6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`.
 7. When follow-ups changed a decision, mark the original as superseded and cite both.
 -->
 

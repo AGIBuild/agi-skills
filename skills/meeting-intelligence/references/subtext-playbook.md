@@ -25,7 +25,7 @@ Never collapse fact, explicit intent, and psychological speculation into one sen
 
 ## 2. Seven Pragmatic Signal Categories
 
-Evaluate these seven universal pragmatic dimensions directly in the transcript's native language and conversational context (what was asked right before, who interrupted, whether the speaker answered or dodged, and who went silent in `chunk_silent_speakers` / `disengagement_alerts`). Do not limit yourself to literal keyword matches — recognize sarcasm, indirect hedging, cultural politeness norms, and contextual omissions across any language.
+Evaluate these seven universal pragmatic dimensions directly in the transcript's native language and conversational context (what was asked right before, who interrupted, whether the speaker answered or dodged, and who went silent per chunk or dropped off in the second half). Do not limit yourself to literal keyword matches — recognize sarcasm, indirect hedging, cultural politeness norms, and contextual omissions across any language.
 
 ### 1. Polite Pushback / False Consensus
 - **Linguistic cues**: "Makes sense in principle, but...", "Love the direction, though...", "Not against it, just worried about..."
@@ -44,12 +44,12 @@ Evaluate these seven universal pragmatic dimensions directly in the transcript's
 - **Diagnostic test**: Inspect the 2–3 turns immediately following any direct question. If the concrete question remained unanswered by meeting end, log both the **unanswered question** and the **deflection pattern**.
 
 ### 5. Strategic Silence / Missing Voices
-- **Behavioral cue**: A decision impacts Stakeholder X's system, budget, or team, yet X had `0` turns on that topic (or `participation_tier: silent` / `low`, or dropped out in the second half via `disengagement_alerts` / `chunk_silent_speakers`).
+- **Behavioral cue**: A decision impacts Stakeholder X's system, budget, or team, yet X had `0` turns on that topic, spoke very little, or dropped out in the second half (compare first/second-half volume and `chunk_silent_speakers`).
 - **Diagnostic test**: Silence in a group call rarely means enthusiastic buy-in. Check whether silence came from: (a) disagreement the speaker felt unsafe voicing, (b) confusion/disengagement, or (c) waiting to veto offline via their manager.
 
 ### 6. Authority Override / HiPPO Effect
 - **Behavioral cue**: Junior or specialist participants voice concrete concerns early; a senior voice states a strong preference or impatience; prior critics abruptly fall silent or switch to short backchannels ("OK", "got it", "sure").
-- **Diagnostic test**: Cross-check `disengagement_alerts` and sudden turn-length drops right after a dominant speaker's longest monologue. Flag execution risk: surface compliance often turns into silent delay.
+- **Diagnostic test**: Look for sudden turn-length drops right after a dominant speaker's longest run. A two-word "No" or "I disagree" is still dissent; judge by meaning, not length. Flag execution risk: surface compliance often turns into silent delay.
 
 ### 7. Weasel Commitments / Pseudo-Actions
 - **Linguistic cues**: "I'll look into it", "Let's circle back", "Try to get it done soon", "We should all keep an eye on this", "Take it offline."

@@ -9,7 +9,7 @@ metadata:
 
 Route every request through structured intake first, load only the matching workflow and domain references, and deliver chief-of-staff grade dual-track intelligence: **what was decided, what each stakeholder explicitly wants, what latent signals surfaced, which commitments are real vs. hollow, and what to do next.**
 
-Built on an **Agent-Native split**: one thin, language-agnostic script (`scripts/transcript_stats.py`, Python 3 stdlib) handles protocol parsing, exact arithmetic, and long-meeting chunking; the model owns routing, discovery, pragmatics, multilingual rendering, and audience judgment.
+Built on an **Agent-Native split**: one thin, language-agnostic script (`scripts/transcript_stats.py`, Python 3 stdlib) does protocol parsing, exact arithmetic, and long-meeting chunking, and reports facts only. The model owns every judgement: routing, discovery, coverage, dissent and drop-off, pragmatics, rendering, and audience.
 
 ## Step 0: Structured Intake & Language Lock (Do This First)
 
@@ -19,7 +19,7 @@ Before calling any tool, classify the request along four dimensions and hold the
    - An explicit language instruction wins (including per-track choices).
    - Otherwise, **match the language of the user's own prompt words** — even 1–2 words in another language override everything else. Ignore `/meeting-intelligence`, URLs, file paths, this English skill text, English tool outputs, and English transcripts.
    - Fall back to the transcript's dominant language **only** when the user gave zero natural-language words (bare command + path/URL).
-   - **Start Anchor (prevents drift across long tool chains):** Emit your first brief progress update **in the locked Target Output Language** before calling retrieval tools, and pass `--output-lang "<target language>"` when running `scripts/transcript_stats.py`. Never copy English headings from this skill or its references verbatim when the target language is non-English.
+   - **Start Anchor (prevents drift across long tool chains):** Emit your first brief progress update **in the locked Target Output Language** before calling retrieval tools. Never copy English headings from this skill or its references verbatim when the target language is non-English.
 2. **Determine User Intent & Scope:**
    - Default: **Track A (Shareable Public Minutes) + Track B (Private Eyes-Only Brief)**.
    - Honor narrower asks (e.g., Public Minutes only, or a focused diagnostic question).
@@ -52,7 +52,7 @@ Load strictly on demand (every link is one level deep from this file):
   - Cross-Functional Alignment / Resource Negotiation → [references/lens-alignment.md](references/lens-alignment.md)
   - Client / Sales / Commercial Negotiation → [references/lens-client.md](references/lens-client.md)
   - 1-on-1 / Postmortem / Recurring Sync → [references/lens-other.md](references/lens-other.md)
-- **Only when prior minutes exist OR a live call has post-call async follow-up chat**: [references/cross-meeting-diff.md](references/cross-meeting-diff.md)
+- **Only when prior minutes exist, multiple meetings are analyzed together, OR a live call has post-call async follow-up chat**: [references/cross-meeting-diff.md](references/cross-meeting-diff.md)
 - **Canonical full templates** (load when exporting files or producing full formal minutes): [assets/template-public-minutes.md](assets/template-public-minutes.md) and [assets/template-private-intel.md](assets/template-private-intel.md)
 
 ## Non-Negotiable Contracts
@@ -61,27 +61,31 @@ Load strictly on demand (every link is one level deep from this file):
 2. **Dual-Track Isolation**: Track A must pass a strict **Audience Test** (safe to forward verbatim to every attendee, absent invitee, or client CFO — zero subtext, confidence tags, or internal framing). Track B is eyes-only.
 3. **Grounded L3 Subtext (4-Tuple)**: Every L3 claim in Track B MUST pair inline: **inference + locatable anchor (`[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` + quote) + calibrated confidence + genuine benign alternative (Steelman)**.
 4. **Hard Commitments & Chronology**: `Confirmed` requires **single attending Owner + observable Deliverable + concrete `YYYY-MM-DD` date (`>= meeting date`)**; everything else (absent owner, vague timeline) is `Unconfirmed`. Anchor every `[Chat YYYY-MM-DD]` to its true source message date and resolve future deadlines explicitly against the real meeting date (including Nov–Jan year rollover; never drift back a year).
-5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); **never** mention script names, `scripts/`, temp paths, CLI commands, preprocessing steps, or meta-notes like "not a script" in outputs; never write temp files inside this skill's directory.
+5. **Deterministic Arithmetic & Zero Tooling Leakage**: Use `scripts/transcript_stats.py` for stats (never eyeball); if the host environment has no shell/Python runtime, state transparently that exact numeric talk-share metrics could not be computed and give qualitative participation observations only. **Never** mention script names, `scripts/`, temp paths, CLI commands, preprocessing steps, or meta-notes about tooling in outputs; never write temp files inside this skill's directory.
 
-## Production Gotchas (Sanitized Anti-Patterns From Real Runs)
+## Coverage Rule (Blocking for Link Discovery)
 
-Avoid these recurring failure modes before acting:
+When retrieving a live call from a **meeting or channel link**, never write call-level minutes or subtext when most of the call is missing: the conclusions come out inverted. (If the user intentionally pasted or supplied a local excerpt in Workflow A, analyze what they gave and state the partial scope transparently.)
 
-| Anti-Pattern (Do NOT Do) | Failure Mode | Required Alternative |
-| :--- | :--- | :--- |
-| Stopping at the chat connector on a meeting/channel link | Misses a multi-hour live call and inverts speaker dominance and decisions | Always cross-query native Calendar and Enterprise Search for the live call |
-| Trusting a calendar search's singular `transcriptUrl` or flat attendee list | Recording restarts leave a 1–2 min stub in `[0]` while the full call sits in `[1]`, and optional invitees get mislabeled `Required` | **Read the full calendar event document itself** to extract plural transcript URLs and explicit optional/RSVP roles |
-| Treating Cloud Drive `.mp4` errors (`FILE_TOO_LARGE` / `isTranscriptionAllowed: false`) as "no transcript" or opening SSO video links in an unauthenticated browser | Falsely declares transcription off while a readable VTT sits on the calendar event, or stalls on corporate MFA | Exhaust full calendar-event & text-transcript sources first; never judge text availability from `.mp4` metadata |
-| Synthesizing full Track A/B & L3 subtext from a `< 25%` opening stub | Produces confident, inverted conclusions from <5% of the conversation | Trigger the Coverage Sufficiency Stop Gate and ask the user before analyzing |
-| Letting long English tool chains overwrite a 1–2 word non-English prompt (or copying English reference headings verbatim) | Delivers English output for a non-English request | Emit the first progress line in the locked language, pass `--output-lang`, and translate every heading |
-| Mixing async chat into live talk share, leaving stale saved files after a correction turn, or leaking `02:??` / bare `[Chat]` / `"not a script"` | Distorts participation metrics, leaves contradictory artifacts, and breaks hygiene | Keep live call stats separate from async follow-ups, refresh saved files on corrections, and run `--check-hygiene` |
+- Compare what you captured with how long the call actually ran. Recording metadata and chat cues come first; the scheduled length is the fallback (`--scheduled-minutes` reports the ratios).
+- **Stop** if there is no live-call transcript, or it holds less than about a quarter of the call.
+- Otherwise judge. A meeting may simply have ended early, and a single speaker is not a failure. If you cannot tell whether material content is missing, say so and ask.
+- When you stop, reply in the Target Output Language with what you checked, the gap, how to unblock it, and the option of a chat-only summary with no call-level conclusions.
+
+## Gotchas (Facts You Cannot Guess)
+
+- Chat tools rarely return recordings or transcripts. No transcript in chat does not mean none exists.
+- Calendar search and meeting-lookup results are often summaries: one transcript link can stand for several recording segments (the first may be a short false start), and attendee optional/RSVP flags get dropped. The full event record usually has all of them.
+- Recording folders often hold only video. An unreadable video file, or transcription flags on it, says nothing about whether a text transcript exists on the meeting or calendar record.
+- Video players behind SSO cannot be read by an unauthenticated browser; go there only if the user offers to sign in.
+- Long English tool output pulls replies back to English. Recheck the locked language before sending.
 
 ## Step 3: 4-Gate Pre-Delivery Check
 
 Before responding (for high-stakes executive or client calls, run via a fresh-context Critic subagent when available):
 
 1. **Language Gate (Blocking)**: Does your first sentence, every heading (translated — never copied verbatim from English references), and all body prose match the locked Target Output Language (honoring any explicit per-track language split)? If you drifted to English on a non-English prompt, rewrite completely before sending.
-2. **Coverage & Discovery Gate (Blocking for Links)**: If a live call exists, did you expand the **full calendar event document** for plural transcript URLs and verify captured duration matches the scheduled/actual call (without misreading `.mp4` video metadata as proof of no transcript)? If the full text transcript is still missing or covers `< 25%` of the scheduled call, **STOP** — do not synthesize speculative Track A/B or L3 subtext; ask the user for access or the full transcript first.
+2. **Coverage Gate (Blocking)**: Does the Coverage Rule allow synthesis, after you collected every segment you could reach?
 3. **Structure, Evidence & Chronology Gate**: Are requested scope/tracks strictly isolated (with Track A audience-safe), continuously covering all topics, with active lens additions included, every `[Chat YYYY-MM-DD]` anchored to its true source date and every deadline verified against the meeting date (including Nov–Jan rollover), zero bare `[Chat]` or `??` anchors, honest attendee roles (never label everyone `Required` when the invite lacks role metadata), inline L3 4-tuples, first-person L4 probes targeting other people (never calling the user by third-person name), and no escalated optional/CC silence?
 4. **Hygiene & Cleanup Gate**: If files were requested and saved, run `python3 "<skill_dir>/scripts/transcript_stats.py" --check-hygiene <public_file> <private_file>` and fix any exit-code-`2` finding. Delete `<run_dir>` before finishing. If Track A's language differs from the meeting's spoken language, add one brief line offering a meeting-language version before forwarding.
 
