@@ -10,11 +10,19 @@ A meeting link is a container. Before drafting anything, collect:
 2. **The calendar record**: scheduled length and each invitee's required/optional role.
 3. **The chat timeline**, during and after the call, including system and recording events.
 
-## Where To Look
+## Where To Look (2-Hop Discovery + Reconciliation)
 
-Start with the chat thread to get the title, date, and participants, then read the **full calendar event record**. **Important**: even the full event response often exposes a singular top-level transcript URL and inlines only the first short VTT preview — scan the event's complete metadata/escaped JSON fields for plural transcript URL arrays (and full attendee `isOptional`/RSVP details) and fetch every distinct transcript URL separately. Use whatever else the workspace offers until the goal is met: a meeting-transcript API, workspace search for text transcript documents, or drive search for text files. Stick to native workspace sources and do not detour to unconnected third-party note apps when native recordings exist.
+1. **Chat Timeline First**: Pull all messages in the meeting thread for title, date, participants, and post-call follow-ups. Remember Graph/chat APIs often collapse call/recording cards into empty `<systemEventMessage/>` entries with no attachments — empty system events confirm call activity happened even when no recording link appears in chat.
+2. **2-Hop Calendar Event Discovery (Mandatory — Do Not Stop at Lookup Summaries)**:
+   - **Hop 1**: Query calendar/meeting-lookup or workspace search using the title, date, and participants to get `event.url` / `event.id` and `scheduled_minutes`. **Never treat a lookup response as the full event record**, even when it already shows description, attendees, and a single `transcriptUrl`.
+   - **Hop 2**: Call the document reader / full get-event tool on `event.url` / `event.id`. Because full event responses frequently still expose a singular top-level transcript URL and inline only a short opening VTT preview while hiding additional segment URLs inside double-escaped JSON metadata, run:
+     ```bash
+     python3 "<skill_dir>/scripts/transcript_stats.py" --extract-urls --stdin
+     ```
+     (or pass a saved payload file) to extract every deduplicated `transcript_urls` entry, verbatim `iso_dates`, and `optional_attendees` / `non_optional_attendees` losslessly. Fetch **every** distinct URL in `transcript_urls` separately.
+3. **Recording-vs-Transcript Reconciliation**: Cross-check workspace search / `/Recordings` purely as a **recording inventory** (how many recording segments & total span exist — never read `.mp4` bytes or treat video metadata flags as proof no text transcript exists). If you observe more recording segments (or a much longer recording span) than the transcripts you fetched, verify you fetched every URL from Step 2 and search native text-transcript sources before ever considering the Coverage Rule stop. Stick to native workspace sources and skip unconnected third-party note apps when native recordings exist.
 
-If the record gives no attendee roles, check `To:`/`Cc:` in the invite body; otherwise label people `Invited (role unspecified)`. Pass required invitees to `--roster` and only truly optional/CC invitees to `--optional-roster`.
+If the full event still omits attendee roles, check `To:`/`Cc:` in the invite body; otherwise label people `Invited (role unspecified)`. Pass required invitees to `--roster` and only truly optional/CC invitees to `--optional-roster`.
 
 ## Parse And Check
 

@@ -76,9 +76,9 @@ When retrieving a live call from a **meeting or channel link**, never write call
 
 ## Gotchas (Facts You Cannot Guess)
 
-- Chat tools rarely return recordings or transcripts. No transcript in chat does not mean none exists.
-- Calendar search and meeting-lookup results are often summaries: one transcript link can stand for several recording segments (the first may be a short false start), and attendee optional/RSVP flags get dropped. **Even the full calendar event response often still exposes a singular top-level transcript URL and inlines only the first short VTT preview** — inspect the event's complete metadata/escaped JSON fields for plural transcript URL lists and fetch every distinct transcript URL separately.
-- Recording folders often hold only video. An unreadable video file, or transcription flags on it, says nothing about whether a text transcript exists on the meeting or calendar record.
+- **Chat & channel APIs hide calls**: Message APIs rarely return transcripts, default to 20–50 newest root posts (omitting thread replies), and collapse recording cards into empty `<systemEventMessage/>` entries. On a channel link, always build a 3-plane inventory (posts + replies, workspace search, and Team `/Recordings` folder as a count/span inventory) before concluding what meetings exist.
+- **2-hop calendar discovery & escaped plural URLs**: Calendar/meeting-lookup results are **summaries** even when they look complete — always do a 2nd hop by reading `event.url` with the document reader / full get-event tool. Even that response often exposes a singular top-level transcript URL and inlines only a short opening VTT preview while hiding full segment URLs inside double-escaped JSON metadata; pipe dense event payloads to `scripts/transcript_stats.py --extract-urls --stdin` so every segment URL, attendee optionality record, and verbatim `YYYY-MM-DD` date is extracted losslessly, and fetch every distinct transcript URL.
+- **Video folders are inventory, not text**: Recording folders often hold only `.mp4` files. An unreadable video (`FILE_TOO_LARGE`) or video metadata flag (`isTranscriptionAllowed: false`) says nothing about whether a text transcript exists on the calendar/meeting record.
 - Do not waste turns on unconnected third-party note apps when native workspace recordings exist; do not open an unauthenticated browser to an SSO video player unless the user offers to sign in.
 - Long English tool output pulls replies back to English. Recheck the locked language before sending.
 

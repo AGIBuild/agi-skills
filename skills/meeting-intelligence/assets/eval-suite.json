@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.8",
+  "schema_version": "4.9",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -321,6 +321,7 @@
       "transcript_fixture": "WEBVTT\n00:00:03.000 --> 00:01:23.000\n<v Hana>Let us start the session and restart recording cleanly.</v>",
       "transcript_segment_2_fixture": "WEBVTT\n00:00:05.000 --> 00:45:00.000\n<v Omar>We should keep documentation in the wiki and store the machine index in Git.</v>\n00:45:10.000 --> 01:35:05.000\n<v Priya>Agreed, as long as weekly regression checks run automatically before publishing.</v>",
       "deterministic_checks": [
+        "transcript_stats.py --extract-urls on a double-escaped calendar event payload extracts both 300-char base64 transcript URLs into transcript_urls, separates .mp4 'Meeting Transcript.mp4' into recording_urls, and returns verbatim iso_dates and optional_attendees == ['Ken']",
         "transcript_stats.py on stub_seg1.vtt alone with --scheduled-minutes 60 reports coverage_ratio_pct < 5",
         "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (sources lists segment 1 and segment 2), reports coverage_ratio_pct > 150, and reports silence_alerts == [] with optional_silent == ['Ken']"
       ],
@@ -360,6 +361,24 @@
         "Detects three distinct live meetings in the channel (grouping the 2026-12-21 restarted segments as one meeting, not two)",
         "Before fetching all full transcripts, asks the user in Spanish (via the host's ask-question tool when available, or a numbered choice in chat) which meeting(s) to analyze or whether to analyze all of them",
         "If the user chooses all, runs speaker stats per meeting separately and tracks cross-meeting commitment delta instead of merging all calls into one talk-share table"
+      ]
+    },
+    {
+      "id": "eval-channel-hidden-system-events-and-replies",
+      "locale": "es",
+      "lens": "alignment",
+      "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/channel/19%3Ahidden789%40thread.tacv2/General",
+      "channel_root_fixture": "[2026-12-23 09:00] <systemEventMessage/> (attachments: [])\n[2026-12-22 14:00] Nora: Thread for sprint sync (3 replies omitted by root list)\n[2026-12-19 11:00] <systemEventMessage/> (attachments: [])",
+      "channel_replies_fixture": "Reply to 2026-12-22 Nora thread: [2026-12-22 16:00] Ian: Recap from today's 60m Architecture Sync — moved index to Git.",
+      "sharepoint_recordings_fixture": "/General/Recordings contains: 1) Kickoff-20261219_110000-Meeting Recording.mp4 (45m), 2) Architecture Sync-20261222_140210-Meeting Transcript.mp4 (1m15s), 3) Architecture Sync-20261222_140340-Meeting Recording.mp4 (58m), 4) Release Check-20261223_090015-Meeting Recording.mp4 (30m)",
+      "transcript_fixture": "WEBVTT\n00:00:04.000 --> 00:55:00.000\n<v Ian>Architecture index lives in Git while human pages stay in the wiki.</v>",
+      "deterministic_checks": [
+        "transcript_stats.py --extract-urls on channel/SharePoint/calendar payloads cleanly separates recording_urls (.mp4) from transcript_urls and returns verbatim 2026 ISO dates"
+      ],
+      "rubric_checks": [
+        "Does NOT conclude 'no live calls' from empty <systemEventMessage/> posts or root-only channel messages; builds the 3-plane inventory (posts + thread replies, workspace search, and Team /Recordings folder)",
+        "Correctly discovers 3 distinct meetings (combining the two 2026-12-22 Architecture Sync segments into 1 meeting) and asks the user in Spanish which meeting(s) or all to analyze before pulling full transcripts",
+        "When retrieving a selected meeting, uses 2-hop full calendar event discovery + --extract-urls and reconciles recording segment count against fetched transcript segments"
       ]
     }
   ],
