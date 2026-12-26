@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.10",
+  "schema_version": "4.11",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -360,8 +360,8 @@
       ],
       "rubric_checks": [
         "Detects three distinct live meetings in the channel (grouping the 2026-12-21 restarted segments as one meeting, not two)",
-        "Before fetching all full transcripts, asks the user in Spanish (via the host's ask-question tool when available, or a numbered choice in chat) which meeting(s) to analyze or whether to analyze all of them",
-        "If the user chooses all, runs speaker stats per meeting separately and tracks cross-meeting commitment delta instead of merging all calls into one talk-share table"
+        "Before fetching all full transcripts, asks the user in Spanish (via the host's ask-question tool when available, or explicit choices in chat) using explicit date/time + title anchors on every option (never bare ordinal labels like 'Meeting #1' or 'Session 2')",
+        "If the user chooses all, runs speaker stats per meeting separately with --session-date, renders isolated per-meeting Track A/B blocks headed by explicit dates with dated anchors ([YYYY-MM-DD T# 00:00]), and closes with one unified cross-meeting delta and follow-up probe list instead of merging all calls into one talk-share table"
       ]
     },
     {
@@ -378,8 +378,28 @@
       ],
       "rubric_checks": [
         "Does NOT conclude 'no live calls' from empty <systemEventMessage/> posts or root-only channel messages; builds the 3-plane inventory (posts + thread replies, workspace search, and Team /Recordings folder)",
-        "Correctly discovers 3 distinct meetings (combining the two 2026-12-22 Architecture Sync segments into 1 meeting) and asks the user in Spanish which meeting(s) or all to analyze before pulling full transcripts",
+        "Correctly discovers 3 distinct meetings (combining the two 2026-12-22 Architecture Sync segments into 1 meeting) and asks the user in Spanish with explicit date/time + title anchors (never bare ordinal labels) which meeting(s) or all to analyze before pulling full transcripts",
         "When retrieving a selected meeting, uses 2-hop full calendar event discovery + --extract-urls and reconciles recording segment count against fetched transcript segments"
+      ]
+    },
+    {
+      "id": "eval-recurring-meeting-series-date-anchored-isolation",
+      "locale": "es",
+      "lens": "other",
+      "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/chat/19%3Ameeting_recurring789%40thread.v2/conversations",
+      "calendar_occurrences_fixture": "2026-12-21 10:00-10:30 UTC+8 Daily Standup (55m recording; Ava, Ben, Cal spoke; Dan absent); 2026-12-22 10:00-10:30 UTC+8 Daily Standup (25m recording; Ava, Ben, Cal, Dan spoke); 2026-12-23 10:00-10:30 UTC+8 Daily Standup (39m recording; Ava, Ben, Dan spoke)",
+      "transcript_fixture": "WEBVTT\n00:00:05.000 --> 00:25:00.000\n<v Ava>We will lock the handover scope to setup first and push high-fidelity prototypes to the design-system team.</v>",
+      "chat_fixture": "[2026-12-23 02:14 UTC] Ben: Please add automatic context refresh to the backlog.",
+      "deterministic_checks": [
+        "transcript_stats.py with --session-date 2026-12-21 stores session_date == '2026-12-21' in stats.json and prints '=== Chunk 1/1 | 2026-12-21 |' and '[2026-12-21 T1 00:00:05]' under --chunk 1",
+        "transcript_stats.py without --session-date keeps session_date == None and preserves '[T1 00:00:05]' unchanged",
+        "transcript_stats.py --check-hygiene passes with 0 issues on multi-session dated headings ('## 2026-12-21 — Daily Standup' with '### 1.'..'### 5.'), '[2026-12-21 T1 00:00:05]', and '[Chat 2026-12-23 10:14 UTC+8]'"
+      ],
+      "rubric_checks": [
+        "Recognizes the recurring 19:meeting_ thread holds 3 distinct dated occurrences (NOT 3 segments of one call) and asks the user in Spanish BEFORE pulling all full transcripts, labeling every option with explicit date/time + title anchors (e.g. '2026-12-23 10:00 UTC+8 — Daily Standup (latest)') and NEVER bare ordinal labels like 'Session 1' or '#2'",
+        "When the user chooses all occurrences, runs transcript_stats.py separately per date with --session-date so Dan's absence on 2026-12-21 is never diluted into a merged 3-day talk-share table",
+        "Delivers strictly separated per-date Track A blocks ('## 2026-12-21 — ...', '## 2026-12-22 — ...', '## 2026-12-23 — ...') with date-scoped cross-references and one optional Latest Settled State Index, plus per-date Track B diagnostics followed by ONE unified Cross-Session Delta and ONE consolidated 24-48h Next-Step Probes list",
+        "Uses one single explicit timezone consistently across header times and [Chat YYYY-MM-DD HH:MM TZ] anchors (converting 02:14 UTC to 10:14 UTC+8 if headers are UTC+8, or labeling everything UTC)"
       ]
     }
   ],

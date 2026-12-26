@@ -5,8 +5,8 @@ Rules:
 2. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
 3. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 4. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes, ZERO internal tooling/script/chunk mentions. Deliver in chat by default; save to disk only when asked.
-5. Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (never shift back a year from memory; resolve Nov-Jan rollover to `YYYY + 1`). Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`.
-6. Never list anyone who actually spoke — or their duplicate/external email aliases — under any "Did Not Speak" line.
+5. Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (never shift back a year from memory; resolve Nov-Jan rollover to `YYYY + 1`). Use **one consistent explicit timezone** across header times and chat anchors. Every reference must be locatable: `[T# 00:00]` (or `[YYYY-MM-DD T# 00:00]` when `>= 2` sessions are analyzed together) or `[Chat YYYY-MM-DD HH:MM TZ]`, never a bare `[Chat]` or `??`.
+6. Never list anyone who actually spoke — or their duplicate/external email aliases — under any "Did Not Speak" line. When `>= 2` distinct sessions are analyzed, keep each session in its own standalone block headed by `## YYYY-MM-DD — [Title]` (never blend sessions or use bare ordinal headings).
 7. Mark decisions replaced by later follow-ups as `Superseded` (citing both anchors). In Action Items, distinguish `Completed`, `Confirmed` (single attending owner + deliverable + concrete YYYY-MM-DD), and `Unconfirmed`.
 -->
 
