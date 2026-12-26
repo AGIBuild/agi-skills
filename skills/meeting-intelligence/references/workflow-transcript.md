@@ -5,7 +5,7 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
 ## Steps
 
 1. **Compute Deterministic Stats (When Shell/Python Is Available)**
-   - Concatenate multiple files into one run **only** when they are restarted segments of the **same** call. If local files come from **multiple distinct sessions/dates**, run `transcript_stats.py` separately per session into `<run_dir>/<YYYY-MM-DD>-<slug>/stats.json` with `--session-date "<YYYY-MM-DD>"` — never mix separate days into one talk-share table.
+   - Concatenate multiple files into one run **only** when they are restarted segments of the **same** call; if local files come from distinct sessions/dates, run `transcript_stats.py` separately per session with `--session-date "<YYYY-MM-DD>"`.
    - Run `<skill_dir>/scripts/transcript_stats.py` on each session's synchronous transcript file(s) only (never mix async chat into call talk share; exact/subset repeats are dropped and distinct same-call segments are concatenated):
      ```bash
      python3 "<skill_dir>/scripts/transcript_stats.py" "<transcript_path>" ["<segment_2>" ...] \
@@ -13,7 +13,7 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
        --optional-roster "<optional_or_cc_attendees>" \
        --scheduled-minutes "<scheduled_duration_if_known>" \
        [--session-date "<YYYY-MM-DD>"] \
-       --output "<run_dir>/stats.json" \
+       [--output "<run_dir>/<YYYY-MM-DD>-<slug>/stats.json"] \
        --summary-only
      ```
    - Create `<run_dir>` (`mktemp -d /tmp/mi-XXXXXX`, outside the skill directory) only when you need to save `stats.json` for `--chunk` reads or stage multiple files. For a small pasted snippet that fits in one read, pipe directly to `--stdin --summary-only` with no temp directory.

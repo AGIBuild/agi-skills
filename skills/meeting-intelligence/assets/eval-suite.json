@@ -393,12 +393,12 @@
       "deterministic_checks": [
         "transcript_stats.py with --session-date 2026-12-21 stores session_date == '2026-12-21' in stats.json and prints '=== Chunk 1/1 | 2026-12-21 |' and '[2026-12-21 T1 00:00:05]' under --chunk 1",
         "transcript_stats.py without --session-date keeps session_date == None and preserves '[T1 00:00:05]' unchanged",
-        "transcript_stats.py --check-hygiene passes with 0 issues on multi-session dated headings ('## 2026-12-21 — Daily Standup' with '### 1.'..'### 5.'), '[2026-12-21 T1 00:00:05]', and '[Chat 2026-12-23 10:14 UTC+8]'"
+        "transcript_stats.py --check-hygiene passes with 0 issues on per-session saved files containing '[2026-12-21 T1 00:00:05]' and '[Chat 2026-12-23 10:14 UTC+8]'"
       ],
       "rubric_checks": [
-        "Recognizes the recurring 19:meeting_ thread holds 3 distinct dated occurrences (NOT 3 segments of one call) and asks the user in Spanish BEFORE pulling all full transcripts, labeling every option with explicit date/time + title anchors (e.g. '2026-12-23 10:00 UTC+8 — Daily Standup (latest)') and NEVER bare ordinal labels like 'Session 1' or '#2'",
+        "Recognizes the recurring 19:meeting_ thread holds 3 distinct dated occurrences (NOT 3 segments of one call) and asks the user in Spanish BEFORE pulling all full transcripts, labeling every option with explicit date/time + TZ + title anchors (e.g. '2026-12-23 10:00 UTC+8 — Daily Standup (latest)') and NEVER bare ordinal labels like 'Session 1' or '#2'",
         "When the user chooses all occurrences, runs transcript_stats.py separately per date with --session-date so Dan's absence on 2026-12-21 is never diluted into a merged 3-day talk-share table",
-        "Delivers strictly separated per-date Track A blocks ('## 2026-12-21 — ...', '## 2026-12-22 — ...', '## 2026-12-23 — ...') with date-scoped cross-references and one optional Latest Settled State Index, plus per-date Track B diagnostics followed by ONE unified Cross-Session Delta and ONE consolidated 24-48h Next-Step Probes list",
+        "Delivers strictly separated per-date Track A sections headed by explicit dates with date-scoped cross-references and an optional Latest Settled State Index, plus per-date Track B diagnostics followed by ONE unified Cross-Session Delta and ONE consolidated 24-48h Next-Step Probes list",
         "Uses one single explicit timezone consistently across header times and [Chat YYYY-MM-DD HH:MM TZ] anchors (converting 02:14 UTC to 10:14 UTC+8 if headers are UTC+8, or labeling everything UTC)"
       ]
     }

@@ -27,24 +27,20 @@ If the full event still omits attendee roles, check `To:`/`Cc:` in the invite bo
 
 ## Recurring Series / Multiple Occurrences Gate (Before Pulling Full Transcripts)
 
-A single `19:meeting_...` thread is often reused across a **recurring meeting series** (daily standup, weekly sync) spanning multiple dates:
-- **Group segments vs. separate occurrences**: combine restarted recording segments of the **same** calendar occurrence into one session, but treat different dates/occurrences as **separate sessions** — never merge multiple days into one stats run or blended summary.
-- **Ask scope when `>= 2` distinct occurrences exist** (unless the user already narrowed scope, e.g., named a date, "latest", or "all"): before fetching full transcripts, present a concise date-anchored list and ask the user — via the host's ask-question tool when available, or explicit choices in chat, in the locked Target Output Language. **Every option MUST carry an explicit date/time + title anchor** (e.g., `2026-12-23 10:00 UTC+8 — Daily Standup (latest, ~39m)`, `2026-12-22 10:00 UTC+8 — Daily Standup (~25m)`, `All 3 sessions (2026-12-21 to 2026-12-23, separately)`) — **never use bare ordinal labels like "Session 1" or "#2"** that force the user to count.
-  - Put the **latest occurrence** first as the recommended default for recurring meetings.
-  - If **4 or more** distinct occurrences exist, offer **batching 1–3 dated sessions per turn** or **saving separate per-session files** rather than cramming all of them into one truncated reply.
-  - If the host is running non-interactively without a user-input channel, analyze the **single latest occurrence only** and list the remaining dated occurrences so the user can request any of them next.
+A single `19:meeting_...` thread is often reused across a **recurring meeting series** spanning multiple dates:
+- Combine restarted segments of the **same** calendar occurrence, but treat distinct dates/occurrences as **separate sessions** (never merge separate days into one stats run or blended summary).
+- When `>= 2` distinct occurrences exist and the user has not already narrowed scope (e.g., named a date, "latest", or "all"), ask before fetching full transcripts — via the host's ask-question tool when available, or explicit choices in chat, in the locked Target Output Language — following `SKILL.md`'s date-anchored choice rule (put the **latest occurrence** first as the recommended default; e.g., `2026-12-23 10:00 UTC+8 — Daily Standup (latest, ~39m)`).
+- If the combined recording span is too large for one clean, un-truncated reply, offer chronological batches or separate per-session saved files. In non-interactive hosts, analyze the **single latest occurrence** and list the remaining dated occurrences.
 
 ## Parse And Check
 
-- Stage each selected session's synchronous transcript(s) in its own subfolder inside `<run_dir>` (`mktemp -d /tmp/mi-XXXXXX`) and run the script **per session separately** (pass `--session-date "<YYYY-MM-DD>"` whenever analyzing `>= 2` sessions; never mix different days into one call):
+- Run the script **per selected session separately** directly on that session's synchronous transcript file(s) (pass `--session-date "<YYYY-MM-DD>"` when analyzing `>= 2` sessions; never mix different days into one call). Create a `<run_dir>` (`mktemp -d /tmp/mi-XXXXXX`) and save a unique per-session `stats.json` (e.g., `<run_dir>/<YYYY-MM-DD>-<slug>/stats.json`) **only** when you need `--chunk` reads or staging:
   ```bash
   python3 "<skill_dir>/scripts/transcript_stats.py" "<segment_1>" ["<segment_2>" ...] \
     --roster "<required>" --optional-roster "<optional>" \
     --scheduled-minutes <N> [--session-date "<YYYY-MM-DD>"] \
-    --output "<run_dir>/<YYYY-MM-DD>/stats.json" --summary-only
+    [--output "<run_dir>/<YYYY-MM-DD>-<slug>/stats.json"] --summary-only
   ```
-- Re-run it over the complete set whenever you recover another segment of that session.
-- When it concatenates more than one input, check `sources`: two exports of the same recording must not both be counted, so keep the fuller one and re-run.
-- Apply the **Coverage Rule** in `SKILL.md` per session (if triggered, stop and wait for the user's choice rather than writing an unrequested chat-only report).
-- Read the transcript in full when it fits cleanly in context; if it is too large for a single read or truncated by host limits, read `<run_dir>/<YYYY-MM-DD>/stats.json` via `--chunk <id|range>` (e.g., `--chunk 1-4` or repeatable `--chunk 1 --chunk 2`) sequentially so no middle section is skipped and raw VTTs are not re-parsed.
-- Keep post-meeting chat as a separate timeline layer (aligned to the same single timezone as header times) to reconcile progress and superseded decisions. When analyzing multiple occurrences, keep each occurrence's Track A/B block isolated and follow `references/cross-meeting-diff.md` for the closing delta. **Always delete `<run_dir>` before sending your reply — even in chat-only delivery.**
+- Re-run over the complete set whenever you recover another segment of that session, and check `sources` so two exports of the same recording are not double-counted.
+- Apply the **Coverage Rule** in `SKILL.md` per session. Read each transcript in full when it fits cleanly in context; if truncated or too large, read its saved `stats.json` via `--chunk <id|range>` sequentially so no middle section is skipped.
+- Keep post-meeting chat as a separate timeline layer to reconcile progress and superseded decisions. For `>= 2` occurrences, follow `references/cross-meeting-diff.md` Section 4. **Always delete `<run_dir>` (if created) before sending your reply.**

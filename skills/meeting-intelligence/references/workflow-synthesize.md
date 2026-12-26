@@ -10,7 +10,7 @@ Use this workflow after completing one of the Intake Workflows (A, B, or C).
 
 ## 2. Deliverable Structure & Tone Split (Track A vs. Track B)
 
-Deliver both Track A and Track B by default, or only the narrower scope explicitly requested by the user (e.g., Public Minutes only, or a focused diagnostic answer). If the user explicitly chose a **chat-only summary**, still apply the exact Track A structure (marked Chat-Only Scope, no call-level claims) and Track B structure below using `[Chat YYYY-MM-DD HH:MM]` anchors.
+Deliver both Track A and Track B by default, or only the narrower scope explicitly requested by the user (e.g., Public Minutes only, or a focused diagnostic answer). If the user explicitly chose a **chat-only summary**, still apply the exact Track A structure (marked Chat-Only Scope, no call-level claims) and Track B structure below using `[Chat YYYY-MM-DD HH:MM TZ]` anchors. When analyzing **`>= 2` distinct sessions**, follow `references/cross-meeting-diff.md` Section 4 so each session stays isolated under its explicit date heading rather than blended into one block.
 
 ### Track A — Shareable Public Minutes (Strict Professional Template)
 Always follow the clean, scannable layout in `assets/template-public-minutes.md` — **in both chat and saved files**. Never collapse Track A into messy walls of prose:
@@ -33,26 +33,11 @@ Follow the clear numbered structure in `assets/template-private-intel.md`, writt
 - **5. What to Ask Next (24–48h)**: Prioritized, conversational **first-person** (`I / my / we`) questions targeting **other stakeholders** (ready to send in a real DM — never referring to the user by third-person name), each with Timing, Goal, plain wording, and What to Watch For.
 - **6. Cross-Meeting / Follow-Up Delta (Optional — always last section)** so section numbers stay contiguous when omitted.
 
-## 3. Multi-Session Delivery Layout (When Analyzing `>= 2` Distinct Sessions)
+## 3. Delivery Mode (Chat-First Default)
 
-Never blend multiple distinct sessions (different dates, recurring standup occurrences, or separate channel meetings) into one shared participant header, one merged talk-share table, or one blended decisions/actions list:
-
-- **Top Navigation Index (5–8 lines max)**: List each analyzed session by **explicit date/time + TZ + title**, duration, and a 1-line headline — zero blended conclusion tables.
-- **Track A — Strictly Separated Per-Session Minutes**:
-  - Give each session its own standalone block headed by its **explicit date + title** (`## YYYY-MM-DD — [Title]`, adding `HH:MM TZ` if two sessions occur on the same date — **never bare ordinals like "Session 1"**) with `### 1.`–`### 5.`, **that session's own actual speakers/absentees**, and date-prefixed turn anchors (`[YYYY-MM-DD T# 00:00]`).
-  - Cross-reference earlier decisions/actions by explicit date + ID (e.g., `Supersedes 2026-12-21 D2`), so each session block can be copied and forwarded cleanly on its own.
-  - Add one concise **Latest Settled State Index** table at the end of Track A **only** when decisions or actions changed across sessions (reference `Date + ID -> Current Status -> Replacing Anchor`; never rewrite full prose).
-- **Track B — Per-Session Diagnostics + Unified Closing Delta**:
-  - Present each session's **own Core Read**, **own Participation Snapshot** (from that session's isolated `stats.json`), and **own Key Tensions & Subtext** under explicit date headings (`## YYYY-MM-DD — [Title]`) using `[YYYY-MM-DD T# 00:00]` anchors.
-  - After all per-session blocks, close with **one unified Cross-Session Delta** (Commitment Fulfillment Audit, Stance Drift & Spinning Topics from `references/cross-meeting-diff.md`) and **one consolidated 24–48h Next-Step Probes list** grounded in the latest post-series state (never emit N conflicting follow-up lists).
-- **Single-Timezone Consistency**: Choose **one** explicit timezone (prefer the meeting's local TZ, otherwise `UTC`) and display every header time and `[Chat YYYY-MM-DD HH:MM TZ]` anchor in that same timezone.
-
-## 4. Delivery Mode (Chat-First Default)
-
-- **Default (No Disk Write)**: Deliver the requested track(s) directly in chat under clearly separated headers, preceded by a brief executive summary (or navigation index for `>= 2` sessions). Do **NOT** create files on disk unless the user explicitly asks to save/export files. **Still delete any temporary `/tmp/mi-*` directory before replying.**
+- **Default (No Disk Write)**: Deliver the requested track(s) directly in chat under clearly separated headers, preceded by a brief executive summary (or dated navigation index for `>= 2` sessions). Do **NOT** create files on disk unless the user explicitly asks to save/export files. **Still delete any temporary `/tmp/mi-*` directory before replying.**
 - **When File Saving Is Requested** (or during a correction turn updating previously saved files):
-  - For a single session, write `<meeting-slug>-minutes-public.md` and `<meeting-slug>-intel-private.md`.
-  - For `>= 2` distinct sessions, write **separate per-session files** (`<YYYY-MM-DD>-<slug>-minutes-public.md` and `<YYYY-MM-DD>-<slug>-intel-private.md` per session) plus `<series-slug>-cross-meeting-delta.md` so each session's Track A is independently shareable and passes contiguous section-numbering checks.
+  - Write `<meeting-slug>-minutes-public.md` and `<meeting-slug>-intel-private.md` (for `>= 2` distinct sessions, use per-session files per `references/cross-meeting-diff.md` Section 4).
   - Run `<skill_dir>/scripts/transcript_stats.py --check-hygiene <saved_file(s)>` and fix any exit-code-`2` issue before finishing.
   - Delete `<run_dir>` after checks pass.
 - **Cross-Language Forwarding Note**: If Track A's output language differs from the meeting's spoken language, add one brief closing line offering a meeting-language version of Track A before forwarding.
@@ -60,5 +45,5 @@ Never blend multiple distinct sessions (different dates, recurring standup occur
 ## Final Recency Check (Read Immediately Before Generating Your Response)
 
 - **STOP AND CHECK OUTPUT LANGUAGE NOW**: Look back at the user's original prompt words (even 1–2 non-English words) and any explicit per-track language override. Your very first sentence, every section heading, every table column header, and all prose MUST match the locked target language for each track — **translate every English heading above; NEVER copy English reference headings verbatim or leave stray English labels/internal `chunk N` mentions in a non-English response.**
-- **STOP AND CHECK YEARS, TIMEZONES & ISOLATION**: Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (never shift it back a year from memory; resolve Nov–Jan deadlines to `YYYY + 1`). Verify every `[Chat YYYY-MM-DD HH:MM TZ]` uses the **same explicit timezone** as header times, every multi-session turn anchor carries its session date (`[YYYY-MM-DD T# 00:00]`), distinct sessions are never merged into one stats table, and no active speaker (or duplicate/external email alias of an active speaker) is listed under "Did Not Speak".
+- **STOP AND CHECK YEARS, TIMEZONES & ISOLATION**: Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (resolve Nov–Jan deadlines to `YYYY + 1`), keep one consistent explicit timezone across headers and `[Chat YYYY-MM-DD HH:MM TZ]` anchors, keep distinct sessions isolated with dated turn anchors (`[YYYY-MM-DD T# 00:00]`), and never list active speakers (or their duplicate/external email aliases) under "Did Not Speak".
 - **STOP AND CHECK CLEANUP**: Confirm every temporary `/tmp/mi-*` directory created in this run has been deleted before replying.
