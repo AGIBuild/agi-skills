@@ -1,21 +1,21 @@
 <!--
-TRACK A: PUBLIC / SHAREABLE MINUTES (English-First Canonical Template)
+TRACK A: PUBLIC / SHAREABLE MINUTES (Mandatory Professional Template — Chat & File)
 Rules:
-1. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
-2. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
-3. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes.
-4. ZERO internal tooling/script mentions (never mention helper scripts, JSON files, parsing/repair steps, CLI commands, or meta-notes about tooling). Deliver in chat by default; save to disk only when asked.
-5. Use ISO dates (YYYY-MM-DD) for cross-month/cross-year deadlines. Every due/target date must be on or after the meeting date, and every `[Chat YYYY-MM-DD]` anchor must match its true source message date (never drift back a year). Never mark an action Confirmed if the due date is vague or the owner was absent.
-6. Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`.
-7. When follow-ups changed a decision, mark the original as superseded and cite both.
+1. ALWAYS preserve this crisp, scannable professional structure — in chat delivery as well as saved files. Never collapse Track A into messy unstructured prose paragraphs.
+2. Write in the locked language of the user's request (explicit instruction wins; never drift to English on a non-English prompt; fall back to the transcript's dominant language only for a bare command); localize headings/labels naturally into that language (never emit bilingual slash headers).
+3. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
+4. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes, ZERO internal tooling/script/chunk mentions. Deliver in chat by default; save to disk only when asked.
+5. Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (never shift back a year from memory; resolve Nov-Jan rollover to `YYYY + 1`). Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`.
+6. Never list anyone who actually spoke under any "Did Not Speak" line.
+7. Mark decisions replaced by later follow-ups as `Superseded` (citing both anchors). In Action Items, distinguish `Completed`, `Confirmed` (single attending owner + deliverable + concrete YYYY-MM-DD), and `Unconfirmed`.
 -->
 
 # [Meeting Title] — Meeting Minutes
 
 - **Date**: [YYYY-MM-DD HH:MM (TZ); note scheduled vs. actual duration if known]
 - **Participants (Spoke)**: [Confirmed speakers]
-- **Invited — Silent or Absent**: [Required attendees if invite specifies roles, else "Invited — Did Not Speak (role unspecified)", or None]
-- **Optional / CC — Did Not Speak**: [Names, or omit this line]
+- **Required — Did Not Speak / Absent**: [Required invitees with 0 turns — never list anyone who spoke; if invite lacks role metadata label "Invited — Did Not Speak (role unspecified)", or None]
+- **Optional / CC — Did Not Speak**: [Optional/CC invitees with 0 turns — never list anyone who spoke, or omit this line]
 - **Meeting Type**: [e.g. Technical Review / Cross-Functional Alignment / Client Commercial]
 - **Core Objective**: [1 sentence stating what this meeting aimed to decide or align]
 - **Objective Status**: [Achieved / Partially Achieved / Deferred] — [1-sentence factual reason]
@@ -26,9 +26,10 @@ Rules:
 
 ## 2. Decisions
 
-| # | Decision | Scope & Boundary | Decision Basis | Reference |
-| :--- | :--- | :--- | :--- | :--- |
-| D1 | [Concrete decision] | [What is in/out of scope] | [Key rationale] | `[T# 00:00]` |
+| # | Decision | Scope & Boundary | Decision Basis | Status | Reference |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| D1 | [Concrete decision] | [What is in/out of scope] | [Key rationale] | Current | `[T# 00:00]` |
+| D2 | [Earlier call decision replaced in chat] | [Original scope] | [Original rationale] | Superseded by D3 | `[T# 00:00]` → `[Chat YYYY-MM-DD HH:MM]` |
 
 *(If no binding decision was reached, state explicitly: "No binding decision reached in this meeting.")*
 
@@ -49,7 +50,8 @@ Rules:
 | ID | Action | Owner | Deliverable | Due Date | Dependencies | Status | Ref |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | A1 | [Concrete action] | [Single named attending owner] | [Observable output] | [YYYY-MM-DD] | [None or Team/Person] | Confirmed | `[T# 00:00]` |
-| A2 | [Action lacking hard date or assigned to absent person] | [Named or TBD] | [Expected output] | [TBD] | [...] | Unconfirmed | `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` |
+| A2 | [Action already shipped in follow-up] | [Named owner] | [Delivered output] | [YYYY-MM-DD] | [None] | Completed | `[Chat YYYY-MM-DD HH:MM]` |
+| A3 | [Action lacking hard date or assigned to absent person] | [Named or TBD] | [Expected output] | [TBD] | [...] | Unconfirmed | `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]` |
 
 *(If none, state explicitly: "No new action items.")*
 

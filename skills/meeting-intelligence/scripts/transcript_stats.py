@@ -11,7 +11,10 @@ whether two inputs are the same recording) belongs to the model.
 2. Arithmetic: talk share (Unicode-aware volume and duration), turn counts, longest
    uninterrupted runs, first/second-half volume, roster silence, coverage ratios.
 3. Low-token chunk extraction (`--summary-only` / `--chunk <id>`) for long meetings.
-4. Output-hygiene check (`--check-hygiene`): no script filenames or temp paths, no
+4. Lossless link & metadata extraction (`--extract-urls`): recursively unescapes
+   nested JSON strings from raw connector payloads so multi-segment transcript URLs,
+   attendee optionality records, and verbatim ISO dates are never missed visually.
+5. Output-hygiene check (`--check-hygiene`): no script filenames or temp paths, no
    unresolved anchors, contiguous section numbering.
 
 Zero semantic regexes. Zero locale packs. Zero external dependencies (Python 3 stdlib).
@@ -65,6 +68,9 @@ HYGIENE_FORBIDDEN_RE = re.compile(
 UNRESOLVED_ANCHOR_RE = re.compile(r"(?:\b\d{1,2}:\?\?|\b\?\?:\d{2}|\[T#(?:\s|\b|\])|\[Chat\])")
 NUMBERED_HEADING_RE = re.compile(r"^##\s+(\d+)[.\u3001\uff0e]")
 ESCAPED_VTT_RE = re.compile(r'WEBVTT(?=[^\n"]{0,80}?\\+[rn])')
+RAW_URL_RE = re.compile(r'https?://[^\s"\'<>\\)\]}]+')
+ISO_DATE_TS_RE = re.compile(r'\b(20\d{2}-\d{2}-\d{2})T\d{2}:\d{2}')
+VIDEO_EXT_RE = re.compile(r'\.(?:mp4|mov|mkv|webm)(?:$|[?#&])', re.IGNORECASE)
 
 INPUT_FORMATS = ("auto", "vtt", "srt", "inline", "block", "colon", "plain")
 MAX_MERGED_TURN_SECONDS = 300.0
@@ -99,6 +105,102 @@ def unwrap_escaped_vtt(text: str, max_depth: int = 3) -> list[str]:
             decoded = nested
         payloads.append(decoded)
     return payloads
+
+
+def extract_payload_links(texts: list[str]) -> dict[str, Any]:
+    """Recursively unescape nested JSON payloads and return verbatim URLs, ISO dates, and attendee records."""
+    all_urls: list[str] = []
+    seen_urls: set[str] = set()
+    iso_dates: list[str] = []
+    seen_dates: set[str] = set()
+    attendees: list[dict[str, Any]] = []
+    seen_att: set[str] = set()
+    seen_blobs: set[str] = set()
+
+    def add_url(u: str) -> None:
+        cleaned = u.rstrip(".,;:")
+        if cleaned and cleaned not in seen_urls:
+            seen_urls.add(cleaned)
+            all_urls.append(cleaned)
+
+    def scan_text(s: str, depth: int) -> None:
+        if not s or depth > 4 or s in seen_blobs:
+            return
+        seen_blobs.add(s)
+        for m in ISO_DATE_TS_RE.finditer(s):
+            if m.group(1) not in seen_dates:
+                seen_dates.add(m.group(1))
+                iso_dates.append(m.group(1))
+        for m in RAW_URL_RE.finditer(s):
+            add_url(m.group(0))
+        stripped = s.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                walk_obj(json.loads(stripped), depth + 1)
+                return
+            except Exception:
+                pass
+        if '\\"' in s or "\\u" in s:
+            pos = 0
+            while (q := s.find('"', pos)) != -1:
+                try:
+                    decoded, end = scanstring(s, q + 1, False)
+                    if decoded != s and ('http' in decoded or '{' in decoded or '[' in decoded):
+                        scan_text(decoded, depth + 1)
+                    pos = end
+                except ValueError:
+                    pos = q + 1
+
+    def walk_obj(obj: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(obj, str):
+            scan_text(obj, depth)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk_obj(item, depth)
+        elif isinstance(obj, dict):
+            if ("email" in obj or "name" in obj) and ("isOptional" in obj or "responseStatus" in obj):
+                key = str(obj.get("email") or obj.get("name") or "").strip().lower()
+                if key and key not in seen_att:
+                    seen_att.add(key)
+                    attendees.append({
+                        k: obj[k]
+                        for k in ("name", "email", "isOptional", "responseStatus")
+                        if k in obj
+                    })
+            for v in obj.values():
+                walk_obj(v, depth)
+
+    for raw in texts:
+        scan_text(raw, 0)
+
+    transcript_urls: list[str] = []
+    recording_urls: list[str] = []
+    event_urls: list[str] = []
+    for u in all_urls:
+        low = u.lower()
+        if VIDEO_EXT_RE.search(low) or "/recordings/" in low:
+            recording_urls.append(u)
+        elif "transcript" in low or ".vtt" in low or ".srt" in low:
+            transcript_urls.append(u)
+        elif "/calendar/" in low or "/event/" in low or "meetup-join" in low or "/meet/" in low:
+            event_urls.append(u)
+
+    opt = [str(a.get("name") or a.get("email")) for a in attendees if a.get("isOptional") is True]
+    non_opt = [str(a.get("name") or a.get("email")) for a in attendees if a.get("isOptional") is not True]
+    return {
+        "schema_version": "3.2",
+        "url_count": len(all_urls),
+        "transcript_urls": transcript_urls,
+        "recording_urls": recording_urls,
+        "event_urls": event_urls,
+        "all_urls": all_urls,
+        "iso_dates": sorted(iso_dates),
+        "attendees": attendees,
+        "optional_attendees": opt,
+        "non_optional_attendees": non_opt,
+    }
 
 
 def ts_to_seconds(ts: str | None) -> float | None:
@@ -630,13 +732,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "  python3 scripts/transcript_stats.py meeting.vtt --roster 'Alice,Bob,Carol' --optional-roster 'Dan' --output /tmp/mi-run/stats.json --summary-only\n"
             "  python3 scripts/transcript_stats.py part1.vtt part2.vtt --summary-only\n"
             "  python3 scripts/transcript_stats.py /tmp/mi-run/stats.json --chunk 2\n"
+            "  python3 scripts/transcript_stats.py --extract-urls event_payload.txt\n"
             "  python3 scripts/transcript_stats.py --check-hygiene minutes-public.md intel-private.md\n\n"
             "Exit codes: 0=success, 1=input/argument/parse error, 2=hygiene check failed."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("input", nargs="*", help="Transcript file(s) (.vtt/.srt/.txt/.md, incl. JSON-escaped VTT exports) or saved stats JSON (with --chunk). Duplicate exports are dropped.")
-    parser.add_argument("--stdin", action="store_true", help="Read transcript text from stdin")
+    parser.add_argument("input", nargs="*", help="Transcript file(s) (.vtt/.srt/.txt/.md, incl. JSON-escaped VTT exports), saved stats JSON (with --chunk), or raw connector payload(s) (with --extract-urls). Duplicate exports are dropped.")
+    parser.add_argument("--stdin", action="store_true", help="Read input text from stdin")
+    parser.add_argument("--extract-urls", action="store_true", help="Recursively unescape raw connector/event payload(s) and print deduplicated transcript/recording/event URLs, ISO dates, and attendee optionality JSON")
     parser.add_argument("--roster", default="", help="Comma/semicolon-separated required attendee names")
     parser.add_argument("--optional-roster", default="", help="Comma/semicolon-separated optional/CC attendee names")
     parser.add_argument("--alias-map", default="", help='JSON map of raw speaker labels to canonical names')
@@ -686,6 +790,10 @@ def main(argv: list[str]) -> int:
         if not raw_text.strip():
             print(f"Error: input is empty ({name}).", file=sys.stderr)
             return 1
+
+    if args.extract_urls:
+        print(json.dumps(extract_payload_links([raw for _, _, raw in raw_inputs]), ensure_ascii=False, indent=2))
+        return 0
 
     _, first_suffix, first_text = raw_inputs[0]
     if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only):
@@ -801,7 +909,7 @@ def main(argv: list[str]) -> int:
 
     stats = compute_stats(turns, chunks, roster, silent_roster, optional_silent)
     result = {
-        "schema_version": "3.1",
+        "schema_version": "3.2",
         "source_files": [k["name"] for k in kept],
         "sources": source_facts,
         "deduplicated_sources": deduplicated,
