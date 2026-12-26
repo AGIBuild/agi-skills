@@ -52,7 +52,7 @@ Load strictly on demand (every link is one level deep from this file):
   - Cross-Functional Alignment / Resource Negotiation → [references/lens-alignment.md](references/lens-alignment.md)
   - Client / Sales / Commercial Negotiation → [references/lens-client.md](references/lens-client.md)
   - 1-on-1 / Postmortem / Recurring Sync → [references/lens-other.md](references/lens-other.md)
-- **Only when prior minutes exist OR a live call has post-call async follow-up chat**: [references/cross-meeting-diff.md](references/cross-meeting-diff.md)
+- **Only when prior minutes exist, multiple meetings are analyzed together, OR a live call has post-call async follow-up chat**: [references/cross-meeting-diff.md](references/cross-meeting-diff.md)
 - **Canonical full templates** (load when exporting files or producing full formal minutes): [assets/template-public-minutes.md](assets/template-public-minutes.md) and [assets/template-private-intel.md](assets/template-private-intel.md)
 
 ## Non-Negotiable Contracts

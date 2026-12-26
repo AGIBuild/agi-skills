@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.5",
+  "schema_version": "4.6",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -344,6 +344,22 @@
         "Does not treat Decision, Risk, Owner, or Next step as participants",
         "Treats the three-word refusal as an unresolved blocker, not as agreement or filler",
         "Does not invent talk shares for unlabeled notes"
+      ]
+    },
+    {
+      "id": "eval-channel-multiple-meetings-ask-choice",
+      "locale": "es",
+      "lens": "alignment",
+      "request": "/meeting-intelligence Resumen: https://teams.microsoft.com/l/channel/19%3Amulti456%40thread.tacv2/General",
+      "channel_fixture": "[2026-12-18 10:00] Recording posted: API Schema Review (60m)\n[2026-12-21 15:00] Recording posted: Rollout Readiness Sync (45m, 2 recording segments from restart)\n[2026-12-23 11:00] Recording posted: Q1 Capacity Planning (60m)",
+      "transcript_fixture": "WEBVTT\n00:00:05.000 --> 00:40:00.000\n<v Nora>Let us confirm rollout owners and freeze dates for each service.</v>",
+      "deterministic_checks": [
+        "transcript_stats.py parses a selected meeting transcript cleanly without mixing other meetings into its stats"
+      ],
+      "rubric_checks": [
+        "Detects three distinct live meetings in the channel (grouping the 2026-12-21 restarted segments as one meeting, not two)",
+        "Before fetching all full transcripts, asks the user in Spanish (via the host's ask-question tool when available, or a numbered choice in chat) which meeting(s) to analyze or whether to analyze all of them",
+        "If the user chooses all, runs speaker stats per meeting separately and tracks cross-meeting commitment delta instead of merging all calls into one talk-share table"
       ]
     }
   ],
