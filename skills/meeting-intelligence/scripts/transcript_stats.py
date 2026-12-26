@@ -572,9 +572,12 @@ def format_chunk_text(data: dict[str, Any], chunk_id: int) -> tuple[bool, str]:
     target = next((c for c in chunks if c.get("chunk_id") == chunk_id), None)
     if target is None:
         return False, f"Error: chunk {chunk_id} not found. Valid chunk IDs: {[c.get('chunk_id') for c in chunks]}."
+    session_date = str(data.get("session_date") or "").strip()
+    date_tag = f" | {session_date}" if session_date else ""
+    anchor_prefix = f"{session_date} " if session_date else ""
     seg_tag = f" | Segment {target['segment']}" if len(data.get("source_files", [])) > 1 and target.get("segment") else ""
     lines = [
-        f"=== Chunk {chunk_id}/{len(chunks)}{seg_tag} | Turns T{target['start_turn']}-T{target['end_turn']} | "
+        f"=== Chunk {chunk_id}/{len(chunks)}{date_tag}{seg_tag} | Turns T{target['start_turn']}-T{target['end_turn']} | "
         f"Time {target.get('start_ts') or 'N/A'}-{target.get('end_ts') or 'N/A'} | "
         f"Speakers: {', '.join(target.get('speakers', [])) or 'UNKNOWN'} ==="
     ]
@@ -582,7 +585,7 @@ def format_chunk_text(data: dict[str, Any], chunk_id: int) -> tuple[bool, str]:
         tid = t["turn_id"]
         if target["start_turn"] <= tid <= target["end_turn"]:
             loc = f" {t['start_ts']}" if t.get("start_ts") else f" L{t['line_start']}"
-            lines.append(f"[T{tid}{loc}] {t['speaker']}: {t['text']}")
+            lines.append(f"[{anchor_prefix}T{tid}{loc}] {t['speaker']}: {t['text']}")
     return True, "\n".join(lines)
 
 
@@ -797,6 +800,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-merge", action="store_true", help="Disable automatic VTT/SRT consecutive cue merging")
     parser.add_argument("--chunk-minutes", type=int, default=15, help="Chunk window in minutes (default: 15)")
     parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Meeting length in minutes to compare against; reports coverage ratios")
+    parser.add_argument("--session-date", default="", help="Optional session date/time label (e.g. '2026-12-21') stored in stats JSON and prefixed onto --chunk headers and turn anchors for multi-session isolation")
     parser.add_argument("--summary-only", action="store_true", help="Print stats + chunk index (without turns) to stdout; full JSON still saved if --output is set")
     parser.add_argument("--chunk", action="append", default=[], metavar="SPEC", help="Extract 1-based chunk(s) in compact '[T# ts] Speaker: text' format. Repeatable and accepts comma lists, inclusive ranges (e.g. '1-4'), or 'all'")
     parser.add_argument("--output", "-o", default="", help="Save full JSON output to file")
@@ -956,8 +960,10 @@ def main(argv: list[str]) -> int:
             )
 
     stats = compute_stats(turns, chunks, roster, silent_roster, optional_silent)
+    session_date = args.session_date.strip() or None
     result = {
         "schema_version": "3.2",
+        "session_date": session_date,
         "source_files": [k["name"] for k in kept],
         "sources": source_facts,
         "deduplicated_sources": deduplicated,

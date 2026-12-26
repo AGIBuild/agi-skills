@@ -46,3 +46,12 @@ Apply when a call is followed by recaps, chat threads, or execution updates (no 
 2. **Build one timeline:** call → written recap → follow-up/execution, each entry with its date.
 3. **Anchor on the latest state.** For every decision and action from the call, state whether it still holds, was **superseded** (cite both the original and the replacing message), was completed, or is still open. Track A lists superseded decisions as such, never as current.
 4. **Flag overrides that bypassed the call's participants** in Track B (e.g., a design changed in chat without the person who raised the original concern), with the usual L3 4-tuple.
+
+## 4. Multi-Session Isolation & Closing Delta Layout (`>= 2` Sessions Analyzed Together)
+
+When analyzing multiple distinct sessions from a recurring series, channel, or multi-file set in chronological order:
+
+1. **Start with a brief dated navigation index**: List each analyzed session by explicit date/time + TZ + title, duration, and a 1-line headline — zero blended conclusion tables.
+2. **Keep Track A standalone per session**: Give each session its own clearly separated section headed by its explicit date and title (`YYYY-MM-DD — [Title]`, adding `HH:MM TZ` when two sessions share a date) with that session's own actual speakers/absentees and dated turn anchors (`[YYYY-MM-DD T# 00:00]`) so any single session can be copied and forwarded cleanly. Cross-reference earlier items by explicit date and ID (e.g., `Supersedes 2026-12-21 D2`), and add a concise **Latest Settled State Index** at the end of Track A only when decisions or actions changed across sessions.
+3. **Keep Track B stats/subtext per session, consolidate delta & probes once at the end**: Present each session's Core Read, isolated Participation Snapshot (from its own `stats.json`), and Key Tensions under its date heading, then finish with **one** Cross-Session Delta (Section 1) and **one** prioritized 24–48h Next-Step Probes list anchored to the latest post-series state.
+4. **Save separate files when disk output is requested**: Write `<YYYY-MM-DD>-<slug>-minutes-public.md` and `<YYYY-MM-DD>-<slug>-intel-private.md` per session plus `<series-slug>-cross-meeting-delta.md`.
