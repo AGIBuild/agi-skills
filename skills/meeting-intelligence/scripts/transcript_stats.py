@@ -10,7 +10,7 @@ whether two inputs are the same recording) belongs to the model.
    of an export are dropped.
 2. Arithmetic: talk share (Unicode-aware volume and duration), turn counts, longest
    uninterrupted runs, first/second-half volume, roster silence, coverage ratios.
-3. Low-token chunk extraction (`--summary-only` / `--chunk <id>`) for long meetings.
+3. Low-token chunk extraction (`--summary-only` / `--chunk <id|range|all>`) for long meetings.
 4. Lossless link & metadata extraction (`--extract-urls`): recursively unescapes
    nested JSON strings from raw connector payloads so multi-segment transcript URLs,
    attendee optionality records, and verbatim ISO dates are never missed visually.
@@ -519,6 +519,54 @@ def _chunk_meta(cid: int, bucket: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def parse_chunk_specs(specs: list[str], valid_ids: list[int]) -> tuple[bool, list[int] | str]:
+    """Parse repeatable --chunk specs supporting IDs, comma lists, inclusive ranges (e.g. 1-4), and 'all'."""
+    if not valid_ids:
+        return False, "Error: no chunks available."
+    valid_set = set(valid_ids)
+    selected: list[int] = []
+    seen: set[int] = set()
+    for raw in specs:
+        for token in (tok.strip().lower() for tok in raw.split(",") if tok.strip()):
+            if token == "all":
+                ids = list(valid_ids)
+            elif "-" in token:
+                parts = token.split("-")
+                if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                    return False, f"Error: invalid --chunk range '{token}'. Use a positive integer, 'start-end', or 'all'."
+                start, end = int(parts[0]), int(parts[1])
+                if start < 1 or end < start:
+                    return False, f"Error: invalid --chunk range '{token}'. Range must satisfy 1 <= start <= end."
+                ids = list(range(start, end + 1))
+            elif token.isdigit() and int(token) >= 1:
+                ids = [int(token)]
+            else:
+                return False, f"Error: invalid --chunk value '{token}'. Use a positive integer, 'start-end', or 'all'."
+            for cid in ids:
+                if cid not in valid_set:
+                    return False, f"Error: chunk {cid} not found. Valid chunk IDs: {valid_ids}."
+                if cid not in seen:
+                    seen.add(cid)
+                    selected.append(cid)
+    if not selected:
+        return False, "Error: --chunk requires at least one chunk ID, range (e.g. 1-4), or 'all'."
+    return True, selected
+
+
+def format_chunks_text(data: dict[str, Any], specs: list[str]) -> tuple[bool, str]:
+    valid_ids = [c.get("chunk_id") for c in data.get("chunks", []) if isinstance(c.get("chunk_id"), int)]
+    ok, parsed = parse_chunk_specs(specs, valid_ids)
+    if not ok:
+        return False, str(parsed)
+    blocks: list[str] = []
+    for cid in parsed:
+        ch_ok, text = format_chunk_text(data, cid)
+        if not ch_ok:
+            return False, text
+        blocks.append(text)
+    return True, "\n\n".join(blocks)
+
+
 def format_chunk_text(data: dict[str, Any], chunk_id: int) -> tuple[bool, str]:
     chunks = data.get("chunks", [])
     target = next((c for c in chunks if c.get("chunk_id") == chunk_id), None)
@@ -731,7 +779,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "Examples:\n"
             "  python3 scripts/transcript_stats.py meeting.vtt --roster 'Alice,Bob,Carol' --optional-roster 'Dan' --output /tmp/mi-run/stats.json --summary-only\n"
             "  python3 scripts/transcript_stats.py part1.vtt part2.vtt --summary-only\n"
-            "  python3 scripts/transcript_stats.py /tmp/mi-run/stats.json --chunk 2\n"
+            "  python3 scripts/transcript_stats.py /tmp/mi-run/stats.json --chunk 1-4\n"
             "  python3 scripts/transcript_stats.py --extract-urls event_payload.txt\n"
             "  python3 scripts/transcript_stats.py --check-hygiene minutes-public.md intel-private.md\n\n"
             "Exit codes: 0=success, 1=input/argument/parse error, 2=hygiene check failed."
@@ -750,7 +798,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--chunk-minutes", type=int, default=15, help="Chunk window in minutes (default: 15)")
     parser.add_argument("--scheduled-minutes", type=float, default=0.0, help="Meeting length in minutes to compare against; reports coverage ratios")
     parser.add_argument("--summary-only", action="store_true", help="Print stats + chunk index (without turns) to stdout; full JSON still saved if --output is set")
-    parser.add_argument("--chunk", type=int, default=0, help="Extract 1-based chunk ID in compact '[T# ts] Speaker: text' format when the transcript is too large for a single read")
+    parser.add_argument("--chunk", action="append", default=[], metavar="SPEC", help="Extract 1-based chunk(s) in compact '[T# ts] Speaker: text' format. Repeatable and accepts comma lists, inclusive ranges (e.g. '1-4'), or 'all'")
     parser.add_argument("--output", "-o", default="", help="Save full JSON output to file")
     parser.add_argument("--check-hygiene", nargs="+", metavar="FILE", help="Verify final Markdown files exist, are non-empty, leak no internal script/temp paths, and number sections contiguously")
     return parser.parse_args(argv)
@@ -796,12 +844,12 @@ def main(argv: list[str]) -> int:
         return 0
 
     _, first_suffix, first_text = raw_inputs[0]
-    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk > 0 or args.summary_only):
+    if len(raw_inputs) == 1 and first_suffix == ".json" and (args.chunk or args.summary_only):
         try:
             existing = json.loads(first_text)
             if isinstance(existing, dict) and "turns" in existing and "chunks" in existing:
-                if args.chunk > 0:
-                    ok, out = format_chunk_text(existing, args.chunk)
+                if args.chunk:
+                    ok, out = format_chunks_text(existing, args.chunk)
                     if not ok:
                         print(out, file=sys.stderr)
                         return 1
@@ -942,8 +990,8 @@ def main(argv: list[str]) -> int:
         out_path.write_text(encoded + "\n", encoding="utf-8")
         print(f"Parsed {len(turns)} turns ({result['detected_format']}, merged={result['merged_consecutive']}) -> {out_path}", file=sys.stderr)
 
-    if args.chunk > 0:
-        ok, out = format_chunk_text(result, args.chunk)
+    if args.chunk:
+        ok, out = format_chunks_text(result, args.chunk)
         if not ok:
             print(out, file=sys.stderr)
             return 1

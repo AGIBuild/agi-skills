@@ -14,7 +14,8 @@ A meeting link is a container. Before drafting anything, collect:
 
 1. **Chat Timeline First**: Pull all messages in the meeting thread for title, date, participants, and post-call follow-ups. Remember Graph/chat APIs often collapse call/recording cards into empty `<systemEventMessage/>` entries with no attachments — empty system events confirm call activity happened even when no recording link appears in chat.
 2. **2-Hop Calendar Event Discovery (Mandatory — Do Not Stop at Lookup Summaries)**:
-   - **Hop 1**: Query calendar/meeting-lookup or workspace search using the title, date, and participants to get `event.url` / `event.id` and `scheduled_minutes`. **Never treat a lookup response as the full event record**, even when it already shows description, attendees, and a single `transcriptUrl`.
+   - **Hop 1**: Query **indexed workspace/enterprise search and meeting-lookup connectors first** (alongside direct calendar APIs) using the title, date, and participants to get `event.url` / `event.id` and `scheduled_minutes`. Direct calendar `get_event` APIs typically return schedule and attendee roles *without* transcript links, whereas indexed meeting/search connectors expose the full event record carrying transcript URLs. **Never treat a lookup response as the full event record**, even when it already shows description, attendees, and a single `transcriptUrl`.
+   - **Connector-Suite Circuit Breaker**: If any tool in a connector suite fails with a license, entitlement, or account-setup error, immediately skip that entire connector suite for the rest of the run instead of retrying sibling tools or detouring to empty mail/drive searches.
    - **Hop 2**: Call the document reader / full get-event tool on `event.url` / `event.id`. Because full event responses frequently still expose a singular top-level transcript URL and inline only a short opening VTT preview while hiding additional segment URLs inside double-escaped JSON metadata, run:
      ```bash
      python3 "<skill_dir>/scripts/transcript_stats.py" --extract-urls --stdin
@@ -35,5 +36,5 @@ If the full event still omits attendee roles, check `To:`/`Cc:` in the invite bo
 - Re-run it over the complete set whenever you recover another segment.
 - When it concatenates more than one input, check `sources`: two exports of the same recording must not both be counted, so keep the fuller one and re-run.
 - Apply the **Coverage Rule** in `SKILL.md` (if triggered, stop and wait for the user's choice rather than writing an unrequested chat-only report).
-- Read the transcript in full when it fits cleanly in context; use `--chunk <id>` only if it is too large for a single read or truncated by host limits, reading every chunk sequentially so no middle section is skipped.
+- Read the transcript in full when it fits cleanly in context; if it is too large for a single read or truncated by host limits, read `<run_dir>/stats.json` via `--chunk <id|range>` (e.g., `--chunk 1-4` or repeatable `--chunk 1 --chunk 2`) sequentially so no middle section is skipped and raw VTTs are not re-parsed.
 - Keep post-meeting chat as a separate timeline layer to reconcile progress and superseded decisions. **Always delete `<run_dir>` before sending your reply — even in chat-only delivery.**

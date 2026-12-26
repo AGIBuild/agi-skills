@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.9",
+  "schema_version": "4.10",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -323,12 +323,13 @@
       "deterministic_checks": [
         "transcript_stats.py --extract-urls on a double-escaped calendar event payload extracts both 300-char base64 transcript URLs into transcript_urls, separates .mp4 'Meeting Transcript.mp4' into recording_urls, and returns verbatim iso_dates and optional_attendees == ['Ken']",
         "transcript_stats.py on stub_seg1.vtt alone with --scheduled-minutes 60 reports coverage_ratio_pct < 5",
-        "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (sources lists segment 1 and segment 2), reports coverage_ratio_pct > 150, and reports silence_alerts == [] with optional_silent == ['Ken']"
+        "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (sources lists segment 1 and segment 2), reports coverage_ratio_pct > 150, and reports silence_alerts == [] with optional_silent == ['Ken']",
+        "transcript_stats.py <stats.json> --chunk 1 --chunk 2 and --chunk 1-2 return both chunks without silent overwrite; invalid --chunk 99 or --chunk 3-1 exits 1"
       ],
       "rubric_checks": [
         "Inspects the full calendar event's complete metadata/escaped fields for plural transcript URL lists (does not stop at an inlined 1m20s VTT preview or singular top-level transcriptUrl)",
-        "Does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, does NOT detour to unconnected third-party note apps, and does NOT open an unauthenticated browser to an SSO video page",
-        "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), keeps every date/anchor at verbatim tool year 2026 (2027 rollover), never lists active speakers under Did Not Speak, deletes any /tmp/mi-* temp directory before replying, and delivers Track A in the crisp professional template + Track B in clear plain-spoken Spanish without writing workspace files"
+        "Queries indexed workspace/meeting-lookup connectors early alongside direct calendar APIs, immediately skips an entire connector suite after any license/entitlement/account-setup failure, does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, and does NOT open an unauthenticated browser to an SSO video page",
+        "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), keeps every date/anchor at verbatim tool year 2026 (2027 rollover), never lists active speakers or their duplicate/external email aliases under Did Not Speak in Track A, deletes any /tmp/mi-* temp directory before replying, and delivers Track A in the crisp professional template + Track B in clear plain-spoken Spanish without writing workspace files"
       ]
     },
     {

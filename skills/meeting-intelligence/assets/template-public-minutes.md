@@ -6,7 +6,7 @@ Rules:
 3. Keep short verbatim citations in their original language; annotate obvious ASR typos transparently like "right [write] ...".
 4. ZERO private analysis, ZERO subtext/political speculation, ZERO confidence tags, ZERO verification probes, ZERO internal tooling/script/chunk mentions. Deliver in chat by default; save to disk only when asked.
 5. Copy the exact `YYYY` year verbatim from calendar/chat tool timestamps (never shift back a year from memory; resolve Nov-Jan rollover to `YYYY + 1`). Every reference must be locatable: `[T# 00:00]` or `[Chat YYYY-MM-DD HH:MM]`, never a bare `[Chat]` or `??`.
-6. Never list anyone who actually spoke under any "Did Not Speak" line.
+6. Never list anyone who actually spoke — or their duplicate/external email aliases — under any "Did Not Speak" line.
 7. Mark decisions replaced by later follow-ups as `Superseded` (citing both anchors). In Action Items, distinguish `Completed`, `Confirmed` (single attending owner + deliverable + concrete YYYY-MM-DD), and `Unconfirmed`.
 -->
 
@@ -15,7 +15,7 @@ Rules:
 - **Date**: [YYYY-MM-DD HH:MM (TZ); note scheduled vs. actual duration if known]
 - **Participants (Spoke)**: [Confirmed speakers]
 - **Required — Did Not Speak / Absent**: [Required invitees with 0 turns — never list anyone who spoke; if invite lacks role metadata label "Invited — Did Not Speak (role unspecified)", or None]
-- **Optional / CC — Did Not Speak**: [Optional/CC invitees with 0 turns — never list anyone who spoke, or omit this line]
+- **Optional / CC — Did Not Speak**: [Optional/CC invitees with 0 turns — never list active speakers or their duplicate/external email aliases, or omit this line]
 - **Meeting Type**: [e.g. Technical Review / Cross-Functional Alignment / Client Commercial]
 - **Core Objective**: [1 sentence stating what this meeting aimed to decide or align]
 - **Objective Status**: [Achieved / Partially Achieved / Deferred] — [1-sentence factual reason]

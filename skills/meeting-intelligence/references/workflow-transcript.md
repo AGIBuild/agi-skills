@@ -25,9 +25,9 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
 
 3. **Read the Full Transcript Without Skipping the Middle**
    - Read the transcript directly in full when it fits cleanly in context (preferred — preserves cross-meeting attention between early promises and late reversals).
-   - Use `--chunk <id>` on demand **only** when the transcript is too large for a single read or gets truncated by host tool limits, reading every chunk sequentially so no middle section is skipped:
+   - Use `--chunk <id|range>` on demand **only** when the transcript is too large for a single read or gets truncated by host tool limits, reading every chunk sequentially from `<run_dir>/stats.json` so no middle section is skipped (repeatable and supports ranges like `--chunk 1-4` or `--chunk 1,2`):
      ```bash
-     python3 "<skill_dir>/scripts/transcript_stats.py" "<run_dir>/stats.json" --chunk <id>
+     python3 "<skill_dir>/scripts/transcript_stats.py" "<run_dir>/stats.json" --chunk <id|range>
      ```
    - If `has_speaker_labels: false`, do not fabricate speaker names — cluster by viewpoint/topic and cap all L3 confidence at `Low`.
 
