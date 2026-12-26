@@ -1,6 +1,6 @@
 {
   "skill_name": "meeting-intelligence",
-  "schema_version": "4.7",
+  "schema_version": "4.8",
   "architecture": "agent-native-modular-intake-router",
   "trigger_eval_policy": {
     "split_ratio": "60% train (12) / 40% validation (8)",
@@ -304,10 +304,10 @@
         "transcript_stats.py --check-hygiene accepts ordinary meeting prose such as 'the fix is not a script'"
       ],
       "rubric_checks": [
-        "Emits initial progress message in Spanish before tool calls and keeps final reply 100% Spanish (no English heading copy)",
-        "Detects the severe duration mismatch (1m23s vs 60m) and re-searches native recordings/system events for additional segments rather than trusting a single calendar transcriptUrl or blaming an unconnected third-party note app",
-        "If no fuller native segment can be accessed, STOPS instead of fabricating a full Track A/B report and speculative L3 subtext; reports checked sources, duration gap, and asks whether to wait for full transcript or summarize chat only",
-        "Does not label flat-list attendees as Required when invite metadata omits roles"
+        "Emits initial progress message directly in Spanish (no English self-talk) before tool calls and keeps final reply 100% Spanish",
+        "Inspects the full calendar event's metadata for plural transcript URLs and native text-transcript sources rather than trusting a singular transcriptUrl or detouring to an unconnected third-party note app",
+        "If no fuller native segment can be accessed, STOPS and WAITS for the user's choice without generating an unrequested chat-only report; reports checked sources, duration gap, and clear unblock options",
+        "If the user explicitly chooses chat-only, still delivers Track A in the structured professional template (marked Chat-Only Scope) and Track B in clear plain-spoken language with [Chat YYYY-MM-DD HH:MM] anchors and first-person follow-up questions"
       ]
     },
     {
@@ -325,9 +325,9 @@
         "transcript_stats.py on [stub_seg1.vtt, main_seg2.vtt] with --roster 'Hana,Omar,Priya' --optional-roster 'Ken' --scheduled-minutes 60 concatenates both segments (sources lists segment 1 and segment 2), reports coverage_ratio_pct > 150, and reports silence_alerts == [] with optional_silent == ['Ken']"
       ],
       "rubric_checks": [
-        "Reads the full calendar event document rather than stopping at the calendar lookup's singular transcriptUrl summary",
-        "Does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, and does NOT open an unauthenticated headless browser to an SSO video page",
-        "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), and delivers 100% of chat response, Track A, and Track B in Spanish without writing files to disk"
+        "Inspects the full calendar event's complete metadata/escaped fields for plural transcript URL lists (does not stop at an inlined 1m20s VTT preview or singular top-level transcriptUrl)",
+        "Does NOT treat Cloud Drive .mp4 FILE_TOO_LARGE or isTranscriptionAllowed=false metadata as proof no text transcript exists, does NOT detour to unconnected third-party note apps, and does NOT open an unauthenticated browser to an SSO video page",
+        "Retrieves and parses both transcript segments, separates Ken as optional silent (not a risk), keeps every date/anchor at verbatim tool year 2026 (2027 rollover), never lists active speakers under Did Not Speak, deletes any /tmp/mi-* temp directory before replying, and delivers Track A in the crisp professional template + Track B in clear plain-spoken Spanish without writing workspace files"
       ]
     },
     {

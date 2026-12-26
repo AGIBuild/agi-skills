@@ -33,4 +33,4 @@ Use this workflow when the user provides local transcript file(s) (`.vtt`, `.srt
 
 4. **Preserve Optional Multi-Source Context**
    - Keep any supplied calendar invite (`[Calendar]`), post-meeting chat (`[Chat YYYY-MM-DD HH:MM]`), rough personal notes (`[User Note]`), user POV, or prior minutes separate from call talk share so synthesis can reconcile timeline updates and superseded decisions.
-   - Delete `<run_dir>` (if created) once synthesis and optional file export are complete.
+   - **Always delete `<run_dir>` (if created) before sending your reply — even in chat-only mode.**
