@@ -1,0 +1,25 @@
+skills/meeting-intelligence/references/workflow-channel-link.md
+  s_568fa976937dc0::t_9dff9d36dbfd30 15,19-22,24,26
+  s_568fa976937dc0::t_e9c73df284d4a2 27
+skills/meeting-intelligence/assets/eval-suite.json
+  s_568fa976937dc0::t_60ad8efae081e5 3,348-362
+  s_568fa976937dc0::t_b0168693fdd30e 363
+skills/meeting-intelligence/SKILL.md
+  s_568fa976937dc0::t_d51c6f4151dd1d 55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0408780eec5425693c173a7c88cd77f72ab18c9e",
+  "prompts": {},
+  "sessions": {
+    "s_568fa976937dc0": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "de82c375-1e57-4232-af7d-414cfe9c7aa1",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
