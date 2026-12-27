@@ -2,11 +2,12 @@
 
 ## Contents
 1. [Supported Desktop Apps (Tier 1 Verified)](#1-supported-desktop-apps-tier-1-verified)
-2. [Window States, Occlusion & Minimized Recovery](#2-window-states-occlusion--minimized-recovery)
-3. [Send Path, Focus Guard & Clipboard Safety](#3-send-path-focus-guard--clipboard-safety)
-4. [Interactive Cards (`exit 4`) & `click` / `cancel`](#4-interactive-cards-exit-4--click--cancel)
-5. [Built-In 4-Scenario Verification Matrix (`verify-matrix`)](#5-built-in-4-scenario-verification-matrix-verify-matrix)
-6. [Troubleshooting](#6-troubleshooting)
+2. [Native Session & Subagent Data Plane (`session_id` / `agent_id`)](#2-native-session--subagent-data-plane-session_id--agent_id)
+3. [Window States, Occlusion & Minimized Recovery](#3-window-states-occlusion--minimized-recovery)
+4. [Send Path, Focus Guard & Clipboard Safety](#4-send-path-focus-guard--clipboard-safety)
+5. [Interactive Cards (`exit 4`) & `click` / `cancel`](#5-interactive-cards-exit-4--click--cancel)
+6. [Built-In 4-Scenario Verification Matrix (`verify-matrix`)](#6-built-in-4-scenario-verification-matrix-verify-matrix)
+7. [Troubleshooting](#7-troubleshooting)
 
 ---
 
@@ -21,7 +22,19 @@
 
 ---
 
-## 2. Window States, Occlusion & Minimized Recovery
+## 2. Native Session & Subagent Data Plane (`session_id` / `agent_id`)
+
+`scripts/controller/session_reader.py` opens every target's local persistence store strictly **read-only** (`mode=ro`) so `read`, `sessions`, and `subagents` work without scraping UI windows or hitting virtualized scroll limits:
+
+| Target | Native Stores | Native ID Resolution | Subagent Visibility | Flush Latency |
+| --- | --- | --- | --- | --- |
+| **VS Code / Copilot** (Agents window, Editor Chat, Copilot CLI) | `~/.copilot/session-state/<sdkSessionId>/events.jsonl` + `~/Library/Application Support/Code/User/globalStorage/agent-host.db` (`chats_v2`) | Exact prompt match in tail of active `events.jsonl` (or chat title match in `agent-host.db`) -> `target_session_id` | **Complete:** `tool.execution_start(task)`, `subagent.started` / `subagent.completed`, inner turns (`parentToolCallId` / `parentAgentTaskId`), inner tool calls, tokens, duration, and full result | **0 ms** (append-only JSONL) |
+| **Cursor Desktop (Grok Build / Molten)** | `~/Library/Application Support/Cursor/molten/molten-search-index.sqlite` (`sessions`, `turns`, `messages`, `bodies`) + `logs/molten.log` + `read-cursors.json` | 0 ms `conversation_id` from `molten.log` / `read-cursors.json` or prompt match in `molten-search-index.sqlite` | Main turns indexed in SQLite; local subagent JSONLs read from `~/.cursor/projects/*/agent-transcripts/<id>/subagents/` when present | `conversation_id`: **0 ms**; SQLite search index: ~10–15 s async lag (`--source auto` falls back gracefully to UI AX only while index catches up) |
+| **Cursor CLI (`cursor-agent`) & Classic Cursor** | `~/.cursor/projects/*/agent-transcripts/<agentId>/<agentId>.jsonl` + `subagents/*.jsonl` | Direct UUID `session_id` | **Complete:** every `subagents/*.jsonl` prompt, inner turns, and output | **0 ms** |
+
+---
+
+## 3. Window States, Occlusion & Minimized Recovery
 
 `desktop-ax-driver.swift` combines `AXUIElement`, `CoreGraphics` (`CGWindowListCopyWindowInfo` front-to-back z-order), and multi-monitor coordinate mapping to classify every window into `foreground_top`, `behind_other_windows`, `partially_occluded`, `background_unoccluded`, `minimized`, or `hidden`:
 
@@ -32,7 +45,7 @@
 
 ---
 
-## 3. Send Path, Focus Guard & Clipboard Safety
+## 4. Send Path, Focus Guard & Clipboard Safety
 
 1. **Pre-Flight TCC Check:** Verifies `AXIsProcessTrusted()` before touching windows so missing Accessibility permission fails fast with the exact host-app fix.
 2. **Background AX First (`ax_background`):** Attempts direct `AXValue` write + `AXPress(Send)` with zero focus hijack and zero clipboard touch.
@@ -45,7 +58,7 @@
 
 ---
 
-## 4. Interactive Cards (`exit 4`) & `click` / `cancel`
+## 5. Interactive Cards (`exit 4`) & `click` / `cancel`
 
 When a Desktop agent pauses on a tool approval (`Allow`, `Approve`, `Run`, `Accept`, `Reject`, `Deny`) or interactive question card (`Submit`, `Confirm`), `send` exits immediately with **exit code `4`** (`waiting_for_action: true`) and returns `pendingActions`:
 
@@ -61,7 +74,7 @@ When a Desktop agent pauses on a tool approval (`Allow`, `Approve`, `Run`, `Acce
 
 ---
 
-## 5. Built-In 4-Scenario Verification Matrix (`verify-matrix`)
+## 6. Built-In 4-Scenario Verification Matrix (`verify-matrix`)
 
 Verify all four desktop window states (`top`, `behind`, `minimized`, `occluded`) on any target window without writing ad-hoc test scripts:
 
@@ -76,7 +89,7 @@ The harness uses native Swift `window-op` (zero AppleScript) to arrange each geo
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |

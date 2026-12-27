@@ -10,25 +10,26 @@ metadata:
 
 Drive **Cursor Desktop** (`cursor`) and **VS Code / GitHub Copilot Desktop** (`vscode`, alias `copilot`) through one cohesive, minimum-token CLI (`scripts/agent_controller.py`).
 
-## Ownership & Safety Boundaries
+## Ownership & Architecture Boundaries
 
-- **Desktop-First Default (`--transport desktop`):** Controls the live Desktop app across all window states (**on top**, **behind other windows**, **minimized**, or **non-maximized / partially occluded**) automatically. Pass `--transport cli` only on non-macOS hosts, headless CI, or when macOS Accessibility is unavailable.
-- **Zero Ad-Hoc Scripts (Tool-Owned Mechanics):** All macOS AX/CoreGraphics/window-state recovery, Electron AX wake-up, multi-type clipboard & focus restoration, turn circuit breakers (`--max-turns`, default `25`), bounded stdout (`--max-reply-chars`), and JSONL ledgering live inside compiled Swift (`scripts/desktop-ax-driver.swift`) and `scripts/agent_controller.py`. Never write AppleScript, shell polling loops, or custom window-handling scripts.
-- **Minimum-Token Output by Default:** Every command emits compact single-line sparse JSON (`stdout`), with diagnostics on `stderr`. Use `start --prompt ...` to open and send Turn 1 in one call, and pass `--reply-only` on `send`/`read` when only the bounded reply text is needed.
-- **Never Auto-Approve Desktop Actions Without User Intent:** When an approval (`Allow`/`Run`) or question card appears, `send` exits early with code `4` (`waiting_for_action: true`) and returns `pendingActions`. Inspect `pendingActions` and decide—or ask the user—before calling `click`.
-- **No Self-Control Loops:** `start` blocks targeting the same Desktop IDE hosting your session unless `--allow-self-control` is explicitly justified (e.g., targeting an isolated second window).
+- **Control Plane vs Native Data Plane:**
+  - **Write / UI Actions (`start`, `send`, `click`, `cancel`):** Default to `--transport desktop` (compiled Swift AX engine handling **on-top**, **behind**, **minimized**, and **partially occluded** windows automatically). Pass `--transport cli` only on non-macOS hosts, headless CI, or when macOS Accessibility is unavailable.
+  - **Read / History / Subagents (`sessions`, `read`, `subagents`):** Read directly from each target's **native local session store by `session_id` / `agent_id`** (`~/.copilot/session-state/<sdkSessionId>/events.jsonl` + `agent-host.db`; Cursor `molten-search-index.sqlite` + `agent-transcripts/<id>/subagents/`). `start`/`send` auto-bind `target_session_id` so full history, tool traces, and **subagent inner conversations** are read without UI DOM scraping or virtual-scroll truncation (UI AX is used only as fallback if `--source ui` or while an async index catches up).
+- **Zero Ad-Hoc Scripts:** Never write AppleScript, SQLite snippets, or polling loops. Everything—window recovery, session-ID binding, subagent parsing, circuit breakers (`--max-turns`, default `25`), bounded stdout (`--max-reply-chars`), and JSONL ledgering—is encapsulated in `scripts/`.
+- **Minimum-Token Output by Default:** Compact single-line sparse JSON on `stdout`, diagnostics on `stderr`. Use `start --prompt ...` to bind and send Turn 1 in one call, and `--reply-only` on `send`/`read`/`subagents` for zero JSON wrapper tokens.
+- **Never Auto-Approve Desktop Actions Without User Intent:** On approval (`Allow`/`Run`) or question cards, `send` exits early with code `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
+- **No Self-Control Loops:** `start` blocks targeting your own host IDE unless `--allow-self-control` is justified.
 
 ## Standard Workflow
 
 Run from this skill's directory with `python3` (3.11+, stdlib only).
 
-### 1. Discover Running Desktop Windows
+### 1. Discover Running Windows or Native Persisted Sessions
 
 ```bash
-python3 scripts/agent_controller.py discover
+python3 scripts/agent_controller.py discover            # running desktop windows
+python3 scripts/agent_controller.py sessions --limit 10 # native session_ids + subagent counts on disk
 ```
-
-Check `apps[].windows` (`title`, `hasPrompt`, `state`, `mode`, `model`, `busy`). Add `--include-cli` only if inspecting CLI fallbacks.
 
 ### 2. Start & Send Turn 1 in One Call (`start --prompt`)
 
@@ -38,26 +39,29 @@ python3 scripts/agent_controller.py start \
   --prompt "Review the requirements and list open questions."
 ```
 
-Reuse the returned `session` handle (omit `--prompt` if you only want to bind the session first).
+Store `session` (and returned native `target_session_id`). Omit `--prompt` to bind only.
 
-### 3. Continue Multi-Turn Conversation (`send` / `click` / `read` / `cancel`)
+### 3. Drive Multi-Turn Control & Inspect Full History / Subagents
 
 ```bash
-# Short follow-up (--reply-only omits JSON wrapper tokens on exit 0):
+# Send follow-up (--prompt - reads multi-line text from stdin; --reply-only strips JSON wrapper):
 python3 scripts/agent_controller.py send --session "<session>" --prompt "Proceed with option B."
 
-# Multi-line prompt via stdin (no temp files):
-python3 scripts/agent_controller.py send --session "<session>" --prompt - <<'EOF'
-Multi-line prompt text...
-EOF
+# Read full history from native store by session handle OR direct native --session-id (no window needed):
+python3 scripts/agent_controller.py read --session "<session>" --turns 6
+python3 scripts/agent_controller.py read --target copilot --session-id "<uuid>" --turns 10 --include-subagents
+
+# List subagents spawned by a session, or inspect ONE subagent's full prompt/turns/result by --agent-id:
+python3 scripts/agent_controller.py subagents --target copilot --session-id "<uuid>"
+python3 scripts/agent_controller.py subagents --target copilot --session-id "<uuid>" --agent-id "<toolCallId_or_name>" --include-tools
 ```
 
-Act strictly on the deterministic exit code:
-- **`0`**: Turn completed cleanly (`reply` contains the structured assistant response).
-- **`4`**: Target paused on an interactive card (`waiting_for_action: true`, inspect `pendingActions`; call `click --session "<session>" --action-id "<id>" --wait 120` only when authorized).
+Act strictly on deterministic exit codes:
+- **`0`**: Completed cleanly.
+- **`4`**: Paused on interactive card (`waiting_for_action: true`, inspect `pendingActions`; call `click --session "<session>" --action-id "<id>" --wait 120` only when authorized).
 - **`2`**: Per-turn timeout (`status` / `read` to inspect or `cancel` to abort).
 - **`3`**: `max_turns` circuit breaker tripped—stop and report to the user.
-- **`1`**: Configuration, permission (`AXIsProcessTrusted=false`), or target error (read `error` + `hint`).
+- **`1`**: Config, TCC permission (`AXIsProcessTrusted=false`), or target error (read `error` + `hint`).
 
 ### 4. Close Cleanly (`stop` / `gc`)
 
@@ -67,6 +71,6 @@ python3 scripts/agent_controller.py stop --session "<session>"
 
 ## On-Demand Reference Loading
 
-- **Desktop window states (top/behind/minimized/occluded), VS Code `editor.accessibilitySupport="off"`, multi-monitor verification (`verify-matrix`), interactive `click` cards, or macOS TCC Accessibility:** Read [references/desktop-adapters.md](references/desktop-adapters.md).
+- **Native session-store schemas (`session_id` / subagents), window states (top/behind/minimized/occluded), VS Code `editor.accessibilitySupport="off"`, `verify-matrix`, or macOS TCC Accessibility:** Read [references/desktop-adapters.md](references/desktop-adapters.md).
 - **Optional `--transport cli` (permission tiers `read-only` / `workspace-write` / `full`, valid Copilot `--deny-tool` syntax, `--mcp-profile`, or Tier 2 experimental `claude`/`codex`):** Read [references/cli-fallback.md](references/cli-fallback.md).
 

@@ -15,10 +15,12 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from controller import cli_fallback, desktop_transport, matrix_verify, session_store
+from controller import cli_fallback, desktop_transport, matrix_verify, session_reader, session_store
 from controller.models import (
     ALL_CLI_TARGETS,
     DEFAULT_CLI_TIMEOUT_SEC,
@@ -178,6 +180,7 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
     if transport == "desktop":
         timeout_arg = getattr(args, "timeout", None)
         wait_sec = timeout_arg if timeout_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+        send_started_at = time.time()
         rc, res = desktop_transport.desktop_send(
             target=rec["target"],
             prompt=prompt,
@@ -187,7 +190,28 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             restore_focus=bool(rec.get("restore_focus", True)),
             allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
         )
+
+        # Auto-bind native target_session_id (Copilot sdkSessionId / Cursor conversation_id) on disk
+        native_sid = rec.get("target_session_id")
+        if not native_sid and res.get("sent"):
+            native_sid = session_reader.resolve_native_session_id(
+                target=rec["target"],
+                prompt_needle=prompt[:80],
+                since_ts=send_started_at,
+                chat_title=res.get("chatTitle"),
+            )
+            if native_sid:
+                rec["target_session_id"] = native_sid
+
         raw_reply = str(res.get("latestReply") or "")
+        reply_source = "ui"
+        # Prefer zero-lag native store reply when available (eliminates virtual-scroll clipping & UI DOM artifacts)
+        if native_sid and rc == EXIT_OK and session_reader.normalize_store_target(rec["target"]) == "copilot":
+            native_snap = session_reader.read_native_session(target="copilot", session_id=native_sid, turns_limit=2)
+            if native_snap.get("ok") and native_snap.get("latest_reply"):
+                raw_reply = str(native_snap["latest_reply"])
+                reply_source = "store"
+
         bounded, truncated, reply_file = bound_reply_output(
             raw_reply,
             tag=f"desktop-{rec['target']}",
@@ -207,11 +231,13 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
                 "session": rec["session"],
                 "transport": "desktop",
                 "target": rec["target"],
+                "target_session_id": native_sid,
                 "turn": next_turn,
                 "ok": bool(res.get("ok")),
                 "exit_code": rc,
                 "waiting_for_action": bool(res.get("waitingForAction", False)),
                 "send_method": res.get("sendMethod"),
+                "reply_source": reply_source,
                 "window_state_before": res.get("windowStateBefore"),
                 "window_state_after": res.get("windowStateAfter"),
                 "prompt_preview": prompt[:200],
@@ -226,10 +252,13 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
         out: dict[str, Any] = {
             "ok": bool(res.get("ok")),
             "session": rec["session"],
+            "target_session_id": native_sid,
             "turn": next_turn,
             "send_method": res.get("sendMethod"),
             "reply": bounded,
         }
+        if reply_source == "store":
+            out["reply_source"] = "store"
         if res.get("windowStateBefore") and res.get("windowStateBefore") != "foreground_top":
             out["state"] = res["windowStateBefore"]
         if res.get("waitingForAction"):
@@ -388,10 +417,18 @@ def cmd_start(args: argparse.Namespace) -> int:
                 extra={"window": snap.get("window"), "hasChatPanel": snap.get("hasChatPanel"), "hasPrompt": snap.get("hasPrompt")},
             )
 
+        native_sid = args.session_id
+        if not native_sid and not args.new_chat:
+            native_sid = session_reader.resolve_native_session_id(
+                target=desktop_target,
+                chat_title=snap.get("chatTitle"),
+            )
+
         rec = session_store.create_session(
             {
                 "transport": "desktop",
                 "target": desktop_target,
+                "target_session_id": native_sid,
                 "window": args.window or snap.get("window"),
                 "window_index": snap.get("windowIndex"),
                 "chat_title": snap.get("chatTitle", ""),
@@ -411,6 +448,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                     "ok": True,
                     "session": rec["session"],
                     "target": desktop_target,
+                    "target_session_id": native_sid,
                     "window": snap.get("window"),
                     "state": snap.get("windowState"),
                     "mode": snap.get("mode"),
@@ -457,7 +495,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "transport": "cli",
             "target": cli_target,
             "workspace": workspace,
-            "target_session_id": None,
+            "target_session_id": args.session_id,
             "permission": args.permission,
             "mcp_profile": args.mcp_profile,
             "deny_tools": list(args.deny_tool or []),
@@ -498,16 +536,137 @@ def cmd_send(args: argparse.Namespace) -> int:
     return _execute_send(rec, prompt, args)
 
 
+def _resolve_read_target(args: argparse.Namespace, *, pretty: bool) -> tuple[dict[str, Any] | None, str | None, str | None, int]:
+    """Resolve (controller_session_rec_or_None, target_name, native_session_id, err_code)."""
+    sess_arg = getattr(args, "session", None)
+    target_arg = getattr(args, "target", None)
+    native_id_arg = getattr(args, "session_id", None)
+
+    if sess_arg:
+        rec = session_store.load_session(sess_arg)
+        if rec is None:
+            code = emit_error(
+                f"Unknown session '{sess_arg}'.",
+                hint="Run 'list' for controller handles, or pass '--target copilot|cursor --session-id <uuid>'.",
+                pretty=pretty,
+            )
+            return None, None, None, code
+        return rec, str(rec["target"]), native_id_arg or rec.get("target_session_id"), EXIT_OK
+
+    if target_arg and native_id_arg:
+        return None, str(target_arg), str(native_id_arg), EXIT_OK
+
+    code = emit_error(
+        "Provide either --session <controller-handle> or both --target <copilot|vscode|cursor> and --session-id <native-uuid>.",
+        hint="Run 'sessions' to discover native target session IDs on disk.",
+        pretty=pretty,
+    )
+    return None, None, None, code
+
+
+def _bound_turns(turns_list: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    per_turn_cap = max(2000, max_chars // max(len(turns_list), 1)) if max_chars > 0 else 0
+    out: list[dict[str, Any]] = []
+    for t in turns_list:
+        txt = str(t.get("text") or "")
+        item: dict[str, Any] = {"role": t.get("role"), "text": txt}
+        if per_turn_cap > 0 and len(txt) > per_turn_cap:
+            item["text"] = txt[:per_turn_cap] + "... [truncated]"
+            item["truncated"] = True
+        if t.get("tools"):
+            item["tools"] = t["tools"]
+        out.append(item)
+    return out
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     pretty = _is_pretty(args)
-    rec, err_code = _require_session(args.session, pretty=pretty)
-    if rec is None:
+    rec, target, native_sid, err_code = _resolve_read_target(args, pretty=pretty)
+    if err_code != EXIT_OK or target is None:
         return err_code
-    if rec["transport"] != "desktop":
-        return emit_error("read is only applicable to desktop sessions.", hint="CLI sessions return replies inline from 'send'.", pretty=pretty)
+
+    max_chars = (
+        args.max_reply_chars
+        if args.max_reply_chars is not None
+        else int((rec or {}).get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    )
+    source_pref = args.source  # auto | store | ui
+
+    # 1. Native session-store data plane FIRST (zero UI scraping, complete history + subagents)
+    if source_pref in ("auto", "store"):
+        if not native_sid and rec and rec.get("transport") == "desktop":
+            native_sid = session_reader.resolve_native_session_id(
+                target=target,
+                chat_title=rec.get("chat_title"),
+            )
+            if native_sid:
+                rec["target_session_id"] = native_sid
+                session_store.save_session(rec)
+
+        if native_sid:
+            native = session_reader.read_native_session(
+                target=target,
+                session_id=native_sid,
+                turns_limit=args.turns,
+                include_tools=args.include_tools,
+                include_subagents=args.include_subagents,
+            )
+            native_has_data = bool(native.get("ok")) and (
+                source_pref == "store"
+                or bool(native.get("turns"))
+                or int((rec or {}).get("turns_completed") or 0) == 0
+            )
+            if native_has_data:
+                bounded_latest, truncated, reply_file = bound_reply_output(
+                    str(native.get("latest_reply") or ""),
+                    tag=f"read-{target}",
+                    max_reply_chars=max_chars,
+                    output_file=args.output_file,
+                )
+                if args.reply_only:
+                    print(bounded_latest)
+                    return EXIT_OK
+
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "session": rec["session"] if rec else None,
+                    "target": native.get("target"),
+                    "session_id": native_sid,
+                    "source": native.get("source"),
+                    "title": native.get("title"),
+                    "model": native.get("model"),
+                    "busy": True if native.get("busy") else None,
+                    "total_turns": native.get("turn_count"),
+                    "turns": _bound_turns(native.get("turns", []), max_chars),
+                }
+                if native.get("subagent_count"):
+                    out["subagent_count"] = native["subagent_count"]
+                    if args.include_subagents:
+                        out["subagents"] = native.get("subagents", [])
+                if truncated:
+                    out["truncated"] = True
+                if reply_file:
+                    out["reply_file"] = reply_file
+                emit_json(prune_empty(out, keep_keys=("ok", "session_id", "turns")), pretty=pretty)
+                return EXIT_OK
+            if source_pref == "store":
+                return emit_error(str(native.get("error") or "Session not found in native store."), hint=native.get("hint"), pretty=pretty)
+        elif source_pref == "store":
+            return emit_error(
+                "No native target session_id bound to this session yet.",
+                hint="Pass '--target copilot|cursor --session-id <uuid>' (from 'sessions') or send at least one turn first.",
+                pretty=pretty,
+            )
+
+    # 2. Fallback to Desktop UI AX reader only when --source ui or store index not yet available
+    if rec is None or rec.get("transport") != "desktop":
+        return emit_error(
+            "Native store read failed and no active Desktop window handle is attached for UI fallback.",
+            hint="Verify the native --session-id via 'sessions' or attach a Desktop session with 'start'.",
+            pretty=pretty,
+        )
 
     rc, res = desktop_transport.desktop_read(target=rec["target"], window=rec.get("window"), turns=args.turns)
-    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
     if rc == 0 and res.get("ok"):
         bounded_latest, truncated, reply_file = bound_reply_output(
             str(res.get("latestReply") or ""),
@@ -519,22 +678,13 @@ def cmd_read(args: argparse.Namespace) -> int:
             print(bounded_latest)
             return rc
 
-        turns_list = res.get("turns", [])
-        per_turn_cap = max(2000, max_chars // max(len(turns_list), 1)) if max_chars > 0 else 0
-        lean_turns: list[dict[str, Any]] = []
-        for t in turns_list:
-            txt = str(t.get("text") or "")
-            item: dict[str, Any] = {"role": t.get("role"), "text": txt}
-            if per_turn_cap > 0 and len(txt) > per_turn_cap:
-                item["text"] = txt[:per_turn_cap] + "... [truncated]"
-                item["truncated"] = True
-            lean_turns.append(item)
-
-        out: dict[str, Any] = {
+        out = {
             "ok": True,
             "session": rec["session"],
+            "session_id": native_sid,
+            "source": "ui:desktop-ax",
             "busy": True if res.get("busy") else None,
-            "turns": lean_turns,
+            "turns": _bound_turns(res.get("turns", []), max_chars),
             "pendingActions": [a for a in res.get("pendingActions", []) if a.get("category") != "stop"],
         }
         if truncated:
@@ -546,6 +696,107 @@ def cmd_read(args: argparse.Namespace) -> int:
 
     emit_json(res, pretty=pretty)
     return rc
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    items = session_reader.list_native_sessions(target=args.target, limit=args.limit, query=args.query)
+    emit_json({"ok": True, "count": len(items), "sessions": items}, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_subagents(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, target, native_sid, err_code = _resolve_read_target(args, pretty=pretty)
+    if err_code != EXIT_OK or target is None:
+        return err_code
+
+    if not native_sid and rec and rec.get("transport") == "desktop":
+        native_sid = session_reader.resolve_native_session_id(target=target, chat_title=rec.get("chat_title"))
+    if not native_sid:
+        return emit_error(
+            "No native target session_id found for subagent inspection.",
+            hint="Pass '--target copilot|cursor --session-id <uuid>' (discoverable via 'sessions').",
+            pretty=pretty,
+        )
+
+    native = session_reader.read_native_session(
+        target=target,
+        session_id=native_sid,
+        turns_limit=1,
+        include_tools=args.include_tools,
+        include_subagents=not bool(args.agent_id),
+        subagent_filter=args.agent_id,
+    )
+    if not native.get("ok"):
+        return emit_error(str(native.get("error") or "Failed to read native session."), hint=native.get("hint"), pretty=pretty)
+
+    subs = native.get("subagents", [])
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int((rec or {}).get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+
+    if args.agent_id:
+        if not subs:
+            return emit_error(
+                f"No subagent matching '--agent-id {args.agent_id}' in session '{native_sid}'.",
+                hint="Omit --agent-id to list all subagents in this session.",
+                pretty=pretty,
+            )
+        sub = dict(subs[0])
+        bounded_res, truncated, reply_file = bound_reply_output(
+            str(sub.get("result") or ""),
+            tag=f"subagent-{sub.get('id', 'sub')}",
+            max_reply_chars=max_chars,
+            output_file=args.output_file,
+        )
+        if args.reply_only:
+            print(bounded_res)
+            return EXIT_OK
+        sub["result"] = bounded_res
+        if sub.get("turns"):
+            sub["turns"] = _bound_turns(sub["turns"], max_chars)
+        if truncated:
+            sub["truncated"] = True
+        if reply_file:
+            sub["reply_file"] = reply_file
+        out = {
+            "ok": True,
+            "session_id": native_sid,
+            "source": native.get("source"),
+            "subagent": prune_empty(sub, keep_keys=("id", "name", "status")),
+        }
+        emit_json(out, pretty=pretty)
+        return EXIT_OK
+
+    # Compact listing of all subagents in this session
+    lean_subs = [
+        prune_empty(
+            {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "agent_type": s.get("agent_type"),
+                "model": s.get("model"),
+                "status": s.get("status"),
+                "inner_turns": s.get("inner_turns"),
+                "tool_calls": s.get("tool_calls"),
+                "tokens": s.get("tokens"),
+                "duration_ms": s.get("duration_ms"),
+                "description": s.get("description"),
+            },
+            keep_keys=("id", "name", "status"),
+        )
+        for s in subs
+    ]
+    out_list: dict[str, Any] = {
+        "ok": True,
+        "session_id": native_sid,
+        "source": native.get("source"),
+        "count": len(lean_subs),
+        "subagents": lean_subs,
+    }
+    if native.get("subagent_note"):
+        out_list["note"] = native["subagent_note"]
+    emit_json(out_list, pretty=pretty)
+    return EXIT_OK
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -788,7 +1039,88 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     pruned = prune_empty({"ok": True, "a": "", "b": [], "c": None, "d": "val"}, keep_keys=("ok",))
     check("sparse_json_pruning", pruned == {"ok": True, "d": "val"})
 
-    # 8. Optional live macOS desktop engine check
+    # 8. Native session_reader parses Copilot events.jsonl with TWO PARALLEL subagents (zero cross-talk)
+    old_cop_dir = os.environ.get("COPILOT_SESSION_STATE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_cop_store_") as td:
+        os.environ["COPILOT_SESSION_STATE_DIR"] = td
+        try:
+            sid = "11111111-2222-3333-4444-555555555555"
+            sdir = Path(td) / sid
+            sdir.mkdir(parents=True)
+            events = [
+                {"id": "e1", "type": "user.message", "data": {"messageId": "m-main", "content": "Audit X and Y"}},
+                {"id": "e2", "parentId": "e1", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_A", "toolName": "task", "arguments": {"name": "sec-A", "agent_type": "security-review", "prompt": "Scan X"}}},
+                {"id": "e3", "parentId": "e2", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_B", "toolName": "task", "arguments": {"name": "perf-B", "agent_type": "explore", "prompt": "Profile Y"}}},
+                {"id": "e4", "type": "subagent.started", "data": {"toolCallId": "call_sub_A", "agentName": "security-review", "agentDisplayName": "sec-A", "model": "gpt-6-luna", "interactionId": "int-shared"}},
+                {"id": "e5", "type": "subagent.started", "data": {"toolCallId": "call_sub_B", "agentName": "explore", "agentDisplayName": "perf-B", "model": "gpt-6-luna", "interactionId": "int-shared"}},
+                {"id": "e6", "type": "user.message", "data": {"messageId": "m-sub-A", "content": "Scan X", "parentAgentTaskId": "task-uuid-A", "turnId": "0"}},
+                {"id": "e7", "parentId": "e6", "type": "system.message", "data": {"content": "sys A"}},
+                {"id": "e8", "parentId": "e7", "type": "assistant.turn_start", "data": {"turnId": "0", "parentToolCallId": "call_sub_A"}},
+                {"id": "e9", "type": "user.message", "data": {"messageId": "m-sub-B", "content": "Profile Y", "parentAgentTaskId": "task-uuid-B", "turnId": "0"}},
+                {"id": "e10", "parentId": "e9", "type": "system.message", "data": {"content": "sys B"}},
+                {"id": "e11", "parentId": "e10", "type": "assistant.turn_start", "data": {"turnId": "0", "parentToolCallId": "call_sub_B"}},
+                {"id": "e12", "type": "assistant.message", "data": {"originatingMessageId": "m-sub-A", "content": "Sub A found SQLi", "toolRequests": [{"toolCallId": "tc_inner_A"}]}},
+                {"id": "e13", "type": "tool.execution_start", "data": {"toolCallId": "tc_inner_A", "toolName": "grep", "ownerNativeSessionId": "own-A"}},
+                {"id": "e14", "type": "assistant.message", "data": {"originatingMessageId": "m-sub-B", "content": "Sub B found 2x alloc", "toolRequests": [{"toolCallId": "tc_inner_B"}]}},
+                {"id": "e15", "type": "tool.execution_start", "data": {"toolCallId": "tc_inner_B", "toolName": "bash", "ownerNativeSessionId": "own-B"}},
+                {"id": "e16", "type": "subagent.completed", "data": {"toolCallId": "call_sub_A", "totalToolCalls": 1, "totalTokens": 500, "durationMs": 800}},
+                {"id": "e17", "type": "subagent.completed", "data": {"toolCallId": "call_sub_B", "totalToolCalls": 1, "totalTokens": 600, "durationMs": 900}},
+                {"id": "e18", "type": "tool.execution_complete", "data": {"toolCallId": "call_sub_A", "success": True, "result": {"content": "Report A"}}},
+                {"id": "e19", "type": "tool.execution_complete", "data": {"toolCallId": "call_sub_B", "success": True, "result": {"content": "Report B"}}},
+                {"id": "e20", "type": "assistant.message", "data": {"originatingMessageId": "m-main", "content": "Main summary done."}},
+            ]
+            (sdir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            parsed_a = session_reader.read_native_session(target="copilot", session_id=sid, include_tools=True, subagent_filter="sec-A")
+            parsed_b = session_reader.read_native_session(target="copilot", session_id=sid, include_tools=True, subagent_filter="perf-B")
+            sub_ok = (
+                parsed_a.get("ok")
+                and parsed_a.get("latest_reply") == "Main summary done."
+                and parsed_a.get("subagent_count") == 2
+                and [t["text"] for t in parsed_a["subagents"][0]["turns"]] == ["Scan X", "Sub A found SQLi"]
+                and [t["tool"] for t in parsed_a["subagents"][0]["tools"]] == ["grep"]
+                and [t["text"] for t in parsed_b["subagents"][0]["turns"]] == ["Profile Y", "Sub B found 2x alloc"]
+                and [t["tool"] for t in parsed_b["subagents"][0]["tools"]] == ["bash"]
+            )
+            check("native_copilot_store_and_parallel_subagents", bool(sub_ok))
+        finally:
+            if old_cop_dir is None:
+                os.environ.pop("COPILOT_SESSION_STATE_DIR", None)
+            else:
+                os.environ["COPILOT_SESSION_STATE_DIR"] = old_cop_dir
+
+    # 9. Native session_reader parses Cursor agent-transcripts + subagents JSONL
+    old_cur_proj = os.environ.get("CURSOR_PROJECTS_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_cur_store_") as td:
+        os.environ["CURSOR_PROJECTS_DIR"] = td
+        try:
+            csid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            tdir = Path(td) / "demo-proj" / "agent-transcripts" / csid
+            (tdir / "subagents").mkdir(parents=True)
+            (tdir / f"{csid}.jsonl").write_text(
+                json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nCheck API\n</user_query>"}]}}) + "\n"
+                + json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "API checked OK."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (tdir / "subagents" / "sub-explore-1.jsonl").write_text(
+                json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Find routes"}]}}) + "\n"
+                + json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "3 routes found"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            cparsed = session_reader.read_native_session(target="cursor", session_id=csid, subagent_filter="sub-explore-1")
+            cur_sub_ok = (
+                cparsed.get("ok")
+                and cparsed.get("latest_reply") == "API checked OK."
+                and cparsed.get("subagent_count") == 1
+                and cparsed["subagents"][0].get("result") == "3 routes found"
+            )
+            check("native_cursor_store_and_subagents", bool(cur_sub_ok))
+        finally:
+            if old_cur_proj is None:
+                os.environ.pop("CURSOR_PROJECTS_DIR", None)
+            else:
+                os.environ["CURSOR_PROJECTS_DIR"] = old_cur_proj
+
+    # 10. Optional live macOS desktop engine check
     if args.live and platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover()
         apps = res.get("apps", []) if isinstance(res, dict) else []
@@ -823,6 +1155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot", "claude", "codex"), help="Target desktop app (cursor, vscode/copilot) or CLI target.")
     p_start.add_argument("--transport", default="desktop", choices=("desktop", "cli"), help="Transport mode (default: desktop).")
     p_start.add_argument("--window", help="Desktop window title substring or 0-based index.")
+    p_start.add_argument("--session-id", help="Bind an existing native target session_id (Copilot sdkSessionId / Cursor session_id).")
     p_start.add_argument("--new-chat", action="store_true", help="Desktop: click New Chat / New Session before attaching.")
     p_start.add_argument("--workspace-name", help="Desktop (Cursor): workspace name for 'New Agent in <workspace>' when used with --new-chat.")
     p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app/window state after focus-fallback send.")
@@ -858,13 +1191,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
     p_send.set_defaults(func=cmd_send)
 
-    p_read = sub.add_parser("read", help="Read structured user/assistant turns from a desktop session.")
-    p_read.add_argument("--session", required=True, help="Desktop session handle.")
-    p_read.add_argument("--turns", type=int, default=6, help="Trailing turns to include (default: 6).")
+    p_read = sub.add_parser("read", help="Read structured conversation history by native session_id (native store first, UI fallback).")
+    p_read.add_argument("--session", help="Controller session handle (from 'start').")
+    p_read.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Target app when reading directly by native --session-id.")
+    p_read.add_argument("--session-id", help="Native target session_id / agent_id (from 'sessions' or 'start'/'send').")
+    p_read.add_argument("--source", default="auto", choices=("auto", "store", "ui"), help="Data source: auto (native store first, UI fallback), store (native disk store only), or ui (AX DOM).")
+    p_read.add_argument("--turns", type=int, default=6, help="Trailing turns to include (default: 6; 0=all).")
+    p_read.add_argument("--include-tools", action="store_true", help="Include tool execution summaries inside turns.")
+    p_read.add_argument("--include-subagents", action="store_true", help="Include spawned subagent summaries & transcripts.")
     p_read.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
     p_read.add_argument("--output-file", help="Write full latestReply to file.")
     p_read.add_argument("--reply-only", action="store_true", help="Output only the latest assistant reply text.")
     p_read.set_defaults(func=cmd_read)
+
+    p_sessions = sub.add_parser("sessions", help="List native persisted sessions across Copilot and Cursor directly from disk (no UI scraping).")
+    p_sessions.add_argument("--target", default="all", choices=("all", "copilot", "vscode", "cursor"), help="Filter by target (default: all).")
+    p_sessions.add_argument("--limit", type=int, default=10, help="Max sessions to return (default: 10).")
+    p_sessions.add_argument("--query", help="Filter by session_id, title, or workspace substring.")
+    p_sessions.set_defaults(func=cmd_sessions)
+
+    p_sub = sub.add_parser("subagents", help="List subagents spawned by a session or read one subagent's full inner conversation by --agent-id.")
+    p_sub.add_argument("--session", help="Controller session handle (from 'start').")
+    p_sub.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Target app when querying directly by native --session-id.")
+    p_sub.add_argument("--session-id", help="Native target session_id (discoverable via 'sessions').")
+    p_sub.add_argument("--agent-id", help="Filter to one subagent by toolCallId, subagent id, or name substring to inspect its full prompt, inner turns, and result.")
+    p_sub.add_argument("--include-tools", action="store_true", help="With --agent-id, also include inner tool calls.")
+    p_sub.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_sub.add_argument("--output-file", help="With --agent-id, write full subagent result to file.")
+    p_sub.add_argument("--reply-only", action="store_true", help="With --agent-id, output only the subagent's bounded result text.")
+    p_sub.set_defaults(func=cmd_subagents)
 
     p_status = sub.add_parser("status", help="Inspect live status, window state, busy state, turn counter, and pending actions.")
     p_status.add_argument("--session", required=True, help="Session handle.")
