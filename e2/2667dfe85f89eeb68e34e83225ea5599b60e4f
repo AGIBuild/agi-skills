@@ -1,0 +1,50 @@
+skills/agent-controller/SKILL.md
+  s_ca30ca53a53b71::t_ff800c1ba8468b 2-88
+  s_ca30ca53a53b71::t_9ac50a114e5fb7 1
+  s_ca30ca53a53b71::t_be1235fa68e001 89-91
+  s_ca30ca53a53b71::t_7fe711e4668cdb 92-95
+skills/agent-controller/agents/openai.yaml
+  s_ca30ca53a53b71::t_1c05e9666aaa6d 2-4
+  s_ca30ca53a53b71::t_3f1c57c4a8768b 1
+  s_ca30ca53a53b71::t_0066724bc1bb2c 5-7
+skills/agent-controller/scripts/cursor-ax-driver.swift
+  s_ca30ca53a53b71::t_05e177041594bb 214
+  s_ca30ca53a53b71::t_96d06ddbdefb75 211-213
+  s_ca30ca53a53b71::t_1955e5bdeeced2 215-217
+  s_ca30ca53a53b71::t_ebed3ad60c8520 1-210,218-298
+skills/agent-controller/scripts/agent_controller.py
+  s_ca30ca53a53b71::t_85deea6645c823 542-876
+  s_ca30ca53a53b71::t_0d23242d78fdc2 2-40
+  s_ca30ca53a53b71::t_38760523a60a8c 1
+  s_ca30ca53a53b71::t_4ebde4fa38841e 41-43,539-541
+  s_ca30ca53a53b71::t_fcd62052562a1d 877-879
+  s_ca30ca53a53b71::t_c2bdbfcd51e601 44-538,880-933
+skills/agent-controller/references/adapters-and-gotchas.md
+  s_ca30ca53a53b71::t_98150047401e8b 27-68
+  s_ca30ca53a53b71::t_4aec1ae980fa85 24-26
+  s_ca30ca53a53b71::t_0688fb1997d5b6 69-71
+  s_ca30ca53a53b71::t_ac0b856bbc9f33 1-23,72-89
+skills/agent-controller/references/macos-gui-fallback.md
+  s_ca30ca53a53b71::t_a6a4bc826ca9fd 13-49
+  s_ca30ca53a53b71::t_31e42823da0940 10-12
+  s_ca30ca53a53b71::t_45ef7719e5e501 50-52
+  s_ca30ca53a53b71::t_b0d4376c14fdbf 1-9,53-67
+README.md
+  s_ca30ca53a53b71::t_69309342b4b12b 46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e22667dfe85f89eeb68e34e83225ea5599b60e4f",
+  "prompts": {},
+  "sessions": {
+    "s_ca30ca53a53b71": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "c78aba4b-c4ba-49b3-9f21-8274a7a9d704",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
