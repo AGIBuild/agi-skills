@@ -1,0 +1,35 @@
+skills/agent-controller/SKILL.md
+  s_ca30ca53a53b71::t_4ac7e94bbf03b7 13,15-21,27,30-31,42,44,47,50-56,59-61,64,74
+skills/agent-controller/scripts/controller/session_reader.py
+  s_ca30ca53a53b71::t_8e51653c8f4709 1-242,249-258,274-277,305-319,324-332,344,354,356-362,365-372,374-424,435-440,442-449,465-470,482-484,486-490,500-1013
+  s_ca30ca53a53b71::t_f89c57c79f50e9 243-248,259-273,278-304,320-323,333-343,345-353,355,363-364,373,425-434,441,450-464,471-481,485,491-499
+skills/agent-controller/scripts/agent_controller.py
+  s_ca30ca53a53b71::t_ac614cefa66701 1042,1051-1070,1073-1074,1076-1082,1084
+  s_ca30ca53a53b71::t_9f1a5bb87171c2 614-619
+  s_ca30ca53a53b71::t_7af2f63309201f 539-581,584-585,587-613,620-667,681,684-685,687,701-799,1043-1050,1071-1072,1075,1083,1085-1123,1158
+  s_ca30ca53a53b71::t_c5cbd35e08111a 420-426,431,451,498
+  s_ca30ca53a53b71::t_adc769dba038ad 18,23,32,183,193-205,207-214,234,240,255,260-261
+  s_ca30ca53a53b71::t_6079537edb18f2 1194-1201,1207-1222
+  s_ca30ca53a53b71::t_9214b8134dbb81 800-801
+  s_ca30ca53a53b71::t_569a32d948d489 1223
+skills/agent-controller/references/desktop-adapters.md
+  s_ca30ca53a53b71::t_2052058bd83b53 48,61,77
+  s_ca30ca53a53b71::t_b87ac44b2485c0 92
+  s_ca30ca53a53b71::t_8ee4090112dbc8 5-10,25-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5682b822512fe4611b2a46a69125caaa671dc5e2",
+  "prompts": {},
+  "sessions": {
+    "s_ca30ca53a53b71": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "c78aba4b-c4ba-49b3-9f21-8274a7a9d704",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
