@@ -1,0 +1,46 @@
+skills/agent-controller/references/desktop-adapters.md
+  s_ca30ca53a53b71::t_d14dd8881c7b87 74
+  s_ca30ca53a53b71::t_86086c040da7c2 1-73,75
+skills/agent-controller/agents/openai.yaml
+  s_ca30ca53a53b71::t_613a79234f4c3f 3-4
+README.md
+  s_ca30ca53a53b71::t_13464cda66383a 46
+skills/agent-controller/scripts/controller/cli_fallback.py
+  s_ca30ca53a53b71::t_66d6f0a9f1c2d3 1-485
+skills/agent-controller/scripts/controller/desktop_transport.py
+  s_ca30ca53a53b71::t_4fedac4838dbd7 1-247
+skills/agent-controller/SKILL.md
+  s_ca30ca53a53b71::t_66cdbea5ee4e51 3-4,6,11,13,15-18,20,22,24,30,32,35-40,43,45,48-49,51-54,57-62,64,66-68,72-73
+  s_ca30ca53a53b71::t_644da85e0a3d15 74
+skills/agent-controller/references/cli-fallback.md
+  s_ca30ca53a53b71::t_8ec17295b8a1bd 1-66
+skills/agent-controller/scripts/desktop-ax-driver.swift
+  s_ca30ca53a53b71::t_13288c0f18837b 187-188,388-396
+  s_ca30ca53a53b71::t_0b9b05276c3eca 565
+  s_ca30ca53a53b71::t_1bbe1ef2258ba2 514,518-529,587,592-593,595,620-626,628-632
+  s_ca30ca53a53b71::t_d300f8a8b6990f 1-186,189-387,397-513,515-517,530-564,566-586,588-591,594,596-619,627,633-1130
+skills/agent-controller/scripts/controller/__init__.py
+  s_ca30ca53a53b71::t_d6bbd06de08ec9 1
+skills/agent-controller/scripts/controller/models.py
+  s_ca30ca53a53b71::t_41dff3c4864193 1-129
+skills/agent-controller/scripts/agent_controller.py
+  s_ca30ca53a53b71::t_089adfb323a0b5 2-3,6-12,25-74,76-84,87-90,92-108,110-111,114-132,134-150,152-158,160-190,192-204,206-210,212-218,220-234,236,240-246,250,254-256,258-260,262-264,266-268,270,273-285,287-292,295-299,301-302,304-313,316-421,423-481,483-519,522-525,528-531,535-543,545-547,550-554,556-559,561-566,572-573,576-578,580-587,591-596,599-627,629-632,638-642,647-648,651-674,676-680,683-718
+skills/agent-controller/scripts/controller/session_store.py
+  s_ca30ca53a53b71::t_f1e777f32e6c94 1-122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "93da70a670b0e94d3ee9b798e4b13b92cad28f02",
+  "prompts": {},
+  "sessions": {
+    "s_ca30ca53a53b71": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "c78aba4b-c4ba-49b3-9f21-8274a7a9d704",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
