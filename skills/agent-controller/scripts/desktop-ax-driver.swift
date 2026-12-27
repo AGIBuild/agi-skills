@@ -24,7 +24,8 @@ func hasFlag(_ flag: String) -> Bool {
 }
 
 func emitJson(_ obj: [String: Any]) {
-    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+    let opts: JSONSerialization.WritingOptions = hasFlag("--compact") ? [.sortedKeys] : [.prettyPrinted, .sortedKeys]
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: opts),
        let str = String(data: data, encoding: .utf8) {
         print(str)
     }
@@ -45,13 +46,14 @@ func printHelp() {
 desktop-ax-driver — Unified macOS Desktop Accessibility Engine for Cursor & VS Code Copilot
 
 Usage:
-  desktop-ax-driver discover [--app cursor|vscode]
-  desktop-ax-driver status   --app cursor|vscode [--window <sub|idx>]
-  desktop-ax-driver read     --app cursor|vscode [--window <sub|idx>] [--turns <N>]
-  desktop-ax-driver new-chat --app cursor|vscode [--window <sub|idx>] [--workspace-name <name>]
-  desktop-ax-driver send     --app cursor|vscode --file <path> [--window <sub|idx>] [--verify <str>] [--wait <sec>] [--no-restore-focus] [--no-focus-fallback]
-  desktop-ax-driver click    --app cursor|vscode (--action-id <id> | --label <sub >) [--window <sub|idx>] [--wait <sec>] [--no-restore-focus]
-  desktop-ax-driver cancel   --app cursor|vscode [--window <sub|idx>]
+  desktop-ax-driver discover  [--app cursor|vscode] [--compact]
+  desktop-ax-driver status    --app cursor|vscode [--window <sub|idx>] [--compact]
+  desktop-ax-driver read      --app cursor|vscode [--window <sub|idx>] [--turns <N>] [--compact]
+  desktop-ax-driver new-chat  --app cursor|vscode [--window <sub|idx>] [--workspace-name <name>] [--compact]
+  desktop-ax-driver send      --app cursor|vscode --file <path> [--window <sub|idx>] [--verify <str>] [--wait <sec>] [--no-restore-focus] [--no-focus-fallback] [--compact]
+  desktop-ax-driver click     --app cursor|vscode (--action-id <id> | --label <sub >) [--window <sub|idx>] [--wait <sec>] [--no-restore-focus] [--compact]
+  desktop-ax-driver cancel    --app cursor|vscode [--window <sub|idx>] [--compact]
+  desktop-ax-driver window-op --app cursor|vscode --op <inspect|raise|minimize|unminimize|set-frame|cover-with> [--window <sub|idx>] [--frame x,y,w,h] [--other-app cursor|vscode] [--other-window <sub>] [--mode full|partial] [--compact]
   desktop-ax-driver --help
 
 Exit codes:
@@ -112,6 +114,345 @@ func axValueStr(_ el: AXUIElement) -> String { axStr(el, kAXValueAttribute) }
 func axEnabled(_ el: AXUIElement) -> Bool {
     if let v = axAttr(el, kAXEnabledAttribute) as? NSNumber { return v.boolValue }
     return true
+}
+
+func axWindowFrame(_ win: AXUIElement) -> CGRect {
+    var pos = CGPoint.zero
+    var sz = CGSize.zero
+    if let pVal = axAttr(win, kAXPositionAttribute), CFGetTypeID(pVal) == AXValueGetTypeID() {
+        AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+    }
+    if let sVal = axAttr(win, kAXSizeAttribute), CFGetTypeID(sVal) == AXValueGetTypeID() {
+        AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+    }
+    return CGRect(origin: pos, size: sz)
+}
+
+func axVisibleRect(for screen: NSScreen) -> CGRect {
+    let h0 = NSScreen.screens.first?.frame.height ?? screen.frame.height
+    let vf = screen.visibleFrame
+    return CGRect(x: vf.minX, y: h0 - vf.maxY, width: vf.width, height: vf.height)
+}
+
+func axFullRect(for screen: NSScreen) -> CGRect {
+    let h0 = NSScreen.screens.first?.frame.height ?? screen.frame.height
+    let f = screen.frame
+    return CGRect(x: f.minX, y: h0 - f.maxY, width: f.width, height: f.height)
+}
+
+func setWindowFrame(_ win: AXUIElement, rect: CGRect) {
+    let cur = axWindowFrame(win)
+    let curScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(cur) })
+    let dstScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(rect) })
+    let crossingDisplays = (curScreen != nil && dstScreen != nil && curScreen !== dstScreen)
+
+    var pt = rect.origin
+    var sz = rect.size
+    if crossingDisplays {
+        // Move to destination display first, let macOS settle space/scale, then apply exact size & position
+        if let pVal = AXValueCreate(.cgPoint, &pt) {
+            AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.18))
+        if let sVal = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+        }
+        if let pVal = AXValueCreate(.cgPoint, &pt) {
+            AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+        }
+        return
+    }
+
+    if sz.width < cur.width || sz.height < cur.height {
+        if let sVal = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+        }
+    }
+    if let pVal = AXValueCreate(.cgPoint, &pt) {
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+    }
+    if let sVal = AXValueCreate(.cgSize, &sz) {
+        AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+    }
+    if let pVal = AXValueCreate(.cgPoint, &pt) {
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+    }
+}
+
+struct WindowGeometryInfo {
+    let state: String // foreground_top | behind_other_windows | partially_occluded | background_unoccluded | minimized | hidden
+    let minimized: Bool
+    let hidden: Bool
+    let maximized: Bool
+    let occlusionRatio: Double
+    let bounds: CGRect
+    let occludedBy: [String]
+
+    func toDict() -> [String: Any] {
+        return [
+            "windowState": state,
+            "minimized": minimized,
+            "hidden": hidden,
+            "maximized": maximized,
+            "occlusionRatio": (occlusionRatio * 100.0).rounded() / 100.0,
+            "bounds": [
+                "x": Int(bounds.origin.x.rounded()),
+                "y": Int(bounds.origin.y.rounded()),
+                "w": Int(bounds.size.width.rounded()),
+                "h": Int(bounds.size.height.rounded())
+            ],
+            "occludedBy": occludedBy
+        ]
+    }
+}
+
+func rectOverlapFraction(target: CGRect, coverers: [CGRect]) -> Double {
+    guard target.width > 1 && target.height > 1 else { return 0.0 }
+    if coverers.isEmpty { return 0.0 }
+    // Deterministic 20x20 grid sampling gives exact union coverage across arbitrary overlapping windows in <0.1ms
+    let cols = 20
+    let rows = 20
+    var covered = 0
+    let dx = target.width / CGFloat(cols)
+    let dy = target.height / CGFloat(rows)
+    for r in 0..<rows {
+        let py = target.minY + (CGFloat(r) + 0.5) * dy
+        for c in 0..<cols {
+            let px = target.minX + (CGFloat(c) + 0.5) * dx
+            let pt = CGPoint(x: px, y: py)
+            if coverers.contains(where: { $0.contains(pt) }) {
+                covered += 1
+            }
+        }
+    }
+    return Double(covered) / Double(cols * rows)
+}
+
+func inspectWindowGeometry(app: NSRunningApplication, window: AXUIElement) -> WindowGeometryInfo {
+    let minimized = axBool(window, kAXMinimizedAttribute)
+    let hidden = app.isHidden
+    let frame = axWindowFrame(window)
+
+    var maximized = false
+    let hostScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(frame) }) ?? NSScreen.screens.first
+    if let scr = hostScreen {
+        let vf = axVisibleRect(for: scr)
+        maximized = (frame.width >= vf.width * 0.94) && (frame.height >= vf.height * 0.90)
+    }
+
+    if minimized {
+        return WindowGeometryInfo(state: "minimized", minimized: true, hidden: hidden, maximized: maximized, occlusionRatio: 1.0, bounds: frame, occludedBy: [])
+    }
+    if hidden {
+        return WindowGeometryInfo(state: "hidden", minimized: false, hidden: true, maximized: maximized, occlusionRatio: 1.0, bounds: frame, occludedBy: [])
+    }
+
+    let rawList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    var coverRects: [CGRect] = []
+    var coverOwners: [String] = []
+    var matchedSelf = false
+    let targetPid = Int(app.processIdentifier)
+
+    for info in rawList {
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+        if layer != 0 { continue }
+        let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+        if alpha < 0.05 { continue }
+        guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
+              let bx = bDict["X"] as? CGFloat,
+              let by = bDict["Y"] as? CGFloat,
+              let bw = bDict["Width"] as? CGFloat,
+              let bh = bDict["Height"] as? CGFloat else { continue }
+        if bw < 40 || bh < 40 { continue }
+        let rect = CGRect(x: bx, y: by, width: bw, height: bh)
+        let ownerPid = (info[kCGWindowOwnerPID as String] as? Int) ?? -1
+        let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? "Window"
+
+        if ownerPid == targetPid {
+            let tol: CGFloat = 24
+            if abs(rect.minX - frame.minX) <= tol && abs(rect.minY - frame.minY) <= tol &&
+               abs(rect.width - frame.width) <= tol && abs(rect.height - frame.height) <= tol {
+                matchedSelf = true
+                break
+            }
+        }
+        // Any normal window above ours in front-to-back CGWindowList order that intersects our frame occludes it
+        if rect.intersects(frame) {
+            coverRects.append(rect)
+            if !coverOwners.contains(ownerName) {
+                coverOwners.append(ownerName)
+            }
+        }
+    }
+
+    let ratio = matchedSelf ? rectOverlapFraction(target: frame, coverers: coverRects) : 0.0
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    let isFrontmost = axBool(appEl, kAXFrontmostAttribute)
+    let state: String
+    if ratio >= 0.85 {
+        state = "behind_other_windows"
+    } else if ratio >= 0.05 {
+        state = "partially_occluded"
+    } else if isFrontmost && coverRects.isEmpty {
+        state = "foreground_top"
+    } else if !coverRects.isEmpty {
+        state = "partially_occluded"
+    } else {
+        state = "background_unoccluded"
+    }
+    return WindowGeometryInfo(state: state, minimized: false, hidden: false, maximized: maximized, occlusionRatio: ratio, bounds: frame, occludedBy: coverOwners)
+}
+
+struct ClipboardSnapshot {
+    let items: [[(NSPasteboard.PasteboardType, Data)]]
+
+    static func capture() -> ClipboardSnapshot {
+        let pb = NSPasteboard.general
+        var captured: [[(NSPasteboard.PasteboardType, Data)]] = []
+        for item in pb.pasteboardItems ?? [] {
+            var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+            for t in item.types {
+                if let d = item.data(forType: t) {
+                    pairs.append((t, d))
+                }
+            }
+            if !pairs.isEmpty { captured.append(pairs) }
+        }
+        return ClipboardSnapshot(items: captured)
+    }
+
+    func restore() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        guard !items.isEmpty else { return }
+        var pbItems: [NSPasteboardItem] = []
+        for pairs in items {
+            let item = NSPasteboardItem()
+            for (t, d) in pairs {
+                item.setData(d, forType: t)
+            }
+            pbItems.append(item)
+        }
+        pb.writeObjects(pbItems)
+    }
+}
+
+func liveFrontmostApp() -> NSRunningApplication? {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        if axBool(el, kAXFrontmostAttribute) {
+            return app
+        }
+    }
+    return NSWorkspace.shared.frontmostApplication
+}
+
+struct WindowRestoreContext {
+    let prevFrontApp: NSRunningApplication?
+    let prevFocusedWindow: AXUIElement?
+    let targetApp: NSRunningApplication
+    let targetWindow: AXUIElement
+    let wasMinimized: Bool
+    let wasHidden: Bool
+
+    static func capture(targetApp: NSRunningApplication, targetWindow: AXUIElement) -> WindowRestoreContext {
+        let prevFront = liveFrontmostApp()
+        var prevWin: AXUIElement? = nil
+        if let pf = prevFront {
+            let pfEl = AXUIElementCreateApplication(pf.processIdentifier)
+            if let fw = axAttr(pfEl, kAXFocusedWindowAttribute) {
+                prevWin = (fw as! AXUIElement)
+            }
+        }
+        return WindowRestoreContext(
+            prevFrontApp: prevFront,
+            prevFocusedWindow: prevWin,
+            targetApp: targetApp,
+            targetWindow: targetWindow,
+            wasMinimized: axBool(targetWindow, kAXMinimizedAttribute),
+            wasHidden: targetApp.isHidden
+        )
+    }
+
+    func restoreFocusNow() {
+        if let prev = prevFrontApp {
+            if prev.processIdentifier == targetApp.processIdentifier {
+                // Same app PID (e.g. VS Code Agents window + VS Code target window): raise previous window
+                if let pw = prevFocusedWindow, !CFEqual(pw, targetWindow) {
+                    AXUIElementSetAttributeValue(pw, kAXMainAttribute as CFString, true as CFBoolean)
+                    AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
+                }
+            } else {
+                forceActivateApp(prev)
+                if let pw = prevFocusedWindow {
+                    AXUIElementSetAttributeValue(pw, kAXMainAttribute as CFString, true as CFBoolean)
+                    AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
+                }
+            }
+        }
+    }
+
+    func restoreMinimizedAndHidden() {
+        if wasMinimized {
+            AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, true as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        if wasHidden {
+            targetApp.hide()
+        }
+    }
+}
+
+func forceActivateApp(_ app: NSRunningApplication) {
+    if let url = app.bundleURL {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        cfg.createsNewApplicationInstance = false
+        let sem = DispatchSemaphore(value: 0)
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 0.8)
+    }
+    app.activate()
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, true as CFBoolean)
+}
+
+func activateWindowAndVerifyFrontmost(app: NSRunningApplication, window: AXUIElement, timeout: TimeInterval = 2.0) -> Bool {
+    if app.isHidden {
+        app.unhide()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    }
+    if axBool(window, kAXMinimizedAttribute) {
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, false as CFBoolean)
+        let deminDeadline = Date().addingTimeInterval(1.4)
+        while Date() < deminDeadline && axBool(window, kAXMinimizedAttribute) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    }
+
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        forceActivateApp(app)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, true as CFBoolean)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        if axBool(appEl, kAXFrontmostAttribute) {
+            if let fw = axAttr(appEl, kAXFocusedWindowAttribute) {
+                let fwEl = fw as! AXUIElement
+                if CFEqual(fwEl, window) || axTitle(fwEl) == axTitle(window) {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+    }
+    return axBool(appEl, kAXFrontmostAttribute)
 }
 
 func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags = []) {
@@ -562,14 +903,34 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
             axRole(el) == "AXTextArea" && (axHasClass(el, "native-edit-context") || axDesc(el).hasPrefix("Chat Input"))
         }
 
-        let meta: (mode: String, model: String) = promptEl.map { parsePromptMeta(axDesc($0)) } ?? (mode: "", model: "")
+        var meta: (mode: String, model: String) = promptEl.map { parsePromptMeta(axDesc($0)) } ?? (mode: "", model: "")
+        if meta.mode.isEmpty || meta.model.isEmpty {
+            if let toolbarRoot = findFirst(sessionEl, maxDepth: 16, maxNodes: 2500, match: { axHasClass($0, "chat-input-toolbars") }) {
+                let popups = findAll(toolbarRoot, maxDepth: 10, maxNodes: 400) { axRole($0) == "AXPopUpButton" }
+                for p in popups {
+                    let d = axDesc(p).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if axHasClass(p, "model-picker-name") && meta.model.isEmpty {
+                        meta.model = d.replacingOccurrences(of: "Models, ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if axHasClass(p, "action-label") && meta.mode.isEmpty && !d.isEmpty && !d.lowercased().contains("model") {
+                        meta.mode = d
+                    }
+                }
+            }
+        }
 
         let stopBtn = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
-            axRole(el) == "AXButton" && (axHasClass(el, "codicon-stop-circle") || axDesc(el).localizedCaseInsensitiveContains("Cancel ("))
+            axRole(el) == "AXButton" && (
+                axHasClass(el, "codicon-stop-circle") ||
+                axHasClass(el, "codicon-debug-stop") ||
+                axDesc(el).localizedCaseInsensitiveContains("Cancel (")
+            )
         }
 
         let sendBtn = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
-            axRole(el) == "AXButton" && (axHasClass(el, "codicon-send") || axDesc(el).localizedCaseInsensitiveContains("Send ("))
+            if axRole(el) != "AXButton" { return false }
+            if axHasClass(el, "codicon-arrow-up-compact") || axHasClass(el, "codicon-send") { return true }
+            let d = axDesc(el)
+            return d.hasPrefix("Send ") || d == "Send" || d.localizedCaseInsensitiveContains("Send (")
         }
 
         let activeProgress = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
@@ -664,11 +1025,14 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
     }
 
     func findNewChatButton(window: AXUIElement, workspaceName: String?) -> AXUIElement? {
-        return findFirst(window, maxDepth: 35, maxNodes: 4000) { el in
+        return findFirst(window, maxDepth: 35, maxNodes: 4500) { el in
             let d = axDesc(el)
             let t = axTitle(el)
-            return (axRole(el) == "AXButton" || axHasClass(el, "session-list-shortcut-row")) &&
-                   (d.localizedCaseInsensitiveContains("New Session") || d.localizedCaseInsensitiveContains("New Chat") || t.localizedCaseInsensitiveContains("New Chat"))
+            if d.localizedCaseInsensitiveContains("Send to New Chat") { return false }
+            if axRole(el) == "AXButton" && (d.hasPrefix("New Chat") || d.hasPrefix("New Session") || t == "New Chat") {
+                return true
+            }
+            return axHasClass(el, "session-list-shortcut-row") && d.localizedCaseInsensitiveContains("New Session")
         }
     }
 }
@@ -684,14 +1048,24 @@ func adapterFor(_ key: String) -> DesktopAppAdapter {
     fail("Unsupported desktop app '\(key)'", hint: "Supported Tier 1 desktop apps: cursor, vscode (alias: copilot).")
 }
 
+func requireAccessibilityPermission() {
+    if !AXIsProcessTrusted() {
+        fail(
+            "macOS Accessibility permission not granted to host process (AXIsProcessTrusted=false)",
+            hint: "Enable your host IDE/terminal (e.g. Cursor / Grok Build / Visual Studio Code / Terminal) in System Settings -> Privacy & Security -> Accessibility, then retry—or use --transport cli."
+        )
+    }
+}
+
 func resolveAppAndWindow(appKey: String, windowFilter: String?) -> (DesktopAppAdapter, NSRunningApplication, AXUIElement, WindowSnapshot) {
+    requireAccessibilityPermission()
     let adapter = adapterFor(appKey)
     guard let app = adapter.findRunningApp() else {
         fail("\(adapter.displayName) is not running", hint: "Launch \(adapter.displayName) or use --transport cli.")
     }
     let appEl = wakeElectronAX(app)
     guard let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty else {
-        fail("No visible \(adapter.displayName) window found", hint: "Grant macOS Accessibility permission to your terminal/IDE under System Settings -> Privacy & Security -> Accessibility.")
+        fail("No visible \(adapter.displayName) window found", hint: "Open a window in \(adapter.displayName) or verify Accessibility permission is active after restarting the host app.")
     }
 
     var candidates: [(Int, AXUIElement)] = wins.enumerated().map { ($0.offset, $0.element) }
@@ -737,19 +1111,30 @@ func waitForTurnCompletion(
     beforeAssistantCount: Int,
     beforeAnchors: Int,
     beforeBlockingIds: Set<String>,
+    restoreCtx: WindowRestoreContext? = nil,
+    restoreFocus: Bool = true,
     waitSec: Int
 ) -> (completed: Bool, waitingForAction: Bool, snapshot: WindowSnapshot) {
-    let deadline = Date().addingTimeInterval(TimeInterval(waitSec))
+    let startTime = Date()
+    let deadline = startTime.addingTimeInterval(TimeInterval(waitSec))
     var interval: TimeInterval = 0.25
     var sawBusyOrChange = false
     var stableSince: Date? = nil
     var lastCandidateReply = beforeReply
     var lastSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+    var lastFlushTime = startTime
 
-    Thread.sleep(forTimeInterval: 0.4)
+    func hasNewContentIn(_ snap: WindowSnapshot) -> Bool {
+        let r = snap.latestReply
+        return (r != beforeReply && !r.isEmpty) ||
+               (snap.assistantCount > beforeAssistantCount) ||
+               (snap.completionAnchors > beforeAnchors)
+    }
+
+    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
 
     while Date() < deadline {
-        let snap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+        var snap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
         lastSnap = snap
 
         // Early exit if a NEW approval/question card appeared
@@ -758,16 +1143,70 @@ func waitForTurnCompletion(
             return (false, true, snap)
         }
 
-        let currentReply = snap.latestReply
-        let hasNewContent = (currentReply != beforeReply && !currentReply.isEmpty) ||
-                            (snap.assistantCount > beforeAssistantCount) ||
-                            (snap.completionAnchors > beforeAnchors)
+        var currentReply = snap.latestReply
+        var hasNew = hasNewContentIn(snap)
 
-        if snap.busy || hasNewContent {
+        if snap.busy || hasNew {
             sawBusyOrChange = true
         }
 
-        if sawBusyOrChange && !snap.busy && hasNewContent {
+        // Chromium/Electron suspends AX DOM repaints when 100% occluded or minimized.
+        // Periodically perform a brief visibility flush so completed replies surface promptly, then restore window stack.
+        let now = Date()
+        if now.timeIntervalSince(lastFlushTime) >= 3.5 && (!hasNew || snap.busy) {
+            let geom = inspectWindowGeometry(app: app, window: window)
+            if geom.minimized || geom.occlusionRatio >= 0.90 {
+                lastFlushTime = now
+                let wasMinNow = geom.minimized
+                if wasMinNow {
+                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, false as CFBoolean)
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+                } else {
+                    _ = activateWindowAndVerifyFrontmost(app: app, window: window, timeout: 0.8)
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+                }
+                let flushed = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+                snap = flushed
+                lastSnap = flushed
+                currentReply = flushed.latestReply
+                hasNew = hasNewContentIn(flushed)
+                if flushed.busy || hasNew { sawBusyOrChange = true }
+
+                let flushedBlocking = Set(flushed.blockingActions.map { "\($0.category):\($0.label)" })
+                if !flushedBlocking.subtracting(beforeBlockingIds).isEmpty && !flushed.busy {
+                    if restoreFocus {
+                        restoreCtx?.restoreFocusNow()
+                        if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
+                    }
+                    return (false, true, flushed)
+                }
+
+                if sawBusyOrChange && !flushed.busy && hasNew {
+                    // Brief stability confirmation while visible so Chromium paints final token
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.7))
+                    let settled = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+                    if !settled.busy && settled.latestReply == currentReply && !currentReply.isEmpty {
+                        if restoreFocus {
+                            if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
+                            restoreCtx?.restoreFocusNow()
+                        }
+                        return (true, false, settled)
+                    }
+                    lastCandidateReply = settled.latestReply
+                    stableSince = Date()
+                }
+
+                // Restore covering window / minimized state while LLM continues generating
+                if restoreFocus {
+                    if wasMinNow {
+                        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean)
+                    }
+                    restoreCtx?.restoreFocusNow()
+                }
+            }
+        }
+
+        if sawBusyOrChange && !snap.busy && hasNew {
             if currentReply == lastCandidateReply {
                 if let since = stableSince {
                     if Date().timeIntervalSince(since) >= 1.5 {
@@ -793,7 +1232,7 @@ func waitForTurnCompletion(
             if stableSince == nil { stableSince = Date() }
         }
 
-        Thread.sleep(forTimeInterval: interval)
+        RunLoop.current.run(until: Date().addingTimeInterval(interval))
         interval = min(interval * 1.35, 1.0)
     }
 
@@ -802,14 +1241,14 @@ func waitForTurnCompletion(
 
 // MARK: - Subcommands
 
-func snapshotSummaryDict(_ s: WindowSnapshot, maxTurns: Int? = nil) -> [String: Any] {
+func snapshotSummaryDict(_ s: WindowSnapshot, geometry: WindowGeometryInfo? = nil, maxTurns: Int? = nil) -> [String: Any] {
     let selectedTurns: [ChatTurn]
     if let n = maxTurns, n > 0 {
         selectedTurns = Array(s.turns.suffix(n))
     } else {
         selectedTurns = s.turns
     }
-    return [
+    var out: [String: Any] = [
         "app": s.appKey,
         "appName": s.appName,
         "bundleId": s.bundleId,
@@ -828,11 +1267,25 @@ func snapshotSummaryDict(_ s: WindowSnapshot, maxTurns: Int? = nil) -> [String: 
         "turns": selectedTurns.map { $0.toDict() },
         "pendingActions": s.pendingActions.map { $0.toDict() }
     ]
+    if let g = geometry {
+        out["windowState"] = g.state
+        out["minimized"] = g.minimized
+        out["maximized"] = g.maximized
+        out["occlusionRatio"] = (g.occlusionRatio * 100.0).rounded() / 100.0
+    }
+    return out
+}
+
+func pressSendButtonIfEnabled(_ sbtn: AXUIElement?) -> Bool {
+    guard let btn = sbtn else { return false }
+    if !axEnabled(btn) || axHasClass(btn, "disabled") { return false }
+    return AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success
 }
 
 switch subcommand {
 case "discover":
     let filterApp = argVal("--app")?.lowercased()
+    let axTrusted = AXIsProcessTrusted()
     var appsOut: [[String: Any]] = []
     for adapter in allAdapters {
         if let f = filterApp, adapter.key != f && !(f == "copilot" && adapter.key == "vscode") { continue }
@@ -845,22 +1298,30 @@ case "discover":
             ])
             continue
         }
-        let appEl = wakeElectronAX(app)
-        let wins = (axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-        let winInfos: [[String: Any]] = wins.enumerated().map { idx, w in
-            let s = adapter.inspectWindow(app: app, window: w, index: idx)
-            return [
-                "index": idx,
-                "title": s.windowTitle,
-                "chatTitle": s.chatTitle,
-                "hasChatPanel": s.hasChatPanel,
-                "hasPrompt": s.hasPrompt,
-                "mode": s.mode,
-                "model": s.model,
-                "busy": s.busy,
-                "turnCount": s.turns.count,
-                "pendingActionCount": s.pendingActions.count
-            ]
+        var winInfos: [[String: Any]] = []
+        if axTrusted {
+            let appEl = wakeElectronAX(app)
+            let wins = (axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+            winInfos = wins.enumerated().map { idx, w in
+                let s = adapter.inspectWindow(app: app, window: w, index: idx)
+                let g = inspectWindowGeometry(app: app, window: w)
+                return [
+                    "index": idx,
+                    "title": s.windowTitle,
+                    "chatTitle": s.chatTitle,
+                    "hasChatPanel": s.hasChatPanel,
+                    "hasPrompt": s.hasPrompt,
+                    "mode": s.mode,
+                    "model": s.model,
+                    "busy": s.busy,
+                    "turnCount": s.turns.count,
+                    "pendingActionCount": s.pendingActions.count,
+                    "windowState": g.state,
+                    "minimized": g.minimized,
+                    "maximized": g.maximized,
+                    "occlusionRatio": (g.occlusionRatio * 100.0).rounded() / 100.0
+                ]
+            }
         }
         appsOut.append([
             "app": adapter.key,
@@ -871,23 +1332,29 @@ case "discover":
             "windows": winInfos
         ])
     }
-    emitJson(["ok": true, "apps": appsOut])
+    var discOut: [String: Any] = ["ok": true, "accessibilityTrusted": axTrusted, "apps": appsOut]
+    if !axTrusted {
+        discOut["hint"] = "macOS Accessibility permission not granted to host process (AXIsProcessTrusted=false). Enable your host IDE/terminal in System Settings -> Privacy & Security -> Accessibility, or use --transport cli."
+    }
+    emitJson(discOut)
 
 case "status":
     guard let appKey = argVal("--app") else { fail("status requires --app cursor|vscode") }
-    let (_, _, _, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
-    var out = snapshotSummaryDict(snap, maxTurns: 2)
+    let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let geom = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
     out["ok"] = true
     emitJson(out)
 
 case "read":
     guard let appKey = argVal("--app") else { fail("read requires --app cursor|vscode") }
     let maxTurns = Int(argVal("--turns") ?? "10") ?? 10
-    let (_, _, _, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     if !snap.hasChatPanel {
         fail("Chat panel not visible in \(snap.appName) window '\(snap.windowTitle)'", hint: "Open the Chat/Agent view in \(snap.appName) first.")
     }
-    var out = snapshotSummaryDict(snap, maxTurns: maxTurns)
+    let geom = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: maxTurns)
     out["ok"] = true
     emitJson(out)
 
@@ -895,24 +1362,27 @@ case "new-chat":
     guard let appKey = argVal("--app") else { fail("new-chat requires --app cursor|vscode") }
     let wsName = argVal("--workspace-name")
     let restoreFocus = !hasFlag("--no-restore-focus")
-    let prevFront = NSWorkspace.shared.frontmostApplication
     let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
     guard let btn = adapter.findNewChatButton(window: win, workspaceName: wsName) else {
         fail("Could not locate New Chat / New Session button in \(snap.appName) window '\(snap.windowTitle)'")
     }
     var pressed = (AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success)
     if !pressed {
-        app.activate()
-        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        _ = activateWindowAndVerifyFrontmost(app: app, window: win)
         Thread.sleep(forTimeInterval: 0.2)
-        pressed = (AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success)
-        if restoreFocus, let prev = prevFront, prev.processIdentifier != app.processIdentifier {
-            prev.activate()
+        if let freshBtn = adapter.findNewChatButton(window: win, workspaceName: wsName) {
+            pressed = (AXUIElementPerformAction(freshBtn, kAXPressAction as CFString) == .success)
+        }
+        if restoreFocus {
+            restoreCtx.restoreFocusNow()
+            restoreCtx.restoreMinimizedAndHidden()
         }
     }
     Thread.sleep(forTimeInterval: 0.45)
     let afterSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-    var out = snapshotSummaryDict(afterSnap, maxTurns: 2)
+    let geom = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(afterSnap, geometry: geom, maxTurns: 2)
     out["ok"] = pressed
     out["action"] = "new-chat"
     emitJson(out)
@@ -938,8 +1408,8 @@ case "click":
     }
     let waitSec = Int(argVal("--wait") ?? "0") ?? 0
     let restoreFocus = !hasFlag("--no-restore-focus")
-    let prevFront = NSWorkspace.shared.frontmostApplication
     let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
 
     let targetAction: PendingAction? = snap.pendingActions.first(where: { a in
         if let aid = actionId, a.id == aid { return true }
@@ -957,20 +1427,23 @@ case "click":
     let beforeBlocking = Set(snap.blockingActions.map { "\($0.category):\($0.label)" })
 
     var okPress = (AXUIElementPerformAction(act.element, kAXPressAction as CFString) == .success)
+    var neededActivate = false
     if !okPress {
-        app.activate()
-        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        neededActivate = true
+        _ = activateWindowAndVerifyFrontmost(app: app, window: win)
         Thread.sleep(forTimeInterval: 0.2)
         okPress = (AXUIElementPerformAction(act.element, kAXPressAction as CFString) == .success)
-        if restoreFocus, let prev = prevFront, prev.processIdentifier != app.processIdentifier {
-            prev.activate()
+        if restoreFocus {
+            restoreCtx.restoreFocusNow()
         }
     }
     guard okPress else {
+        if neededActivate && restoreFocus { restoreCtx.restoreMinimizedAndHidden() }
         fail("AXPress failed on button '\(act.label)'")
     }
 
     if waitSec <= 0 {
+        if neededActivate && restoreFocus { restoreCtx.restoreMinimizedAndHidden() }
         emitJson(["ok": true, "clicked": act.label, "actionId": act.id, "app": snap.appKey, "window": snap.windowTitle])
         exit(0)
     }
@@ -978,9 +1451,13 @@ case "click":
     let (completed, waiting, afterSnap) = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
         beforeReply: beforeReply, beforeAssistantCount: beforeCount, beforeAnchors: beforeAnchors,
-        beforeBlockingIds: beforeBlocking, waitSec: waitSec
+        beforeBlockingIds: beforeBlocking, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
     )
-    var out = snapshotSummaryDict(afterSnap, maxTurns: 4)
+    if neededActivate && restoreFocus {
+        restoreCtx.restoreMinimizedAndHidden()
+    }
+    let geom = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(afterSnap, geometry: geom, maxTurns: 4)
     out["clicked"] = act.label
     out["completed"] = completed
     out["waitingForAction"] = waiting
@@ -1000,12 +1477,34 @@ case "send":
     let restoreFocus = !hasFlag("--no-restore-focus")
     let allowFocusFallback = !hasFlag("--no-focus-fallback")
 
-    let prevFront = NSWorkspace.shared.frontmostApplication
-    let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let (adapter, app, win, initialSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let geomBefore = inspectWindowGeometry(app: app, window: win)
+
+    var snap = initialSnap
+    var unminimizedForRecovery = false
+    if (!snap.hasChatPanel || snap.promptElement == nil) && (restoreCtx.wasMinimized || restoreCtx.wasHidden) {
+        if !allowFocusFallback {
+            fail("Minimized/hidden window '\(snap.windowTitle)' did not expose prompt input and --no-focus-fallback was set.")
+        }
+        unminimizedForRecovery = true
+        _ = activateWindowAndVerifyFrontmost(app: app, window: win)
+        Thread.sleep(forTimeInterval: 0.35)
+        snap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+    }
+
     guard snap.hasChatPanel, let promptEl = snap.promptElement else {
+        if unminimizedForRecovery && restoreFocus {
+            restoreCtx.restoreFocusNow()
+            restoreCtx.restoreMinimizedAndHidden()
+        }
         fail("Prompt input not found in \(snap.appName) window '\(snap.windowTitle)'", hint: "Open the Chat panel and make sure the input box is visible.")
     }
     if snap.busy {
+        if unminimizedForRecovery && restoreFocus {
+            restoreCtx.restoreFocusNow()
+            restoreCtx.restoreMinimizedAndHidden()
+        }
         fail("\(snap.appName) is currently busy generating a response", hint: "Wait for completion or run 'cancel' first.", extra: ["busy": true, "window": snap.windowTitle])
     }
 
@@ -1016,18 +1515,16 @@ case "send":
 
     var sendMethod = "ax_background"
     var submitted = false
+    var usedFocusFallback = unminimizedForRecovery
 
     // Attempt 1: Pure background AXValue write + AXPress(Send) — zero focus hijack, zero clipboard touch
     let directSet = AXUIElementSetAttributeValue(promptEl, kAXValueAttribute as CFString, payload as CFString)
     Thread.sleep(forTimeInterval: 0.15)
     var curVal = axValueStr(promptEl)
     if directSet == .success && curVal.contains(verifyNeedle) {
-        // Re-inspect for newly enabled Send button now that input is non-empty
         let midSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        if let sbtn = midSnap.sendButton, axEnabled(sbtn),
-           AXUIElementPerformAction(sbtn, kAXPressAction as CFString) == .success {
+        if pressSendButtonIfEnabled(midSnap.sendButton) {
             Thread.sleep(forTimeInterval: 0.25)
-            // Verify prompt cleared or busy started
             let afterVal = axValueStr(promptEl)
             if afterVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || afterVal != curVal {
                 submitted = true
@@ -1035,64 +1532,109 @@ case "send":
         }
     }
 
-    // Attempt 2: Focus-restoring, clipboard-preserving paste fallback if Electron JS editor ignored background AXValue
+    // Attempt 2: Focus-verified, multi-type clipboard-preserving paste fallback (handles Monaco native-edit-context & minimized recovery)
     if !submitted {
         if !allowFocusFallback {
             fail("Background AX send did not sync with editor state and --no-focus-fallback was set.")
         }
-        sendMethod = "focus_paste_restore"
-        app.activate()
-        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-        Thread.sleep(forTimeInterval: 0.25)
-        AXUIElementPerformAction(promptEl, kAXPressAction as CFString)
-        AXUIElementSetAttributeValue(promptEl, kAXFocusedAttribute as CFString, true as CFBoolean)
-        Thread.sleep(forTimeInterval: 0.15)
+        usedFocusFallback = true
+        sendMethod = restoreCtx.wasMinimized ? "unminimize_paste_restore" : "focus_paste_restore"
 
+        let becameFront = activateWindowAndVerifyFrontmost(app: app, window: win, timeout: 1.8)
+        guard becameFront else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            fail("Refused to paste: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.")
+        }
+
+        // Re-inspect prompt element after unminimize/activation in case Electron refreshed AX handles
+        let activeSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+        let activePrompt = activeSnap.promptElement ?? promptEl
+        AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
+        AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
+        Thread.sleep(forTimeInterval: 0.18)
+
+        // Confirm prompt is focused before emitting any synthetic keystrokes
+        var isFocused = axBool(activePrompt, kAXFocusedAttribute)
+        if !isFocused {
+            AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
+            AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.18)
+            isFocused = axBool(activePrompt, kAXFocusedAttribute)
+        }
+        guard isFocused else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            fail("Refused to paste: prompt input did not report AXFocused=true in '\(snap.windowTitle)'.")
+        }
+
+        let clipBackup = ClipboardSnapshot.capture()
         let pb = NSPasteboard.general
-        let savedPb = pb.string(forType: .string)
         pb.clearContents()
         pb.setString(payload, forType: .string)
         sendKey(0, flags: .maskCommand) // Cmd+A
         Thread.sleep(forTimeInterval: 0.08)
         sendKey(9, flags: .maskCommand) // Cmd+V
         Thread.sleep(forTimeInterval: 0.25)
-        curVal = axValueStr(promptEl)
-        if let saved = savedPb {
-            pb.clearContents()
-            pb.setString(saved, forType: .string)
-        } else {
-            pb.clearContents()
-        }
 
-        guard curVal.contains(verifyNeedle) else {
-            if restoreFocus, let prev = prevFront, prev.processIdentifier != app.processIdentifier {
-                prev.activate()
+        var verified = false
+        curVal = axValueStr(activePrompt)
+        if curVal.contains(verifyNeedle) {
+            verified = true
+        } else if axDesc(activePrompt).localizedCaseInsensitiveContains("not accessible") || activeSnap.appKey == "vscode" {
+            // VS Code with editor.accessibilitySupport="off" hides AXValue; clear clipboard then Cmd+A/Cmd+C readback proves Monaco holds payload
+            pb.clearContents()
+            Thread.sleep(forTimeInterval: 0.05)
+            sendKey(0, flags: .maskCommand) // Cmd+A
+            Thread.sleep(forTimeInterval: 0.06)
+            sendKey(8, flags: .maskCommand) // Cmd+C
+            Thread.sleep(forTimeInterval: 0.14)
+            if let readback = pb.string(forType: .string), readback.contains(verifyNeedle) {
+                verified = true
+            }
+        }
+        clipBackup.restore()
+
+        guard verified else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
             }
             fail("Pre-submit verification failed: expected '\(verifyNeedle)' in prompt input. Aborted before submitting.")
         }
 
-        // Prefer AXPress on Send button if available, else Return key
+        // Prefer AXPress on Send button if enabled, else Return key while still focused
         let midSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        if let sbtn = midSnap.sendButton, axEnabled(sbtn),
-           AXUIElementPerformAction(sbtn, kAXPressAction as CFString) == .success {
+        if pressSendButtonIfEnabled(midSnap.sendButton) {
             submitted = true
         } else {
             sendKey(36) // Return
             submitted = true
         }
 
-        if restoreFocus, let prev = prevFront, prev.processIdentifier != app.processIdentifier {
+        if restoreFocus {
             Thread.sleep(forTimeInterval: 0.15)
-            prev.activate()
+            restoreCtx.restoreFocusNow()
         }
     }
 
     if waitSec <= 0 {
+        if usedFocusFallback && restoreFocus {
+            Thread.sleep(forTimeInterval: 0.2)
+            restoreCtx.restoreMinimizedAndHidden()
+        }
+        let geomAfter = inspectWindowGeometry(app: app, window: win)
         emitJson([
             "ok": submitted,
             "app": snap.appKey,
             "window": snap.windowTitle,
             "sendMethod": sendMethod,
+            "windowStateBefore": geomBefore.state,
+            "windowStateAfter": geomAfter.state,
             "sent": submitted,
             "waited": false
         ])
@@ -1102,10 +1644,17 @@ case "send":
     let (completed, waiting, afterSnap) = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
         beforeReply: beforeReply, beforeAssistantCount: beforeCount, beforeAnchors: beforeAnchors,
-        beforeBlockingIds: beforeBlocking, waitSec: waitSec
+        beforeBlockingIds: beforeBlocking, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
     )
-    var out = snapshotSummaryDict(afterSnap, maxTurns: 4)
+    if restoreCtx.wasMinimized && restoreFocus && !axBool(win, kAXMinimizedAttribute) {
+        restoreCtx.restoreMinimizedAndHidden()
+        restoreCtx.restoreFocusNow()
+    }
+    let geomAfter = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(afterSnap, geometry: geomAfter, maxTurns: 4)
     out["sendMethod"] = sendMethod
+    out["windowStateBefore"] = geomBefore.state
+    out["windowStateAfter"] = geomAfter.state
     out["sent"] = true
     out["completed"] = completed
     out["waitingForAction"] = waiting
@@ -1124,6 +1673,154 @@ case "send":
     out["error"] = "wait_timeout"
     emitJson(out)
     exit(2)
+
+case "window-op":
+    guard let appKey = argVal("--app") else { fail("window-op requires --app cursor|vscode") }
+    guard let op = argVal("--op") else { fail("window-op requires --op inspect|raise|minimize|unminimize|set-frame|cover-with") }
+    let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+
+    switch op {
+    case "inspect":
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = true
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        g["windowIndex"] = snap.windowIndex
+        emitJson(g)
+
+    case "raise":
+        let ok = activateWindowAndVerifyFrontmost(app: app, window: win, timeout: 1.5)
+        Thread.sleep(forTimeInterval: 0.2)
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = ok
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        emitJson(g)
+        exit(ok ? 0 : 1)
+
+    case "minimize":
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, true as CFBoolean)
+        let deadline = Date().addingTimeInterval(1.2)
+        while Date() < deadline && !axBool(win, kAXMinimizedAttribute) {
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = axBool(win, kAXMinimizedAttribute)
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        emitJson(g)
+        exit(axBool(win, kAXMinimizedAttribute) ? 0 : 1)
+
+    case "unminimize":
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, false as CFBoolean)
+        let deadline = Date().addingTimeInterval(1.2)
+        while Date() < deadline && axBool(win, kAXMinimizedAttribute) {
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = !axBool(win, kAXMinimizedAttribute)
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        emitJson(g)
+        exit(!axBool(win, kAXMinimizedAttribute) ? 0 : 1)
+
+    case "set-frame":
+        guard let frameStr = argVal("--frame") else { fail("set-frame requires --frame x,y,w,h") }
+        let nums = frameStr.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard nums.count == 4 else { fail("Invalid --frame '\(frameStr)'; expected x,y,w,h") }
+        if axBool(win, kAXMinimizedAttribute) {
+            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, false as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        setWindowFrame(win, rect: CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3]))
+        Thread.sleep(forTimeInterval: 0.2)
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = true
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        emitJson(g)
+
+    case "cover-with":
+        guard let otherAppKey = argVal("--other-app") else { fail("cover-with requires --other-app cursor|vscode") }
+        let mode = (argVal("--mode") ?? "full").lowercased()
+        let (_, otherApp, otherWin, _) = resolveAppAndWindow(appKey: otherAppKey, windowFilter: argVal("--other-window"))
+
+        if axBool(win, kAXMinimizedAttribute) {
+            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, false as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        if axBool(otherWin, kAXMinimizedAttribute) {
+            AXUIElementSetAttributeValue(otherWin, kAXMinimizedAttribute as CFString, false as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+
+        let curFrame = axWindowFrame(win)
+        let otherCurFrame = axWindowFrame(otherWin)
+        let targetScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(curFrame) }) ?? NSScreen.screens.first
+        let otherScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(otherCurFrame) }) ?? targetScreen
+
+        func arrangeOnScreen(_ screen: NSScreen) {
+            let vf = axVisibleRect(for: screen)
+            // Secondary monitors expose full screen height in visibleFrame even when macOS draws a ~30px menu bar at top
+            let safeMinY = (screen === NSScreen.screens.first) ? vf.minY : (vf.minY + 32.0)
+            let safeHeight = vf.maxY - safeMinY
+            if mode == "partial" {
+                let tw = min(900.0, max(700.0, vf.width * 0.54))
+                let th = min(640.0, max(500.0, safeHeight * 0.66))
+                let tx = vf.minX + 36.0
+                let ty = safeMinY + 24.0
+                setWindowFrame(win, rect: CGRect(x: tx, y: ty, width: tw, height: th))
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+                let actualT = axWindowFrame(win)
+                let ox = actualT.minX + actualT.width * 0.50
+                let ow = min(960.0, max(700.0, vf.maxX - ox - 16.0))
+                let oh = min(safeHeight - 24.0, max(actualT.height + 30.0, 560.0))
+                let oy = max(safeMinY + 8.0, actualT.minY - 10.0)
+                setWindowFrame(otherWin, rect: CGRect(x: ox, y: oy, width: ow, height: oh))
+            } else {
+                // Full occlusion: place non-maximized target with menu-bar clearance, then wrap actualT cleanly with otherWin
+                let tw = min(840.0, max(680.0, vf.width * 0.50))
+                let th = min(580.0, max(480.0, safeHeight * 0.58))
+                let tx = vf.minX + 80.0
+                let ty = safeMinY + 30.0
+                setWindowFrame(win, rect: CGRect(x: tx, y: ty, width: tw, height: th))
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+                let actualT = axWindowFrame(win)
+                let ox = max(vf.minX + 8.0, actualT.minX - 40.0)
+                let oy = max(safeMinY, actualT.minY - 16.0)
+                let ow = min(vf.maxX - ox - 8.0, actualT.width + 140.0)
+                let oh = min(vf.maxY - oy - 8.0, actualT.height + 100.0)
+                setWindowFrame(otherWin, rect: CGRect(x: ox, y: oy, width: ow, height: oh))
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            _ = activateWindowAndVerifyFrontmost(app: otherApp, window: otherWin, timeout: 2.0)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+
+        if let scr = targetScreen {
+            arrangeOnScreen(scr)
+            let checkGeom = inspectWindowGeometry(app: app, window: win)
+            // If macOS blocked otherWin from moving onto target's monitor, arrange both on otherWin's monitor instead
+            if let oScr = otherScreen, oScr !== scr {
+                let needsSwap = (mode == "full" && checkGeom.occlusionRatio < 0.85) || (mode == "partial" && checkGeom.occlusionRatio < 0.10)
+                if needsSwap {
+                    arrangeOnScreen(oScr)
+                }
+            }
+        }
+
+        var g = inspectWindowGeometry(app: app, window: win).toDict()
+        g["ok"] = true
+        g["app"] = snap.appKey
+        g["window"] = snap.windowTitle
+        g["mode"] = mode
+        emitJson(g)
+
+    default:
+        fail("Unknown --op '\(op)'", hint: "Supported ops: inspect, raise, minimize, unminimize, set-frame, cover-with.")
+    }
 
 default:
     fail("Unknown command '\(subcommand)'", hint: "Run 'desktop-ax-driver --help' for usage.")

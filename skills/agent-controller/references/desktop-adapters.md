@@ -2,10 +2,11 @@
 
 ## Contents
 1. [Supported Desktop Apps (Tier 1 Verified)](#1-supported-desktop-apps-tier-1-verified)
-2. [How `desktop-ax-driver` Works Under the Hood](#2-how-desktop-ax-driver-works-under-the-hood)
-3. [Send Path, Focus Restoration & Clipboard Safety](#3-send-path-focus-restoration--clipboard-safety)
+2. [Window States, Occlusion & Minimized Recovery](#2-window-states-occlusion--minimized-recovery)
+3. [Send Path, Focus Guard & Clipboard Safety](#3-send-path-focus-guard--clipboard-safety)
 4. [Interactive Cards (`exit 4`) & `click` / `cancel`](#4-interactive-cards-exit-4--click--cancel)
-5. [Troubleshooting](#5-troubleshooting)
+5. [Built-In 4-Scenario Verification Matrix (`verify-matrix`)](#5-built-in-4-scenario-verification-matrix-verify-matrix)
+6. [Troubleshooting](#6-troubleshooting)
 
 ---
 
@@ -14,29 +15,33 @@
 | Target (`--target`) | Bundle IDs / Apps | Verified Selectors | Busy / Idle Signal |
 | --- | --- | --- | --- |
 | `cursor` (aliases: `grok`, `grok-build`) | `Cursor.app` (`com.anysphere.cursor`), `Grok Build.app` (`com.todesktop.230313mzl4w4u92`) | `AXGroup desc='Chat'`, `Chat transcript` (`mg-transcript-scroller`), turns (`You` / `Agent` + `agent-transcript-row-markdown`), prompt (`AXTextArea desc='Prompt'`, `ProseMirror`), `New Chat` / `New Agent in <workspace>` | Stop button in prompt toolbar or trailing status markers (`Thinking`, `Working`, `Exploring`, `Generating`) + `Worked for` / `agent-transcript-turn-actions` anchors |
-| `vscode` (aliases: `copilot`, `code`) | `Visual Studio Code.app` (`com.microsoft.VSCode`), `Insiders` (`com.microsoft.VSCodeInsiders`) — supports both **Agents window** and **Editor Chat panel** | `interactive-session`, `interactive-list`, `monaco-list-row request/response`, `chat-markdown-part`, prompt (`native-edit-context`, auto-parses active mode & model), `New Session` | `AXButton` `codicon-stop-circle` (`Cancel`) or `chat-working-progress-active` / `chat-terminal-running-spinner` |
+| `vscode` (aliases: `copilot`, `code`) | `Visual Studio Code.app` (`com.microsoft.VSCode`), `Insiders` (`com.microsoft.VSCodeInsiders`) — supports both **Agents window** and **Editor Chat panel** | `interactive-session`, `interactive-list`, `monaco-list-row request/response`, `chat-markdown-part`, prompt (`native-edit-context`), send (`codicon-arrow-up-compact` / `codicon-send`, checking `!disabled`), mode/model (`chat-input-toolbars` `AXPopUpButton` fallback when `editor.accessibilitySupport="off"`), `New Chat` / `New Session` | `AXButton` `codicon-stop-circle` / `codicon-debug-stop` (`Cancel`) or `chat-working-progress-active` / `chat-terminal-running-spinner` |
 
 > **Unverified Desktop Apps:** Other Electron/native chat apps (such as ChatGPT/Codex Desktop `com.openai.codex` which exposed only a 7-node `RootView` in testing) are intentionally omitted from Tier 1 until full AX DOM access is verified.
 
 ---
 
-## 2. How `desktop-ax-driver` Works Under the Hood
+## 2. Window States, Occlusion & Minimized Recovery
 
-1. **Auto-Compilation Outside Skill Dir:** On first macOS run (or after `desktop-ax-driver.swift` changes), `desktop_transport.py` compiles with `swiftc -O` into `~/.cache/agent-controller/bin/desktop-ax-driver` (override with `AGENT_CONTROLLER_CACHE_DIR`).
-2. **Electron AX Wake-Up:** Electron/Chromium apps default to `AXEnhancedUserInterface = false`, exposing only ~12 root nodes. `desktop-ax-driver` sets `AXEnhancedUserInterface = true` on the target PID and waits up to 0.9s until Chromium populates the DOM tree (typically ~120–170ms on subsequent calls).
-3. **Structured Extraction:** Parses clean `turns: [{index, role, text}]` and `latestReply` instead of dumping raw `AXStaticText` lines, skipping collapsed thinking/tool blocks and code-block toolbars.
+`desktop-ax-driver.swift` combines `AXUIElement`, `CoreGraphics` (`CGWindowListCopyWindowInfo` front-to-back z-order), and multi-monitor coordinate mapping to classify every window into `foreground_top`, `behind_other_windows`, `partially_occluded`, `background_unoccluded`, `minimized`, or `hidden`:
+
+- **On Top & Partially Occluded (`foreground_top`, `partially_occluded`, `background_unoccluded`):** Cursor submits purely in the background (`ax_background`) with zero focus change and zero clipboard use. VS Code uses focus-verified paste and immediately restores the previous app/window (including same-PID multi-window focus restoration).
+- **100% Behind Other Windows (`behind_other_windows`, `occlusionRatio >= 0.90`):** macOS/Chromium throttles AX DOM repaints when an Electron window is 100% occluded. `waitForTurnCompletion` detects full occlusion and performs brief periodic visibility flushes (~0.35s) followed by immediate focus restoration so completed replies surface promptly without stranding the turn.
+- **Minimized (`AXMinimized = true`):** Automatically unminimizes via AX + LaunchServices (`NSWorkspace.shared.openApplication(..., activates: true)`), submits safely, restores caller focus, waits for completion, and re-minimizes the window back to its original minimized state once the turn finishes.
+- **VS Code `"editor.accessibilitySupport": "off"` Compatibility:** When VS Code sets `"editor.accessibilitySupport": "off"`, Monaco suppresses `AXValue` on `native-edit-context`. After pasting into the verified focused prompt, the driver clears the clipboard, performs a clean `Cmd+A` / `Cmd+C` readback to verify exact payload insertion inside Monaco, restores the user's multi-type clipboard, and then submits.
 
 ---
 
-## 3. Send Path, Focus Restoration & Clipboard Safety
+## 3. Send Path, Focus Guard & Clipboard Safety
 
-1. **Background AX Attempt First (`send_method: "ax_background"`):** Attempts direct `AXUIElementSetAttributeValue(kAXValueAttribute)` on the prompt input + `AXPress` on the Send button without raising the window or touching the clipboard.
-2. **Focus-Restoring, Clipboard-Preserving Fallback (`send_method: "focus_paste_restore"`):** Because rich Electron editors (ProseMirror / Monaco) often require synthetic input events to sync internal JS state, if direct AX write does not submit:
-   - Records `NSWorkspace.shared.frontmostApplication`
-   - Activates target window, backs up `NSPasteboard.general`, pastes via `Cmd+A` / `Cmd+V`, immediately restores the user's previous clipboard
-   - Verifies `--verify` substring is inside the prompt before submitting (aborts safely if missing)
-   - Submits via `AXPress(Send)` or `Return`, then immediately reactivates the caller's previous frontmost application (disable with `--no-restore-focus`).
-3. **Adaptive Completion Wait:** Polls at `0.25s -> 0.5s -> 1.0s` until `!busy` AND new assistant reply is unchanged for `1.5s`.
+1. **Pre-Flight TCC Check:** Verifies `AXIsProcessTrusted()` before touching windows so missing Accessibility permission fails fast with the exact host-app fix.
+2. **Background AX First (`ax_background`):** Attempts direct `AXValue` write + `AXPress(Send)` with zero focus hijack and zero clipboard touch.
+3. **3-Point Focus Guard Before Any Synthetic Key (`focus_paste_restore` / `unminimize_paste_restore`):** Before emitting `Cmd+A` / `Cmd+V`, the Swift engine verifies via live IPC (`kAXFrontmostAttribute` + `RunLoop` pump):
+   - Target app is genuinely frontmost
+   - Target window is the focused window of that app
+   - Target prompt element reports `AXFocused == true`
+   If any check fails, the driver aborts before emitting keystrokes (zero accidental pastes into other windows).
+4. **Full Multi-Type Clipboard Preservation (`ClipboardSnapshot`):** Captures and restores all `NSPasteboardItem` types and raw binary payloads (not just plain text).
 
 ---
 
@@ -45,15 +50,7 @@
 When a Desktop agent pauses on a tool approval (`Allow`, `Approve`, `Run`, `Accept`, `Reject`, `Deny`) or interactive question card (`Submit`, `Confirm`), `send` exits immediately with **exit code `4`** (`waiting_for_action: true`) and returns `pendingActions`:
 
 ```json
-{
-  "ok": true,
-  "waiting_for_action": true,
-  "pendingActions": [
-    { "id": "act-1", "label": "Allow Once", "category": "approval" },
-    { "id": "act-2", "label": "Deny", "category": "approval" }
-  ],
-  "exit_code": 4
-}
+{"ok":true,"session":"sess-a1b2c3d4e5","turn":1,"waiting_for_action":true,"pendingActions":[{"id":"act-1","label":"Allow Once","category":"approval"}],"exit_code":4}
 ```
 
 - **Default Safety Policy:** The controller never auto-clicks approvals. Only invoke `click` when the action matches explicit user authorization:
@@ -64,12 +61,27 @@ When a Desktop agent pauses on a tool approval (`Allow`, `Approve`, `Run`, `Acce
 
 ---
 
-## 5. Troubleshooting
+## 5. Built-In 4-Scenario Verification Matrix (`verify-matrix`)
+
+Verify all four desktop window states (`top`, `behind`, `minimized`, `occluded`) on any target window without writing ad-hoc test scripts:
+
+```bash
+python3 scripts/agent_controller.py --pretty verify-matrix \
+  --target cursor \
+  --other-app vscode \
+  --other-window "<non-active-window>"
+```
+
+The harness uses native Swift `window-op` (zero AppleScript) to arrange each geometry on single- or multi-monitor macOS desktops, asserts exact `windowState` / `occlusionRatio` / `maximized` / reply token / clipboard preservation, and restores both windows to their original bounds and minimized state in a `finally` block.
+
+---
+
+## 6. Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `No visible ... window found` | macOS Accessibility permission missing for host IDE/terminal | Grant permission in **System Settings -> Privacy & Security -> Accessibility** for your terminal or host IDE. |
-| `does not expose an active Chat prompt` | Chat sidebar is closed or target window is on welcome screen | Open the Chat/Agent panel in the target app, or pass `--window "<title>"` to select the right window. |
-| `Self-control guard blocked targeting '...'` | Trying to drive the same Desktop IDE currently running your session | Drive the *other* IDE (e.g., VS Code -> `cursor`), use `--transport cli`, or pass `--allow-self-control` only when targeting a separate window intentionally. |
-| VS Code shows "Screen Reader Optimized" banner | Electron requires `AXEnhancedUserInterface = true` to expose the DOM AX tree | Add `"editor.accessibilitySupport": "off"` to VS Code `settings.json` to silence the editor banner while preserving full AX tree access. |
+| `AXIsProcessTrusted=false` or `accessibilityTrusted: false` | Host IDE/terminal running `agent_controller.py` lacks macOS Accessibility permission (macOS grants TCC per host app, e.g., `Visual Studio Code.app` vs `Cursor.app` / `Grok Build.app`) | Enable the host app in **System Settings -> Privacy & Security -> Accessibility**, restart the host app if needed, or pass `--transport cli`. |
+| `does not expose an active Chat prompt` | Chat sidebar is closed or target window is on welcome screen | Open the Chat/Agent panel in the target app, or pass `--window "<title>"`. |
+| `Self-control guard blocked targeting '...'` | Trying to drive the same Desktop IDE hosting your current session | Drive the *other* IDE (e.g., VS Code -> `cursor`, or Cursor -> `vscode`), use `--transport cli`, or pass `--allow-self-control` only when targeting an isolated second window. |
+| VS Code shows "Screen Reader Optimized" banner | Electron requires `AXEnhancedUserInterface = true` to expose the DOM AX tree | Add `"editor.accessibilitySupport": "off"` to VS Code `settings.json`. `desktop-ax-driver` fully supports Monaco paste readback verification under this setting. |
 | `exit_code: 2` (`wait_timeout`) | Target is still streaming or waiting on an unrecognized custom UI dialog | Run `read --session "<session>"` or `status --session "<session>"` to inspect current state, then `click` or `cancel`. |

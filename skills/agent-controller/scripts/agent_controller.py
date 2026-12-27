@@ -27,7 +27,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from controller import cli_fallback, desktop_transport, session_store
+from controller import cli_fallback, desktop_transport, matrix_verify, session_store
 from controller.models import (
     ALL_CLI_TARGETS,
     DEFAULT_CLI_TIMEOUT_SEC,
@@ -42,7 +42,12 @@ from controller.models import (
     bound_reply_output,
     emit_error,
     emit_json,
+    prune_empty,
 )
+
+
+def _is_pretty(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "pretty", False)) and not bool(getattr(args, "compact", False))
 
 
 def _read_prompt(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -65,200 +70,95 @@ def _read_prompt(args: argparse.Namespace) -> tuple[str | None, str | None]:
     return None, "Missing prompt. Pass --prompt <text>, --prompt - (stdin), or --prompt-file <path>."
 
 
-def _require_session(session_id: str, *, compact: bool) -> tuple[dict[str, Any] | None, int]:
+def _require_session(session_id: str, *, pretty: bool) -> tuple[dict[str, Any] | None, int]:
     rec = session_store.load_session(session_id)
     if rec is None:
         code = emit_error(
             f"Unknown session '{session_id}'.",
             hint="Run 'python3 scripts/agent_controller.py list' or create a new session with 'start'.",
-            compact=compact,
+            pretty=pretty,
         )
         return None, code
     if rec.get("status") == "stopped":
         code = emit_error(
             f"Session '{session_id}' is stopped.",
             hint="Start a new session with 'python3 scripts/agent_controller.py start ...'.",
-            compact=compact,
+            pretty=pretty,
         )
         return None, code
     return rec, EXIT_OK
 
 
-def cmd_discover(args: argparse.Namespace) -> int:
-    desktop_info: dict[str, Any] = {
-        "supported_os": platform.system() == "Darwin",
-        "apps": [],
+def _lean_window_summary(w: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "index": w.get("index"),
+        "title": w.get("title"),
+        "hasPrompt": bool(w.get("hasPrompt")),
+        "state": w.get("windowState"),
     }
+    if w.get("chatTitle") and w.get("chatTitle") != w.get("title"):
+        out["chatTitle"] = w["chatTitle"]
+    if w.get("mode"):
+        out["mode"] = w["mode"]
+    if w.get("model"):
+        out["model"] = w["model"]
+    if w.get("busy"):
+        out["busy"] = True
+    if w.get("minimized"):
+        out["minimized"] = True
+    if w.get("turnCount"):
+        out["turns"] = w["turnCount"]
+    if w.get("pendingActionCount"):
+        out["pendingActions"] = w["pendingActionCount"]
+    return prune_empty(out, keep_keys=("index", "hasPrompt"))
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    desktop_apps: list[dict[str, Any]] = []
+    desktop_err: dict[str, Any] = {}
+    ax_trusted: bool | None = None
+    ax_hint: str | None = None
     if platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover(target=args.target)
         if rc == 0 and res.get("ok"):
-            desktop_info["apps"] = res.get("apps", [])
-            desktop_info["driver_binary"] = str(desktop_transport.driver_binary_path())
-        else:
-            desktop_info["error"] = res.get("error")
+            if "accessibilityTrusted" in res:
+                ax_trusted = bool(res["accessibilityTrusted"])
             if res.get("hint"):
-                desktop_info["hint"] = res["hint"]
+                ax_hint = str(res["hint"])
+            for app in res.get("apps", []):
+                entry: dict[str, Any] = {"app": app.get("app"), "running": bool(app.get("running"))}
+                if entry["running"]:
+                    entry["windows"] = [_lean_window_summary(w) for w in app.get("windows", [])]
+                desktop_apps.append(entry)
+        else:
+            desktop_err["error"] = res.get("error")
+            if res.get("hint"):
+                desktop_err["hint"] = res["hint"]
 
     payload: dict[str, Any] = {
         "ok": True,
-        "platform": platform.system(),
-        "default_transport": "desktop" if platform.system() == "Darwin" else "cli",
-        "detected_caller_host": desktop_transport.detect_caller_desktop_host(),
-        "desktop": desktop_info,
-        "cli_fallback": cli_fallback.discover_cli_targets(),
+        "caller": desktop_transport.detect_caller_desktop_host(),
+        "apps": desktop_apps,
     }
-    emit_json(payload, compact=args.compact)
-    return EXIT_OK
-
-
-def cmd_start(args: argparse.Namespace) -> int:
-    transport = args.transport
-    if transport == "desktop":
-        try:
-            desktop_target = desktop_transport.normalize_desktop_target(args.target)
-        except ValueError as exc:
-            return emit_error(str(exc), compact=args.compact)
-
-        caller_host = desktop_transport.detect_caller_desktop_host()
-        if caller_host == desktop_target and not args.allow_self_control:
-            return emit_error(
-                f"Self-control guard blocked targeting '{desktop_target}' from inside '{caller_host}'.",
-                hint=(
-                    "Control the OTHER desktop IDE (e.g. VS Code -> cursor, or Cursor -> vscode), "
-                    "pass --allow-self-control to override intentionally, or use --transport cli."
-                ),
-                compact=args.compact,
-                extra={"caller_host": caller_host, "target": desktop_target},
-            )
-
-        if args.new_chat:
-            rc, snap = desktop_transport.desktop_new_chat(
-                target=desktop_target,
-                window=args.window,
-                workspace_name=args.workspace_name,
-                restore_focus=not args.no_restore_focus,
-            )
-        else:
-            rc, snap = desktop_transport.desktop_status(target=desktop_target, window=args.window)
-
-        if rc != 0 or not snap.get("ok"):
-            return emit_error(
-                str(snap.get("error") or f"Failed to attach to {desktop_target} desktop window."),
-                hint=snap.get("hint"),
-                code=rc if rc != 0 else EXIT_ERROR,
-                compact=args.compact,
-            )
-
-        if not snap.get("hasChatPanel") or not snap.get("hasPrompt"):
-            return emit_error(
-                f"Desktop window '{snap.get('window')}' does not expose an active Chat prompt.",
-                hint=f"Open the Chat/Agent sidebar in {snap.get('appName') or desktop_target} and retry.",
-                compact=args.compact,
-                extra={"window": snap.get("window"), "hasChatPanel": snap.get("hasChatPanel"), "hasPrompt": snap.get("hasPrompt")},
-            )
-
-        rec = session_store.create_session(
-            {
-                "transport": "desktop",
-                "target": desktop_target,
-                "window": args.window or snap.get("window"),
-                "window_index": snap.get("windowIndex"),
-                "chat_title": snap.get("chatTitle", ""),
-                "max_turns": args.max_turns,
-                "max_reply_chars": args.max_reply_chars,
-                "restore_focus": not args.no_restore_focus,
-                "allow_focus_fallback": not args.no_focus_fallback,
-                "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
-            }
-        )
-        emit_json(
-            {
-                "ok": True,
-                "session": rec["session"],
-                "transport": "desktop",
-                "target": desktop_target,
-                "window": snap.get("window"),
-                "chatTitle": snap.get("chatTitle", ""),
-                "mode": snap.get("mode", ""),
-                "model": snap.get("model", ""),
-                "busy": snap.get("busy", False),
-                "max_turns": rec["max_turns"],
-                "pendingActions": snap.get("pendingActions", []),
-            },
-            compact=args.compact,
-        )
-        return EXIT_OK
-
-    # Optional CLI fallback session
-    cli_target = args.target.lower()
-    if cli_target == "vscode":
-        cli_target = "copilot"
-    if cli_target not in ALL_CLI_TARGETS:
-        return emit_error(
-            f"Unsupported CLI target '{args.target}'.",
-            hint=f"Choose from: {', '.join(ALL_CLI_TARGETS)}.",
-            compact=args.compact,
-        )
-    workspace = str(Path(args.workspace).expanduser().resolve())
-    if not Path(workspace).is_dir():
-        return emit_error(f"Workspace directory does not exist: {workspace}", compact=args.compact)
-
-    if cli_target == "copilot":
-        for rule in args.deny_tool or []:
-            ok_rule, err = cli_fallback.validate_copilot_deny_rule(rule)
-            if not ok_rule:
-                return emit_error(err or f"Invalid rule: {rule}", compact=args.compact)
-
-    bname = cli_fallback.target_binary_name(cli_target)
-    if not cli_fallback.find_binary(bname):
-        return emit_error(
-            f"Target CLI '{bname}' not found on PATH.",
-            hint="Use --transport desktop (default on macOS) or install the target CLI.",
-            compact=args.compact,
-        )
-
-    rec = session_store.create_session(
-        {
-            "transport": "cli",
-            "target": cli_target,
-            "workspace": workspace,
-            "target_session_id": None,
-            "permission": args.permission,
-            "mcp_profile": args.mcp_profile,
-            "deny_tools": list(args.deny_tool or []),
-            "add_dirs": list(args.add_dir or []),
-            "model": args.model,
-            "agent": args.agent,
-            "max_turns": args.max_turns,
-            "max_reply_chars": args.max_reply_chars,
-            "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+    if ax_trusted is False:
+        payload["accessibilityTrusted"] = False
+        if ax_hint:
+            payload["hint"] = ax_hint
+    if desktop_err:
+        payload["desktop_error"] = desktop_err
+    if args.include_cli or platform.system() != "Darwin":
+        payload["cli"] = {
+            k: prune_empty({"available": v["available"], "version": v["version"], "tier": v["tier"]}, keep_keys=("available",))
+            for k, v in cli_fallback.discover_cli_targets().items()
         }
-    )
-    emit_json(
-        {
-            "ok": True,
-            "session": rec["session"],
-            "transport": "cli",
-            "target": cli_target,
-            "workspace": workspace,
-            "permission": rec["permission"],
-            "mcp_profile": rec["mcp_profile"],
-            "max_turns": rec["max_turns"],
-        },
-        compact=args.compact,
-    )
+    emit_json(prune_empty(payload, keep_keys=("ok", "apps")), pretty=pretty)
     return EXIT_OK
 
 
-def cmd_send(args: argparse.Namespace) -> int:
-    rec, err_code = _require_session(args.session, compact=args.compact)
-    if rec is None:
-        return err_code
-
-    prompt, perr = _read_prompt(args)
-    if perr or prompt is None:
-        return emit_error(perr or "Invalid prompt", compact=args.compact)
-
+def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    reply_only = bool(getattr(args, "reply_only", False))
     turns_done = int(rec.get("turns_completed") or 0)
     max_turns = int(rec.get("max_turns") or DEFAULT_MAX_TURNS)
     if max_turns > 0 and turns_done >= max_turns:
@@ -266,20 +166,23 @@ def cmd_send(args: argparse.Namespace) -> int:
             f"Circuit breaker tripped: session '{rec['session']}' reached max_turns ({turns_done}/{max_turns}).",
             hint="Inspect progress, stop this session, or start a fresh session with a higher --max-turns if intended.",
             code=EXIT_CIRCUIT_BREAKER,
-            compact=args.compact,
-            extra={"circuit_breaker": "max_turns_exceeded", "turns_completed": turns_done, "max_turns": max_turns},
+            pretty=pretty,
+            extra={"circuit_breaker": "max_turns_exceeded", "turns": turns_done, "max_turns": max_turns},
         )
 
-    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    max_chars_arg = getattr(args, "max_reply_chars", None)
+    max_chars = max_chars_arg if max_chars_arg is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    output_file = getattr(args, "output_file", None)
     transport = rec["transport"]
 
     if transport == "desktop":
-        wait_sec = args.timeout if args.timeout is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+        timeout_arg = getattr(args, "timeout", None)
+        wait_sec = timeout_arg if timeout_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
         rc, res = desktop_transport.desktop_send(
             target=rec["target"],
             prompt=prompt,
             window=rec.get("window"),
-            verify=args.verify,
+            verify=getattr(args, "verify", None),
             wait_sec=wait_sec,
             restore_focus=bool(rec.get("restore_focus", True)),
             allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
@@ -289,7 +192,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             raw_reply,
             tag=f"desktop-{rec['target']}",
             max_reply_chars=max_chars,
-            output_file=args.output_file,
+            output_file=output_file,
         )
 
         next_turn = turns_done + 1 if res.get("sent") else turns_done
@@ -309,39 +212,51 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "exit_code": rc,
                 "waiting_for_action": bool(res.get("waitingForAction", False)),
                 "send_method": res.get("sendMethod"),
+                "window_state_before": res.get("windowStateBefore"),
+                "window_state_after": res.get("windowStateAfter"),
                 "prompt_preview": prompt[:200],
                 "reply_preview": bounded[:300],
             },
         )
 
+        if reply_only and rc == EXIT_OK:
+            print(bounded)
+            return rc
+
         out: dict[str, Any] = {
             "ok": bool(res.get("ok")),
             "session": rec["session"],
-            "transport": "desktop",
-            "target": rec["target"],
-            "window": res.get("window") or rec.get("window"),
-            "chatTitle": res.get("chatTitle") or rec.get("chat_title", ""),
             "turn": next_turn,
-            "max_turns": max_turns,
             "send_method": res.get("sendMethod"),
-            "completed": bool(res.get("completed", False)),
-            "waiting_for_action": bool(res.get("waitingForAction", False)),
             "reply": bounded,
-            "truncated": truncated,
-            "pendingActions": res.get("pendingActions", []),
-            "exit_code": rc,
         }
+        if res.get("windowStateBefore") and res.get("windowStateBefore") != "foreground_top":
+            out["state"] = res["windowStateBefore"]
+        if res.get("waitingForAction"):
+            out["waiting_for_action"] = True
+            out["pendingActions"] = res.get("pendingActions", [])
+        elif res.get("pendingActions"):
+            # Only surface non-stop blocking actions if present
+            non_stop = [a for a in res["pendingActions"] if a.get("category") != "stop"]
+            if non_stop:
+                out["pendingActions"] = non_stop
+        if truncated:
+            out["truncated"] = True
         if reply_file:
             out["reply_file"] = reply_file
+        if rc != EXIT_OK:
+            out["exit_code"] = rc
         if res.get("error"):
             out["error"] = res["error"]
         if res.get("hint"):
             out["hint"] = res["hint"]
-        emit_json(out, compact=args.compact)
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "turn", "reply")), pretty=pretty)
         return rc
 
     # CLI fallback send
-    timeout_sec = args.timeout if args.timeout is not None else DEFAULT_CLI_TIMEOUT_SEC
+    timeout_arg = getattr(args, "timeout", None)
+    timeout_sec = timeout_arg if timeout_arg is not None else DEFAULT_CLI_TIMEOUT_SEC
+    dry_run = bool(getattr(args, "dry_run", False))
     is_new = rec.get("target_session_id") is None
     rc, res = cli_fallback.cli_send_turn(
         target=rec["target"],
@@ -356,11 +271,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         model=rec.get("model"),
         agent=rec.get("agent"),
         timeout=timeout_sec,
-        dry_run=args.dry_run,
+        dry_run=dry_run,
     )
-    if args.dry_run:
+    if dry_run:
         res["session"] = rec["session"]
-        emit_json(res, compact=args.compact)
+        emit_json(res, pretty=pretty)
         return rc
 
     if res.get("target_session_id"):
@@ -374,7 +289,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         raw_reply,
         tag=f"cli-{rec['target']}",
         max_reply_chars=max_chars,
-        output_file=args.output_file,
+        output_file=output_file,
     )
     session_store.append_ledger(
         rec.get("ledger"),
@@ -392,77 +307,285 @@ def cmd_send(args: argparse.Namespace) -> int:
         },
     )
 
-    out = dict(res)
-    out["session"] = rec["session"]
-    out["turn"] = next_turn
-    out["max_turns"] = max_turns
-    out["reply"] = bounded
-    out["truncated"] = truncated
+    if reply_only and rc == EXIT_OK:
+        print(bounded)
+        return rc
+
+    out = {
+        "ok": bool(res.get("ok")),
+        "session": rec["session"],
+        "target_session_id": rec.get("target_session_id"),
+        "turn": next_turn,
+        "reply": bounded,
+    }
+    if truncated:
+        out["truncated"] = True
     if reply_file:
         out["reply_file"] = reply_file
-    emit_json(out, compact=args.compact)
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+    if res.get("error"):
+        out["error"] = res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    if res.get("warnings"):
+        out["warnings"] = res["warnings"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session", "turn", "reply")), pretty=pretty)
     return rc
 
 
+def cmd_start(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    has_initial_prompt = (getattr(args, "prompt", None) is not None) or (getattr(args, "prompt_file", None) is not None)
+    initial_prompt: str | None = None
+    if has_initial_prompt:
+        initial_prompt, perr = _read_prompt(args)
+        if perr or initial_prompt is None:
+            return emit_error(perr or "Invalid prompt", pretty=pretty)
+
+    transport = args.transport
+    if transport == "desktop":
+        try:
+            desktop_target = desktop_transport.normalize_desktop_target(args.target)
+        except ValueError as exc:
+            return emit_error(str(exc), pretty=pretty)
+
+        caller_host = desktop_transport.detect_caller_desktop_host()
+        if caller_host == desktop_target and not args.allow_self_control:
+            return emit_error(
+                f"Self-control guard blocked targeting '{desktop_target}' from inside '{caller_host}'.",
+                hint=(
+                    "Control the OTHER desktop IDE (e.g. VS Code -> cursor, or Cursor -> vscode), "
+                    "pass --allow-self-control to target an isolated separate window, or use --transport cli."
+                ),
+                pretty=pretty,
+                extra={"caller_host": caller_host, "target": desktop_target},
+            )
+
+        if args.new_chat:
+            rc, snap = desktop_transport.desktop_new_chat(
+                target=desktop_target,
+                window=args.window,
+                workspace_name=args.workspace_name,
+                restore_focus=not args.no_restore_focus,
+            )
+        else:
+            rc, snap = desktop_transport.desktop_status(target=desktop_target, window=args.window)
+
+        if rc != 0 or not snap.get("ok"):
+            return emit_error(
+                str(snap.get("error") or f"Failed to attach to {desktop_target} desktop window."),
+                hint=snap.get("hint"),
+                code=rc if rc != 0 else EXIT_ERROR,
+                pretty=pretty,
+            )
+
+        if not snap.get("hasChatPanel") or not snap.get("hasPrompt"):
+            return emit_error(
+                f"Desktop window '{snap.get('window')}' does not expose an active Chat prompt.",
+                hint=f"Open the Chat/Agent sidebar in {snap.get('appName') or desktop_target} and retry.",
+                pretty=pretty,
+                extra={"window": snap.get("window"), "hasChatPanel": snap.get("hasChatPanel"), "hasPrompt": snap.get("hasPrompt")},
+            )
+
+        rec = session_store.create_session(
+            {
+                "transport": "desktop",
+                "target": desktop_target,
+                "window": args.window or snap.get("window"),
+                "window_index": snap.get("windowIndex"),
+                "chat_title": snap.get("chatTitle", ""),
+                "max_turns": args.max_turns,
+                "max_reply_chars": args.max_reply_chars,
+                "restore_focus": not args.no_restore_focus,
+                "allow_focus_fallback": not args.no_focus_fallback,
+                "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+            }
+        )
+        if initial_prompt is not None:
+            return _execute_send(rec, initial_prompt, args)
+
+        emit_json(
+            prune_empty(
+                {
+                    "ok": True,
+                    "session": rec["session"],
+                    "target": desktop_target,
+                    "window": snap.get("window"),
+                    "state": snap.get("windowState"),
+                    "mode": snap.get("mode"),
+                    "model": snap.get("model"),
+                    "busy": True if snap.get("busy") else None,
+                    "pendingActions": snap.get("pendingActions"),
+                },
+                keep_keys=("ok", "session", "target", "window"),
+            ),
+            pretty=pretty,
+        )
+        return EXIT_OK
+
+    # Optional CLI fallback session
+    cli_target = args.target.lower()
+    if cli_target == "vscode":
+        cli_target = "copilot"
+    if cli_target not in ALL_CLI_TARGETS:
+        return emit_error(
+            f"Unsupported CLI target '{args.target}'.",
+            hint=f"Choose from: {', '.join(ALL_CLI_TARGETS)}.",
+            pretty=pretty,
+        )
+    workspace = str(Path(args.workspace).expanduser().resolve())
+    if not Path(workspace).is_dir():
+        return emit_error(f"Workspace directory does not exist: {workspace}", pretty=pretty)
+
+    if cli_target == "copilot":
+        for rule in args.deny_tool or []:
+            ok_rule, err = cli_fallback.validate_copilot_deny_rule(rule)
+            if not ok_rule:
+                return emit_error(err or f"Invalid rule: {rule}", pretty=pretty)
+
+    bname = cli_fallback.target_binary_name(cli_target)
+    if not cli_fallback.find_binary(bname):
+        return emit_error(
+            f"Target CLI '{bname}' not found on PATH.",
+            hint="Use --transport desktop (default on macOS) or install the target CLI.",
+            pretty=pretty,
+        )
+
+    rec = session_store.create_session(
+        {
+            "transport": "cli",
+            "target": cli_target,
+            "workspace": workspace,
+            "target_session_id": None,
+            "permission": args.permission,
+            "mcp_profile": args.mcp_profile,
+            "deny_tools": list(args.deny_tool or []),
+            "add_dirs": list(args.add_dir or []),
+            "model": args.model,
+            "agent": args.agent,
+            "max_turns": args.max_turns,
+            "max_reply_chars": args.max_reply_chars,
+            "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+        }
+    )
+    if initial_prompt is not None:
+        return _execute_send(rec, initial_prompt, args)
+
+    emit_json(
+        {
+            "ok": True,
+            "session": rec["session"],
+            "transport": "cli",
+            "target": cli_target,
+            "permission": rec["permission"],
+        },
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+
+    prompt, perr = _read_prompt(args)
+    if perr or prompt is None:
+        return emit_error(perr or "Invalid prompt", pretty=pretty)
+
+    return _execute_send(rec, prompt, args)
+
+
 def cmd_read(args: argparse.Namespace) -> int:
-    rec, err_code = _require_session(args.session, compact=args.compact)
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
     if rec is None:
         return err_code
     if rec["transport"] != "desktop":
-        return emit_error("read is only applicable to desktop sessions.", hint="CLI sessions return replies inline from 'send'.", compact=args.compact)
+        return emit_error("read is only applicable to desktop sessions.", hint="CLI sessions return replies inline from 'send'.", pretty=pretty)
 
     rc, res = desktop_transport.desktop_read(target=rec["target"], window=rec.get("window"), turns=args.turns)
     max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
     if rc == 0 and res.get("ok"):
-        bounded, truncated, reply_file = bound_reply_output(
+        bounded_latest, truncated, reply_file = bound_reply_output(
             str(res.get("latestReply") or ""),
             tag=f"read-{rec['target']}",
             max_reply_chars=max_chars,
             output_file=args.output_file,
         )
-        res["latestReply"] = bounded
-        res["truncated"] = truncated
-        if reply_file:
-            res["reply_file"] = reply_file
-        # Bound per-turn text in stdout so huge histories never blow caller context
-        per_turn_cap = max(2000, max_chars // max(len(res.get("turns") or [1]), 1))
-        for t in res.get("turns", []):
+        if args.reply_only:
+            print(bounded_latest)
+            return rc
+
+        turns_list = res.get("turns", [])
+        per_turn_cap = max(2000, max_chars // max(len(turns_list), 1)) if max_chars > 0 else 0
+        lean_turns: list[dict[str, Any]] = []
+        for t in turns_list:
             txt = str(t.get("text") or "")
-            if max_chars > 0 and len(txt) > per_turn_cap:
-                t["text"] = txt[:per_turn_cap] + "... [truncated]"
-                t["truncated"] = True
-        res["session"] = rec["session"]
-    emit_json(res, compact=args.compact)
+            item: dict[str, Any] = {"role": t.get("role"), "text": txt}
+            if per_turn_cap > 0 and len(txt) > per_turn_cap:
+                item["text"] = txt[:per_turn_cap] + "... [truncated]"
+                item["truncated"] = True
+            lean_turns.append(item)
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "session": rec["session"],
+            "busy": True if res.get("busy") else None,
+            "turns": lean_turns,
+            "pendingActions": [a for a in res.get("pendingActions", []) if a.get("category") != "stop"],
+        }
+        if truncated:
+            out["truncated"] = True
+        if reply_file:
+            out["reply_file"] = reply_file
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "turns")), pretty=pretty)
+        return rc
+
+    emit_json(res, pretty=pretty)
     return rc
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    rec, err_code = _require_session(args.session, compact=args.compact)
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
     if rec is None:
         return err_code
     if rec["transport"] == "desktop":
         rc, res = desktop_transport.desktop_status(target=rec["target"], window=rec.get("window"))
-        res["session"] = rec["session"]
-        res["turns_completed"] = rec.get("turns_completed", 0)
-        res["max_turns"] = rec.get("max_turns", DEFAULT_MAX_TURNS)
-        # Keep status lightweight
-        if isinstance(res.get("latestReply"), str) and len(res["latestReply"]) > 800:
-            res["latestReply"] = res["latestReply"][:800] + "..."
-        res.pop("turns", None)
-        emit_json(res, compact=args.compact)
+        if rc != 0 or not res.get("ok"):
+            emit_json(res, pretty=pretty)
+            return rc
+        out: dict[str, Any] = {
+            "ok": True,
+            "session": rec["session"],
+            "target": rec["target"],
+            "window": res.get("window"),
+            "state": res.get("windowState"),
+            "busy": bool(res.get("busy")),
+            "turns": rec.get("turns_completed", 0),
+            "max_turns": rec.get("max_turns", DEFAULT_MAX_TURNS),
+            "mode": res.get("mode"),
+            "model": res.get("model"),
+            "pendingActions": res.get("pendingActions"),
+        }
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "busy", "turns")), pretty=pretty)
         return rc
-    emit_json({"ok": True, **rec}, compact=args.compact)
+    emit_json(prune_empty({"ok": True, **rec}, keep_keys=("ok", "session")), pretty=pretty)
     return EXIT_OK
 
 
 def cmd_click(args: argparse.Namespace) -> int:
-    rec, err_code = _require_session(args.session, compact=args.compact)
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
     if rec is None:
         return err_code
     if rec["transport"] != "desktop":
-        return emit_error("click is only supported for desktop sessions.", compact=args.compact)
+        return emit_error("click is only supported for desktop sessions.", pretty=pretty)
     if not args.action_id and not args.label:
-        return emit_error("click requires --action-id <id> or --label <substring>.", compact=args.compact)
+        return emit_error("click requires --action-id <id> or --label <substring>.", pretty=pretty)
 
     rc, res = desktop_transport.desktop_click(
         target=rec["target"],
@@ -472,6 +595,11 @@ def cmd_click(args: argparse.Namespace) -> int:
         wait_sec=args.wait,
         restore_focus=bool(rec.get("restore_focus", True)),
     )
+    out: dict[str, Any] = {
+        "ok": bool(res.get("ok")),
+        "session": rec["session"],
+        "clicked": res.get("clicked"),
+    }
     if "latestReply" in res:
         max_chars = int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
         bounded, truncated, reply_file = bound_reply_output(
@@ -480,55 +608,92 @@ def cmd_click(args: argparse.Namespace) -> int:
             max_reply_chars=max_chars,
             output_file=None,
         )
-        res["latestReply"] = bounded
-        res["truncated"] = truncated
+        out["reply"] = bounded
+        if truncated:
+            out["truncated"] = True
         if reply_file:
-            res["reply_file"] = reply_file
-    res["session"] = rec["session"]
-    emit_json(res, compact=args.compact)
+            out["reply_file"] = reply_file
+    if res.get("waitingForAction"):
+        out["waiting_for_action"] = True
+        out["pendingActions"] = res.get("pendingActions", [])
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+    if res.get("error"):
+        out["error"] = res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session")), pretty=pretty)
     return rc
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
-    rec, err_code = _require_session(args.session, compact=args.compact)
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
     if rec is None:
         return err_code
     if rec["transport"] != "desktop":
-        return emit_error("cancel is only supported for active desktop sessions.", compact=args.compact)
+        return emit_error("cancel is only supported for active desktop sessions.", pretty=pretty)
     rc, res = desktop_transport.desktop_cancel(target=rec["target"], window=rec.get("window"))
-    res["session"] = rec["session"]
-    emit_json(res, compact=args.compact)
+    out = prune_empty({"ok": bool(res.get("ok")), "session": rec["session"], "cancelled": bool(res.get("cancelled")), "reason": res.get("reason")}, keep_keys=("ok", "session", "cancelled"))
+    emit_json(out, pretty=pretty)
     return rc
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
     rec = session_store.load_session(args.session)
     if rec is None:
-        return emit_error(f"Unknown session '{args.session}'.", compact=args.compact)
+        return emit_error(f"Unknown session '{args.session}'.", pretty=pretty)
     rec["status"] = "stopped"
     session_store.save_session(rec)
     emit_json(
-        {
-            "ok": True,
-            "session": rec["session"],
-            "status": "stopped",
-            "turns_completed": rec.get("turns_completed", 0),
-        },
-        compact=args.compact,
+        {"ok": True, "session": rec["session"], "status": "stopped", "turns": rec.get("turns_completed", 0)},
+        pretty=pretty,
     )
     return EXIT_OK
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
     items = session_store.list_sessions(include_stopped=args.all)
-    emit_json({"ok": True, "count": len(items), "sessions": items}, compact=args.compact)
+    lean = [
+        prune_empty(
+            {
+                "session": r.get("session"),
+                "target": r.get("target"),
+                "transport": r.get("transport"),
+                "window": r.get("window"),
+                "status": r.get("status"),
+                "turns": r.get("turns_completed", 0),
+            },
+            keep_keys=("session", "turns"),
+        )
+        for r in items
+    ]
+    emit_json({"ok": True, "count": len(lean), "sessions": lean}, pretty=pretty)
     return EXIT_OK
 
 
 def cmd_gc(args: argparse.Namespace) -> int:
     res = session_store.gc_sessions(max_age_hours=args.max_age_hours)
-    emit_json(res, compact=args.compact)
+    emit_json(res, pretty=_is_pretty(args))
     return EXIT_OK
+
+
+def cmd_verify_matrix(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()] if args.scenarios else None
+    ok, report = matrix_verify.run_desktop_matrix(
+        target=args.target,
+        window=args.window,
+        other_app=args.other_app,
+        other_window=args.other_window,
+        scenarios=scenarios,
+        new_chat=not args.no_new_chat,
+        timeout_sec=args.timeout,
+    )
+    emit_json(report, pretty=pretty)
+    return EXIT_OK if ok else EXIT_ERROR
 
 
 def cmd_self_test(args: argparse.Namespace) -> int:
@@ -619,7 +784,11 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             else:
                 os.environ["AGENT_CONTROLLER_CACHE_DIR"] = old_cache
 
-    # 7. Optional live macOS desktop engine check
+    # 7. Sparse pruning minimizes token overhead
+    pruned = prune_empty({"ok": True, "a": "", "b": [], "c": None, "d": "val"}, keep_keys=("ok",))
+    check("sparse_json_pruning", pruned == {"ok": True, "d": "val"})
+
+    # 8. Optional live macOS desktop engine check
     if args.live and platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover()
         apps = res.get("apps", []) if isinstance(res, dict) else []
@@ -628,7 +797,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
 
     passed = sum(1 for c in checks if c["passed"])
     ok = passed == len(checks)
-    emit_json({"ok": ok, "passed": passed, "total": len(checks), "checks": checks}, compact=args.compact)
+    emit_json({"ok": ok, "passed": passed, "total": len(checks), "checks": checks}, pretty=_is_pretty(args))
     return EXIT_OK if ok else EXIT_ERROR
 
 
@@ -641,20 +810,22 @@ def build_parser() -> argparse.ArgumentParser:
             "3=circuit breaker (max_turns), 4=waiting for interactive approval/question card."
         ),
     )
-    p.add_argument("--compact", action="store_true", help="Emit single-line JSON on stdout.")
+    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default is compact single-line JSON to minimize tokens).")
+    p.add_argument("--compact", action="store_true", help="Force compact single-line JSON (default).")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_disc = sub.add_parser("discover", help="Inspect running Cursor / VS Code Desktop windows and available CLI fallbacks.")
+    p_disc = sub.add_parser("discover", help="Inspect running Cursor / VS Code Desktop windows (add --include-cli for CLI fallback probe).")
     p_disc.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Filter desktop discovery to one app.")
+    p_disc.add_argument("--include-cli", action="store_true", help="Also probe headless CLI binaries (omitted by default to minimize tokens).")
     p_disc.set_defaults(func=cmd_discover)
 
-    p_start = sub.add_parser("start", help="Create a persistent controller session (defaults to --transport desktop).")
+    p_start = sub.add_parser("start", help="Create a persistent controller session (defaults to --transport desktop; optional --prompt sends Turn 1 immediately).")
     p_start.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot", "claude", "codex"), help="Target desktop app (cursor, vscode/copilot) or CLI target.")
     p_start.add_argument("--transport", default="desktop", choices=("desktop", "cli"), help="Transport mode (default: desktop).")
     p_start.add_argument("--window", help="Desktop window title substring or 0-based index.")
     p_start.add_argument("--new-chat", action="store_true", help="Desktop: click New Chat / New Session before attaching.")
     p_start.add_argument("--workspace-name", help="Desktop (Cursor): workspace name for 'New Agent in <workspace>' when used with --new-chat.")
-    p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app after focus-fallback send.")
+    p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app/window state after focus-fallback send.")
     p_start.add_argument("--no-focus-fallback", action="store_true", help="Desktop: fail instead of activating window if pure background AX send does not sync.")
     p_start.add_argument("--allow-self-control", action="store_true", help="Desktop: bypass self-control deadlock guard (use with caution).")
     p_start.add_argument("--workspace", default=".", help="CLI fallback: workspace directory (default: current directory).")
@@ -667,6 +838,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help=f"Session circuit breaker turn cap (default: {DEFAULT_MAX_TURNS}).")
     p_start.add_argument("--max-reply-chars", type=int, default=DEFAULT_MAX_REPLY_CHARS, help=f"Always cap stdout reply at N chars (default: {DEFAULT_MAX_REPLY_CHARS}; 0=unlimited).")
     p_start.add_argument("--ledger", help="Optional JSONL audit ledger path bound to this session.")
+    p_start.add_argument("--prompt", help="Optional Turn 1 prompt (or '-' for stdin) to start & send in a single tool call.")
+    p_start.add_argument("--prompt-file", help="Optional Turn 1 prompt file path.")
+    p_start.add_argument("--verify", help="Optional custom substring verified before submitting Turn 1.")
+    p_start.add_argument("--timeout", type=int, help="Optional Turn 1 timeout in seconds.")
+    p_start.add_argument("--output-file", help="Optional Turn 1 full reply file path.")
+    p_start.add_argument("--reply-only", action="store_true", help="With --prompt, output raw reply text only on exit 0.")
     p_start.set_defaults(func=cmd_start)
 
     p_send = sub.add_parser("send", help="Send one turn to an active session (enforces circuit breakers & bounded output).")
@@ -677,6 +854,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--timeout", type=int, help="Per-turn timeout in seconds (default: 180 desktop / 240 cli; 0=fire without wait on desktop).")
     p_send.add_argument("--max-reply-chars", type=int, help="Override session stdout reply cap for this turn.")
     p_send.add_argument("--output-file", help="Write full untruncated reply to this path (stdout remains bounded).")
+    p_send.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0 (zero JSON wrapper overhead).")
     p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
     p_send.set_defaults(func=cmd_send)
 
@@ -685,9 +863,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--turns", type=int, default=6, help="Trailing turns to include (default: 6).")
     p_read.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
     p_read.add_argument("--output-file", help="Write full latestReply to file.")
+    p_read.add_argument("--reply-only", action="store_true", help="Output only the latest assistant reply text.")
     p_read.set_defaults(func=cmd_read)
 
-    p_status = sub.add_parser("status", help="Inspect live status, busy state, turn counter, and pending actions.")
+    p_status = sub.add_parser("status", help="Inspect live status, window state, busy state, turn counter, and pending actions.")
     p_status.add_argument("--session", required=True, help="Session handle.")
     p_status.set_defaults(func=cmd_status)
 
@@ -713,6 +892,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc = sub.add_parser("gc", help="Garbage-collect stopped and expired sessions from cache.")
     p_gc.add_argument("--max-age-hours", type=int, default=24, help="Expire sessions idle longer than N hours (default: 24).")
     p_gc.set_defaults(func=cmd_gc)
+
+    p_mat = sub.add_parser("verify-matrix", help="Run encapsulated 4-scenario desktop window verification (top, behind, minimized, occluded) and restore original geometry.")
+    p_mat.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot"), help="Desktop app under test.")
+    p_mat.add_argument("--window", help="Target window title substring or index.")
+    p_mat.add_argument("--other-app", choices=("cursor", "vscode", "copilot"), help="Coverer desktop app for behind/occluded scenarios (defaults to the other IDE).")
+    p_mat.add_argument("--other-window", help="Coverer window title substring or index.")
+    p_mat.add_argument("--scenarios", help="Comma-separated subset of: top,behind,minimized,occluded (default: all four).")
+    p_mat.add_argument("--no-new-chat", action="store_true", help="Keep current chat instead of clicking New Chat before matrix.")
+    p_mat.add_argument("--timeout", type=int, default=90, help="Per-scenario wait timeout in seconds (default: 90).")
+    p_mat.set_defaults(func=cmd_verify_matrix)
 
     p_test = sub.add_parser("self-test", help="Run deterministic offline unit checks (add --live to probe macOS desktop apps).")
     p_test.add_argument("--live", action="store_true", help="Also run live read-only desktop discovery on macOS.")

@@ -132,8 +132,12 @@ def invoke_driver(driver_args: list[str], *, timeout: int = 45) -> tuple[int, di
     if err or bin_path is None:
         return EXIT_ERROR, {"ok": False, "error": err or "Desktop driver unavailable"}
 
+    args = list(driver_args)
+    if "--compact" not in args:
+        args.append("--compact")
+
     proc = subprocess.run(
-        [str(bin_path)] + driver_args,
+        [str(bin_path)] + args,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -245,3 +249,27 @@ def desktop_cancel(*, target: str, window: str | None = None) -> tuple[int, dict
     if window:
         args += ["--window", window]
     return invoke_driver(args, timeout=20)
+
+
+def desktop_window_op(
+    *,
+    target: str,
+    op: str,
+    window: str | None = None,
+    frame: tuple[int, int, int, int] | None = None,
+    other_app: str | None = None,
+    other_window: str | None = None,
+    mode: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    args = ["window-op", "--app", normalize_desktop_target(target), "--op", op]
+    if window:
+        args += ["--window", window]
+    if frame is not None:
+        args += ["--frame", f"{frame[0]},{frame[1]},{frame[2]},{frame[3]}"]
+    if other_app:
+        args += ["--other-app", normalize_desktop_target(other_app)]
+    if other_window:
+        args += ["--other-window", other_window]
+    if mode:
+        args += ["--mode", mode]
+    return invoke_driver(args, timeout=25)

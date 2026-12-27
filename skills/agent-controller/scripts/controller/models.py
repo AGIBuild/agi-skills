@@ -46,11 +46,25 @@ def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def emit_json(payload: dict[str, Any], *, compact: bool = False) -> None:
-    if compact:
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
+def emit_json(payload: dict[str, Any], *, pretty: bool = False, compact: bool | None = None) -> None:
+    use_pretty = pretty if compact is None else (not compact)
+    if use_pretty:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+
+
+def prune_empty(obj: dict[str, Any], *, keep_keys: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Drop empty strings, empty lists, None values, and optional false noise for minimum-token JSON."""
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in keep_keys:
+            out[k] = v
+            continue
+        if v is None or v == "" or v == []:
+            continue
+        out[k] = v
+    return out
 
 
 def emit_error(
@@ -58,7 +72,8 @@ def emit_error(
     *,
     hint: str | None = None,
     code: int = EXIT_ERROR,
-    compact: bool = False,
+    pretty: bool = False,
+    compact: bool | None = None,
     extra: dict[str, Any] | None = None,
 ) -> int:
     print(f"ERROR: {error}", file=sys.stderr)
@@ -69,7 +84,7 @@ def emit_error(
         obj["hint"] = hint
     if extra:
         obj.update(extra)
-    emit_json(obj, compact=compact)
+    emit_json(obj, pretty=pretty, compact=compact)
     return code
 
 
