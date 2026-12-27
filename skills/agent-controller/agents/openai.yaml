@@ -1,0 +1,7 @@
+interface:
+  display_name: "Agent Controller"
+  short_description: "Control Cursor, Copilot, Claude Code, and Codex across multi-turn sessions"
+  default_prompt: "Use $agent-controller to discover available coding agent CLIs on this machine and drive a multi-turn session with the target agent."
+
+policy:
+  allow_implicit_invocation: true
