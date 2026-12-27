@@ -1,923 +1,721 @@
 #!/usr/bin/env python3
-"""Unified non-interactive controller for driving Cursor, GitHub Copilot, Claude Code, and Codex.
+"""Desktop-First unified controller for Cursor Desktop and VS Code (GitHub Copilot) Desktop,
+with an optional hardened Headless CLI fallback (--transport cli).
 
 Design invariants:
-- Zero third-party dependencies (Python 3.11+ stdlib only).
-- Strict stream separation: stdout is always valid JSON; diagnostics go to stderr.
-- Zero interactive blocking: subprocess stdin is always DEVNULL; --no-ask-user / --trust applied.
-- Externalized build artifacts: compiled Swift GUI driver lives in ~/.cache/agent-controller/bin/.
+- Zero third-party dependencies (Python 3.11+ stdlib + native macOS Swift AX engine).
+- Session-centric cohesion: target, window/workspace, permission, circuit breakers,
+  and audit ledger are bound once in `start` and enforced deterministically by the tool.
+- Strict stream separation: stdout is always valid JSON; diagnostics stream to stderr.
+- Bounded context protection: stdout replies are always capped by --max-reply-chars even
+  when --output-file is provided.
+- Exit codes: 0=ok, 1=config/target error, 2=timeout, 3=circuit breaker, 4=waiting for card/action.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime
-import json
 import os
 import platform
-import shutil
-import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
-TARGETS = ("cursor", "copilot", "claude", "codex")
-DEFAULT_TIMEOUT_SEC = 240
-DEFAULT_MAX_REPLY_CHARS = 24000
+# Ensure local sibling package `controller` resolves regardless of caller cwd
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-SWIFT_SOURCE = SCRIPT_DIR / "cursor-ax-driver.swift"
-
-
-def cache_dir() -> Path:
-    override = os.environ.get("AGENT_CONTROLLER_CACHE_DIR")
-    if override:
-        return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
-    return base / "agent-controller"
-
-
-def gui_binary_path() -> Path:
-    return cache_dir() / "bin" / "cursor-ax-driver"
-
-
-def emit_json(payload: dict[str, Any], *, compact: bool = False) -> None:
-    if compact:
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+from controller import cli_fallback, desktop_transport, session_store
+from controller.models import (
+    ALL_CLI_TARGETS,
+    DEFAULT_CLI_TIMEOUT_SEC,
+    DEFAULT_DESKTOP_TIMEOUT_SEC,
+    DEFAULT_MAX_REPLY_CHARS,
+    DEFAULT_MAX_TURNS,
+    EXIT_CIRCUIT_BREAKER,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_WAITING_FOR_ACTION,
+    PERMISSIONS,
+    bound_reply_output,
+    emit_error,
+    emit_json,
+)
 
 
-def emit_error(
-    error: str,
-    *,
-    hint: str | None = None,
-    code: int = 1,
-    compact: bool = False,
-    extra: dict[str, Any] | None = None,
-) -> int:
-    print(f"ERROR: {error}", file=sys.stderr)
-    if hint:
-        print(f"HINT: {hint}", file=sys.stderr)
-    obj: dict[str, Any] = {"ok": False, "error": error}
-    if hint:
-        obj["hint"] = hint
-    if extra:
-        obj.update(extra)
-    emit_json(obj, compact=compact)
-    return code
-
-
-def find_binary(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")):
-        candidate = Path(prefix) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
-def target_binary_name(target: str) -> str:
-    return {
-        "cursor": "cursor-agent",
-        "copilot": "copilot",
-        "claude": "claude",
-        "codex": "codex",
-    }[target]
-
-
-def probe_version(binary: str) -> str | None:
-    try:
-        proc = subprocess.run(
-            [binary, "--version"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        text = (proc.stdout or proc.stderr or "").strip()
-        return text.splitlines()[0].strip() if text else None
-    except Exception:
-        return None
-
-
-def ensure_gui_driver(*, force_rebuild: bool = False) -> tuple[Path | None, str | None]:
-    if platform.system() != "Darwin":
-        return None, "macOS Accessibility GUI driver is only supported on Darwin (macOS)."
-    if not SWIFT_SOURCE.is_file():
-        return None, f"Missing Swift source at {SWIFT_SOURCE}"
-
-    bin_path = gui_binary_path()
-    needs_build = force_rebuild or not bin_path.is_file()
-    if not needs_build:
-        try:
-            needs_build = SWIFT_SOURCE.stat().st_mtime > bin_path.stat().st_mtime
-        except OSError:
-            needs_build = True
-
-    if not needs_build:
-        return bin_path, None
-
-    swiftc = find_binary("swiftc")
-    if not swiftc:
-        return None, "swiftc not found; install Xcode Command Line Tools (xcode-select --install)."
-
-    bin_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = bin_path.with_suffix(".tmp")
-    print(f"Compiling cursor-ax-driver -> {bin_path}", file=sys.stderr)
-    proc = subprocess.run(
-        [swiftc, "-O", str(SWIFT_SOURCE), "-o", str(tmp_out)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if proc.returncode != 0:
-        tmp_out.unlink(missing_ok=True)
-        return None, f"swiftc failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-
-    os.chmod(tmp_out, 0o755)
-    tmp_out.replace(bin_path)
-    return bin_path, None
-
-
-def run_json_objects(raw: str) -> list[dict[str, Any]]:
-    text = raw.strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return [parsed]
-        if isinstance(parsed, list):
-            return [item for item in parsed if isinstance(item, dict)]
-    except json.JSONDecodeError:
-        pass
-
-    objects: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-            if isinstance(item, dict):
-                objects.append(item)
-        except json.JSONDecodeError:
-            continue
-    return objects
-
-
-def parse_cursor_output(raw: str, fallback_session: str | None) -> dict[str, Any]:
-    objs = run_json_objects(raw)
-    result_obj = next((o for o in reversed(objs) if o.get("type") == "result"), None)
-    if result_obj is None and objs:
-        result_obj = objs[-1]
-    if result_obj is None:
-        return {
-            "session_id": fallback_session,
-            "reply": raw.strip(),
-            "is_error": False,
-            "parse_warning": "Expected JSON output from cursor-agent; fell back to raw text.",
-        }
-    return {
-        "session_id": result_obj.get("session_id") or fallback_session,
-        "reply": str(result_obj.get("result") or ""),
-        "is_error": bool(result_obj.get("is_error", False)),
-        "duration_ms": result_obj.get("duration_ms"),
-        "usage": result_obj.get("usage"),
-    }
-
-
-def parse_copilot_output(raw: str, fallback_session: str | None) -> dict[str, Any]:
-    objs = run_json_objects(raw)
-    if not objs:
-        return {
-            "session_id": fallback_session,
-            "reply": raw.strip(),
-            "is_error": False,
-            "parse_warning": "Expected JSONL output from copilot; fell back to raw text.",
-        }
-
-    session_id = fallback_session
-    model = None
-    usage = None
-    exit_code_event = None
-    final_messages: list[str] = []
-    all_messages: list[str] = []
-    deltas: list[str] = []
-
-    for obj in objs:
-        etype = obj.get("type")
-        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-        if etype == "session.start" and data.get("sessionId"):
-            session_id = str(data["sessionId"])
-        elif etype == "result":
-            if obj.get("sessionId"):
-                session_id = str(obj["sessionId"])
-            if obj.get("usage") is not None:
-                usage = obj.get("usage")
-            if obj.get("exitCode") is not None:
-                exit_code_event = obj.get("exitCode")
-        elif etype == "assistant.message":
-            content = data.get("content")
-            if data.get("model"):
-                model = str(data["model"])
-            if isinstance(content, str) and content.strip():
-                all_messages.append(content)
-                if data.get("phase") == "final_answer":
-                    final_messages.append(content)
-        elif etype == "assistant.message_delta":
-            delta = data.get("deltaContent")
-            if isinstance(delta, str):
-                deltas.append(delta)
-
-    if final_messages:
-        reply = final_messages[-1]
-    elif all_messages:
-        reply = all_messages[-1]
-    else:
-        reply = "".join(deltas).strip()
-
-    return {
-        "session_id": session_id,
-        "reply": reply,
-        "model": model,
-        "usage": usage,
-        "is_error": exit_code_event not in (None, 0),
-    }
-
-
-def parse_claude_output(raw: str, fallback_session: str | None) -> dict[str, Any]:
-    objs = run_json_objects(raw)
-    result_obj = next((o for o in reversed(objs) if o.get("type") == "result"), None)
-    if result_obj is None and objs:
-        result_obj = objs[-1]
-    if result_obj is None:
-        return {
-            "session_id": fallback_session,
-            "reply": raw.strip(),
-            "is_error": False,
-            "parse_warning": "Expected JSON output from claude; fell back to raw text.",
-        }
-    return {
-        "session_id": result_obj.get("session_id") or fallback_session,
-        "reply": str(result_obj.get("result") or ""),
-        "is_error": bool(result_obj.get("is_error", False)),
-        "duration_ms": result_obj.get("duration_ms"),
-        "usage": result_obj.get("usage"),
-    }
-
-
-def parse_codex_output(raw: str, fallback_session: str | None) -> dict[str, Any]:
-    objs = run_json_objects(raw)
-    if not objs:
-        return {
-            "session_id": fallback_session,
-            "reply": raw.strip(),
-            "is_error": False,
-            "parse_warning": "Expected JSONL output from codex; fell back to raw text.",
-        }
-
-    session_id = fallback_session
-    messages: list[str] = []
-    usage = None
-    is_error = False
-
-    for obj in objs:
-        etype = obj.get("type")
-        if etype == "thread.started" and obj.get("thread_id"):
-            session_id = str(obj["thread_id"])
-        elif etype == "item.completed":
-            item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
-            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                messages.append(item["text"])
-        elif etype == "turn.completed" and obj.get("usage") is not None:
-            usage = obj.get("usage")
-        elif etype in ("error", "turn.failed"):
-            is_error = True
-
-    return {
-        "session_id": session_id,
-        "reply": messages[-1] if messages else "",
-        "usage": usage,
-        "is_error": is_error,
-    }
-
-
-def build_headless_command(
-    *,
-    target: str,
-    binary: str,
-    workspace: str,
-    prompt: str,
-    session_id: str | None,
-    session_name: str | None,
-    read_only: bool,
-    allow_all: bool,
-    approve_mcps: bool,
-    disable_builtin_mcps: bool,
-    disable_mcp_servers: list[str],
-    deny_tools: list[str],
-    add_dirs: list[str],
-    model: str | None,
-    agent: str | None,
-    mode: str | None,
-) -> tuple[list[str], list[str]]:
-    """Build exact argv for a target CLI and return (argv, warnings)."""
-    warnings: list[str] = []
-
-    if target == "cursor":
-        cmd = [binary, "-p", "--output-format", "json", "--workspace", workspace, "--trust"]
-        if session_id:
-            cmd += ["--resume", session_id]
-        if mode:
-            cmd += ["--mode", mode]
-        elif read_only:
-            cmd += ["--mode", "ask"]
-        if allow_all and not read_only:
-            cmd.append("--force")
-        if approve_mcps:
-            cmd.append("--approve-mcps")
-        if model:
-            cmd += ["--model", model]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
-        if deny_tools:
-            warnings.append("cursor-agent does not support CLI --deny-tool; enforce write guards via hooks or --read-only.")
-        if agent:
-            warnings.append("cursor-agent does not accept --agent; invoke custom agents via prompt instructions.")
-        cmd.append(prompt)
-        return cmd, warnings
-
-    if target == "copilot":
-        cmd = [binary, "-C", workspace, "--output-format", "json", "--no-ask-user"]
-        if session_id:
-            cmd += ["--resume", session_id]
-        elif session_name:
-            cmd += ["-n", session_name]
-        if read_only:
-            cmd += ["--deny-tool", "shell", "--deny-tool", "write"]
-        elif allow_all:
-            cmd.append("--allow-all-tools")
-        if disable_builtin_mcps:
-            cmd.append("--disable-builtin-mcps")
-        for srv in disable_mcp_servers:
-            cmd += ["--disable-mcp-server", srv]
-        for rule in deny_tools:
-            cmd += ["--deny-tool", rule]
-        if model:
-            cmd += ["--model", model]
-        if agent:
-            cmd += ["--agent", agent]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
-        cmd += ["-p", prompt]
-        return cmd, warnings
-
-    if target == "claude":
-        cmd = [binary, "-p", prompt, "--output-format", "json"]
-        if session_id:
-            cmd += ["--resume", session_id]
-        if read_only:
-            cmd += ["--permission-mode", "plan"]
-        elif allow_all:
-            cmd.append("--dangerously-skip-permissions")
-        if model:
-            cmd += ["--model", model]
-        if agent:
-            cmd += ["--agent", agent]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
-        if deny_tools:
-            cmd += ["--disallowedTools", ",".join(deny_tools)]
-        return cmd, warnings
-
-    if target == "codex":
-        if session_id:
-            cmd = [binary, "exec", "resume", session_id, "--json"]
-        else:
-            cmd = [binary, "exec", "--json", "-C", workspace]
-        if read_only:
-            cmd += ["--sandbox", "read-only"]
-        elif allow_all:
-            cmd.append("--full-auto")
-        if model:
-            cmd += ["-m", model]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
-        if deny_tools:
-            warnings.append("codex exec does not accept --deny-tool; use --read-only sandbox or workspace hooks.")
-        cmd.append(prompt)
-        return cmd, warnings
-
-    raise ValueError(f"Unsupported target: {target}")
-
-
-def cmd_discover(args: argparse.Namespace) -> int:
-    targets_info: dict[str, Any] = {}
-    available_headless: list[str] = []
-
-    for target in TARGETS:
-        bin_name = target_binary_name(target)
-        bin_path = find_binary(bin_name)
-        version = probe_version(bin_path) if bin_path else None
-        available = bin_path is not None
-        if available:
-            available_headless.append(target)
-        targets_info[target] = {
-            "available": available,
-            "binary": bin_path,
-            "expected_command": bin_name,
-            "version": version,
-            "recommended_transport": "headless" if available else None,
-        }
-
-    gui_info: dict[str, Any] = {
-        "supported_os": platform.system() == "Darwin",
-        "swift_source": str(SWIFT_SOURCE),
-        "binary_cache_path": str(gui_binary_path()),
-        "compiled": gui_binary_path().is_file(),
-        "swiftc": find_binary("swiftc"),
-        "windows": [],
-    }
-    if platform.system() == "Darwin" and (gui_binary_path().is_file() or args.probe_gui):
-        bin_path, err = ensure_gui_driver()
-        if bin_path:
-            gui_info["compiled"] = True
-            proc = subprocess.run(
-                [str(bin_path), "list-windows"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            objs = run_json_objects(proc.stdout)
-            if objs and objs[-1].get("ok"):
-                gui_info["windows"] = objs[-1].get("windows", [])
-                gui_info["cursor_running"] = True
-            else:
-                gui_info["cursor_running"] = False
-                gui_info["probe_note"] = (proc.stderr or proc.stdout).strip()[:240]
-        elif err:
-            gui_info["compile_error"] = err
-
-    emit_json(
-        {
-            "ok": True,
-            "platform": platform.system(),
-            "available_headless_targets": available_headless,
-            "targets": targets_info,
-            "cursor_gui_fallback": gui_info,
-            "vscode_cli": {
-                "available": find_binary("code") is not None,
-                "binary": find_binary("code"),
-                "note": "code chat is fire-and-forget only; prefer headless copilot CLI for multi-turn control.",
-            },
-        },
-        compact=args.compact,
-    )
-    return 0
-
-
-def load_prompt_text(args: argparse.Namespace) -> tuple[str | None, str | None]:
-    if args.prompt and args.prompt_file:
+def _read_prompt(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    prompt_arg = getattr(args, "prompt", None)
+    file_arg = getattr(args, "prompt_file", None)
+    if prompt_arg is not None and file_arg is not None:
         return None, "Provide either --prompt or --prompt-file, not both."
-    if args.prompt_file:
-        p = Path(args.prompt_file).expanduser()
+    if file_arg is not None:
+        p = Path(file_arg).expanduser()
         if not p.is_file():
             return None, f"Prompt file not found: {p}"
         text = p.read_text(encoding="utf-8").strip()
-        if not text:
-            return None, f"Prompt file is empty: {p}"
-        return text, None
-    if args.prompt:
-        text = args.prompt.strip()
-        if not text:
-            return None, "--prompt must be non-empty."
-        return text, None
-    return None, "Missing prompt. Pass --prompt <text> or --prompt-file <path>."
+        return (text, None) if text else (None, f"Prompt file is empty: {p}")
+    if prompt_arg == "-":
+        text = sys.stdin.read().strip()
+        return (text, None) if text else (None, "Stdin prompt ('--prompt -') was empty.")
+    if prompt_arg is not None:
+        text = prompt_arg.strip()
+        return (text, None) if text else (None, "--prompt must be non-empty.")
+    return None, "Missing prompt. Pass --prompt <text>, --prompt - (stdin), or --prompt-file <path>."
 
 
-def append_ledger(ledger_path: str, entry: dict[str, Any]) -> None:
-    p = Path(ledger_path).expanduser()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-
-
-def cmd_send(args: argparse.Namespace) -> int:
-    prompt, err = load_prompt_text(args)
-    if err or prompt is None:
-        return emit_error(err or "Invalid prompt", hint="Use --prompt '...' or --prompt-file /tmp/prompt.txt", compact=args.compact)
-
-    workspace = str(Path(args.workspace).expanduser().resolve())
-    if not Path(workspace).is_dir():
-        return emit_error(
-            f"Workspace directory does not exist: {workspace}",
-            hint="Pass an existing directory with --workspace <dir>.",
-            compact=args.compact,
+def _require_session(session_id: str, *, compact: bool) -> tuple[dict[str, Any] | None, int]:
+    rec = session_store.load_session(session_id)
+    if rec is None:
+        code = emit_error(
+            f"Unknown session '{session_id}'.",
+            hint="Run 'python3 scripts/agent_controller.py list' or create a new session with 'start'.",
+            compact=compact,
         )
-
-    if args.read_only and args.allow_all:
-        return emit_error(
-            "Conflicting flags: --read-only and --allow-all cannot be combined.",
-            hint="Use --read-only for analysis/Q&A, or --allow-all when write/tool execution is intentionally authorized.",
-            compact=args.compact,
+        return None, code
+    if rec.get("status") == "stopped":
+        code = emit_error(
+            f"Session '{session_id}' is stopped.",
+            hint="Start a new session with 'python3 scripts/agent_controller.py start ...'.",
+            compact=compact,
         )
+        return None, code
+    return rec, EXIT_OK
 
-    bin_name = target_binary_name(args.target)
-    binary = find_binary(bin_name)
-    if not binary and not args.dry_run:
-        return emit_error(
-            f"Target CLI '{bin_name}' not found on PATH.",
-            hint="Run 'python3 scripts/agent_controller.py discover' to see available targets on this machine.",
-            compact=args.compact,
-            extra={"target": args.target, "expected_command": bin_name},
-        )
-    binary = binary or bin_name
 
-    session_id = args.session
-    created_session = False
-
-    if args.target == "cursor" and not session_id and not args.dry_run:
-        create_proc = subprocess.run(
-            [binary, "create-chat"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        candidate_id = (create_proc.stdout or "").strip().splitlines()
-        if create_proc.returncode == 0 and candidate_id:
-            session_id = candidate_id[-1].strip()
-            created_session = True
+def cmd_discover(args: argparse.Namespace) -> int:
+    desktop_info: dict[str, Any] = {
+        "supported_os": platform.system() == "Darwin",
+        "apps": [],
+    }
+    if platform.system() == "Darwin":
+        rc, res = desktop_transport.desktop_discover(target=args.target)
+        if rc == 0 and res.get("ok"):
+            desktop_info["apps"] = res.get("apps", [])
+            desktop_info["driver_binary"] = str(desktop_transport.driver_binary_path())
         else:
-            print(
-                f"WARN: cursor-agent create-chat returned exit {create_proc.returncode}; continuing without pre-created chatId.",
-                file=sys.stderr,
+            desktop_info["error"] = res.get("error")
+            if res.get("hint"):
+                desktop_info["hint"] = res["hint"]
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "platform": platform.system(),
+        "default_transport": "desktop" if platform.system() == "Darwin" else "cli",
+        "detected_caller_host": desktop_transport.detect_caller_desktop_host(),
+        "desktop": desktop_info,
+        "cli_fallback": cli_fallback.discover_cli_targets(),
+    }
+    emit_json(payload, compact=args.compact)
+    return EXIT_OK
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    transport = args.transport
+    if transport == "desktop":
+        try:
+            desktop_target = desktop_transport.normalize_desktop_target(args.target)
+        except ValueError as exc:
+            return emit_error(str(exc), compact=args.compact)
+
+        caller_host = desktop_transport.detect_caller_desktop_host()
+        if caller_host == desktop_target and not args.allow_self_control:
+            return emit_error(
+                f"Self-control guard blocked targeting '{desktop_target}' from inside '{caller_host}'.",
+                hint=(
+                    "Control the OTHER desktop IDE (e.g. VS Code -> cursor, or Cursor -> vscode), "
+                    "pass --allow-self-control to override intentionally, or use --transport cli."
+                ),
+                compact=args.compact,
+                extra={"caller_host": caller_host, "target": desktop_target},
             )
 
-    argv, warnings = build_headless_command(
-        target=args.target,
-        binary=binary,
-        workspace=workspace,
-        prompt=prompt,
-        session_id=session_id,
-        session_name=args.session_name,
-        read_only=args.read_only,
-        allow_all=args.allow_all,
-        approve_mcps=args.approve_mcps,
-        disable_builtin_mcps=args.disable_builtin_mcps,
-        disable_mcp_servers=args.disable_mcp_server or [],
-        deny_tools=args.deny_tool or [],
-        add_dirs=args.add_dir or [],
-        model=args.model,
-        agent=args.agent,
-        mode=args.mode,
-    )
-    for w in warnings:
-        print(f"WARN: {w}", file=sys.stderr)
+        if args.new_chat:
+            rc, snap = desktop_transport.desktop_new_chat(
+                target=desktop_target,
+                window=args.window,
+                workspace_name=args.workspace_name,
+                restore_focus=not args.no_restore_focus,
+            )
+        else:
+            rc, snap = desktop_transport.desktop_status(target=desktop_target, window=args.window)
 
-    if args.dry_run:
+        if rc != 0 or not snap.get("ok"):
+            return emit_error(
+                str(snap.get("error") or f"Failed to attach to {desktop_target} desktop window."),
+                hint=snap.get("hint"),
+                code=rc if rc != 0 else EXIT_ERROR,
+                compact=args.compact,
+            )
+
+        if not snap.get("hasChatPanel") or not snap.get("hasPrompt"):
+            return emit_error(
+                f"Desktop window '{snap.get('window')}' does not expose an active Chat prompt.",
+                hint=f"Open the Chat/Agent sidebar in {snap.get('appName') or desktop_target} and retry.",
+                compact=args.compact,
+                extra={"window": snap.get("window"), "hasChatPanel": snap.get("hasChatPanel"), "hasPrompt": snap.get("hasPrompt")},
+            )
+
+        rec = session_store.create_session(
+            {
+                "transport": "desktop",
+                "target": desktop_target,
+                "window": args.window or snap.get("window"),
+                "window_index": snap.get("windowIndex"),
+                "chat_title": snap.get("chatTitle", ""),
+                "max_turns": args.max_turns,
+                "max_reply_chars": args.max_reply_chars,
+                "restore_focus": not args.no_restore_focus,
+                "allow_focus_fallback": not args.no_focus_fallback,
+                "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+            }
+        )
         emit_json(
             {
                 "ok": True,
-                "dry_run": True,
-                "target": args.target,
-                "transport": "headless",
-                "workspace": workspace,
-                "session_id": session_id,
-                "argv": argv,
-                "warnings": warnings,
+                "session": rec["session"],
+                "transport": "desktop",
+                "target": desktop_target,
+                "window": snap.get("window"),
+                "chatTitle": snap.get("chatTitle", ""),
+                "mode": snap.get("mode", ""),
+                "model": snap.get("model", ""),
+                "busy": snap.get("busy", False),
+                "max_turns": rec["max_turns"],
+                "pendingActions": snap.get("pendingActions", []),
             },
             compact=args.compact,
         )
-        return 0
+        return EXIT_OK
 
-    started = time.monotonic()
-    cwd = workspace if args.target == "claude" else None
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        partial = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+    # Optional CLI fallback session
+    cli_target = args.target.lower()
+    if cli_target == "vscode":
+        cli_target = "copilot"
+    if cli_target not in ALL_CLI_TARGETS:
         return emit_error(
-            f"Target '{args.target}' timed out after {args.timeout}s",
-            hint="Increase --timeout (e.g. 240-360), disable unused MCPs (--disable-builtin-mcps for copilot), or inspect target auth.",
-            code=2,
+            f"Unsupported CLI target '{args.target}'.",
+            hint=f"Choose from: {', '.join(ALL_CLI_TARGETS)}.",
             compact=args.compact,
-            extra={
-                "target": args.target,
-                "transport": "headless",
-                "session_id": session_id,
-                "duration_ms": elapsed_ms,
-                "partial_stdout_tail": partial[-1000:],
-            },
+        )
+    workspace = str(Path(args.workspace).expanduser().resolve())
+    if not Path(workspace).is_dir():
+        return emit_error(f"Workspace directory does not exist: {workspace}", compact=args.compact)
+
+    if cli_target == "copilot":
+        for rule in args.deny_tool or []:
+            ok_rule, err = cli_fallback.validate_copilot_deny_rule(rule)
+            if not ok_rule:
+                return emit_error(err or f"Invalid rule: {rule}", compact=args.compact)
+
+    bname = cli_fallback.target_binary_name(cli_target)
+    if not cli_fallback.find_binary(bname):
+        return emit_error(
+            f"Target CLI '{bname}' not found on PATH.",
+            hint="Use --transport desktop (default on macOS) or install the target CLI.",
+            compact=args.compact,
         )
 
-    elapsed_ms = int((time.monotonic() - started) * 1000)
-    if proc.stderr.strip():
-        print(proc.stderr.strip(), file=sys.stderr)
+    rec = session_store.create_session(
+        {
+            "transport": "cli",
+            "target": cli_target,
+            "workspace": workspace,
+            "target_session_id": None,
+            "permission": args.permission,
+            "mcp_profile": args.mcp_profile,
+            "deny_tools": list(args.deny_tool or []),
+            "add_dirs": list(args.add_dir or []),
+            "model": args.model,
+            "agent": args.agent,
+            "max_turns": args.max_turns,
+            "max_reply_chars": args.max_reply_chars,
+            "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+        }
+    )
+    emit_json(
+        {
+            "ok": True,
+            "session": rec["session"],
+            "transport": "cli",
+            "target": cli_target,
+            "workspace": workspace,
+            "permission": rec["permission"],
+            "mcp_profile": rec["mcp_profile"],
+            "max_turns": rec["max_turns"],
+        },
+        compact=args.compact,
+    )
+    return EXIT_OK
 
-    parser = {
-        "cursor": parse_cursor_output,
-        "copilot": parse_copilot_output,
-        "claude": parse_claude_output,
-        "codex": parse_codex_output,
-    }[args.target]
-    parsed = parser(proc.stdout, session_id)
 
-    reply = str(parsed.get("reply") or "")
-    truncated = False
-    saved_reply_path = None
-    if args.output_file:
-        out_path = Path(args.output_file).expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(reply, encoding="utf-8")
-        saved_reply_path = str(out_path)
-    elif args.max_reply_chars > 0 and len(reply) > args.max_reply_chars:
-        truncated = True
-        overflow_dir = cache_dir() / "replies"
-        overflow_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        out_path = overflow_dir / f"{args.target}-{stamp}.txt"
-        out_path.write_text(reply, encoding="utf-8")
-        saved_reply_path = str(out_path)
-        reply = reply[: args.max_reply_chars] + f"\n... [TRUNCATED; full reply saved to {saved_reply_path}]"
+def cmd_send(args: argparse.Namespace) -> int:
+    rec, err_code = _require_session(args.session, compact=args.compact)
+    if rec is None:
+        return err_code
 
-    ok = proc.returncode == 0 and not parsed.get("is_error", False)
-    result: dict[str, Any] = {
-        "ok": ok,
-        "target": args.target,
-        "transport": "headless",
-        "workspace": workspace,
-        "session_id": parsed.get("session_id"),
-        "created_session": created_session,
-        "reply": reply,
-        "truncated": truncated,
-        "duration_ms": parsed.get("duration_ms") or elapsed_ms,
-        "exit_code": proc.returncode,
-    }
-    if parsed.get("model"):
-        result["model"] = parsed["model"]
-    if parsed.get("usage") is not None:
-        result["usage"] = parsed["usage"]
-    if saved_reply_path:
-        result["reply_file"] = saved_reply_path
-    if warnings:
-        result["warnings"] = warnings
-    if parsed.get("parse_warning"):
-        result["parse_warning"] = parsed["parse_warning"]
-    if not ok:
-        result["stderr_tail"] = proc.stderr.strip()[-1000:]
+    prompt, perr = _read_prompt(args)
+    if perr or prompt is None:
+        return emit_error(perr or "Invalid prompt", compact=args.compact)
 
-    if args.ledger:
-        append_ledger(
-            args.ledger,
+    turns_done = int(rec.get("turns_completed") or 0)
+    max_turns = int(rec.get("max_turns") or DEFAULT_MAX_TURNS)
+    if max_turns > 0 and turns_done >= max_turns:
+        return emit_error(
+            f"Circuit breaker tripped: session '{rec['session']}' reached max_turns ({turns_done}/{max_turns}).",
+            hint="Inspect progress, stop this session, or start a fresh session with a higher --max-turns if intended.",
+            code=EXIT_CIRCUIT_BREAKER,
+            compact=args.compact,
+            extra={"circuit_breaker": "max_turns_exceeded", "turns_completed": turns_done, "max_turns": max_turns},
+        )
+
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    transport = rec["transport"]
+
+    if transport == "desktop":
+        wait_sec = args.timeout if args.timeout is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+        rc, res = desktop_transport.desktop_send(
+            target=rec["target"],
+            prompt=prompt,
+            window=rec.get("window"),
+            verify=args.verify,
+            wait_sec=wait_sec,
+            restore_focus=bool(rec.get("restore_focus", True)),
+            allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
+        )
+        raw_reply = str(res.get("latestReply") or "")
+        bounded, truncated, reply_file = bound_reply_output(
+            raw_reply,
+            tag=f"desktop-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=args.output_file,
+        )
+
+        next_turn = turns_done + 1 if res.get("sent") else turns_done
+        rec["turns_completed"] = next_turn
+        if res.get("chatTitle"):
+            rec["chat_title"] = res["chatTitle"]
+        session_store.save_session(rec)
+
+        session_store.append_ledger(
+            rec.get("ledger"),
             {
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "target": args.target,
-                "transport": "headless",
-                "session_id": result["session_id"],
-                "ok": ok,
-                "duration_ms": result["duration_ms"],
+                "session": rec["session"],
+                "transport": "desktop",
+                "target": rec["target"],
+                "turn": next_turn,
+                "ok": bool(res.get("ok")),
+                "exit_code": rc,
+                "waiting_for_action": bool(res.get("waitingForAction", False)),
+                "send_method": res.get("sendMethod"),
                 "prompt_preview": prompt[:200],
-                "reply_preview": reply[:300],
+                "reply_preview": bounded[:300],
             },
         )
 
-    emit_json(result, compact=args.compact)
-    return 0 if ok else (proc.returncode if proc.returncode != 0 else 1)
+        out: dict[str, Any] = {
+            "ok": bool(res.get("ok")),
+            "session": rec["session"],
+            "transport": "desktop",
+            "target": rec["target"],
+            "window": res.get("window") or rec.get("window"),
+            "chatTitle": res.get("chatTitle") or rec.get("chat_title", ""),
+            "turn": next_turn,
+            "max_turns": max_turns,
+            "send_method": res.get("sendMethod"),
+            "completed": bool(res.get("completed", False)),
+            "waiting_for_action": bool(res.get("waitingForAction", False)),
+            "reply": bounded,
+            "truncated": truncated,
+            "pendingActions": res.get("pendingActions", []),
+            "exit_code": rc,
+        }
+        if reply_file:
+            out["reply_file"] = reply_file
+        if res.get("error"):
+            out["error"] = res["error"]
+        if res.get("hint"):
+            out["hint"] = res["hint"]
+        emit_json(out, compact=args.compact)
+        return rc
+
+    # CLI fallback send
+    timeout_sec = args.timeout if args.timeout is not None else DEFAULT_CLI_TIMEOUT_SEC
+    is_new = rec.get("target_session_id") is None
+    rc, res = cli_fallback.cli_send_turn(
+        target=rec["target"],
+        workspace=rec["workspace"],
+        prompt=prompt,
+        target_session_id=rec.get("target_session_id"),
+        is_new_session=is_new,
+        permission=rec.get("permission", "read-only"),
+        mcp_profile=rec.get("mcp_profile", "none"),
+        deny_tools=rec.get("deny_tools", []),
+        add_dirs=rec.get("add_dirs", []),
+        model=rec.get("model"),
+        agent=rec.get("agent"),
+        timeout=timeout_sec,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        res["session"] = rec["session"]
+        emit_json(res, compact=args.compact)
+        return rc
+
+    if res.get("target_session_id"):
+        rec["target_session_id"] = res["target_session_id"]
+    next_turn = turns_done + 1
+    rec["turns_completed"] = next_turn
+    session_store.save_session(rec)
+
+    raw_reply = str(res.get("reply") or res.get("partial_reply") or "")
+    bounded, truncated, reply_file = bound_reply_output(
+        raw_reply,
+        tag=f"cli-{rec['target']}",
+        max_reply_chars=max_chars,
+        output_file=args.output_file,
+    )
+    session_store.append_ledger(
+        rec.get("ledger"),
+        {
+            "session": rec["session"],
+            "transport": "cli",
+            "target": rec["target"],
+            "target_session_id": rec.get("target_session_id"),
+            "turn": next_turn,
+            "ok": bool(res.get("ok")),
+            "exit_code": rc,
+            "duration_ms": res.get("duration_ms"),
+            "prompt_preview": prompt[:200],
+            "reply_preview": bounded[:300],
+        },
+    )
+
+    out = dict(res)
+    out["session"] = rec["session"]
+    out["turn"] = next_turn
+    out["max_turns"] = max_turns
+    out["reply"] = bounded
+    out["truncated"] = truncated
+    if reply_file:
+        out["reply_file"] = reply_file
+    emit_json(out, compact=args.compact)
+    return rc
 
 
-def cmd_gui(args: argparse.Namespace) -> int:
-    bin_path, err = ensure_gui_driver(force_rebuild=args.action == "compile")
-    if err or bin_path is None:
-        return emit_error(err or "GUI driver unavailable", compact=args.compact)
+def cmd_read(args: argparse.Namespace) -> int:
+    rec, err_code = _require_session(args.session, compact=args.compact)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("read is only applicable to desktop sessions.", hint="CLI sessions return replies inline from 'send'.", compact=args.compact)
 
-    if args.action == "compile":
-        emit_json({"ok": True, "binary": str(bin_path), "source": str(SWIFT_SOURCE)}, compact=args.compact)
-        return 0
-
-    driver_args: list[str] = [str(bin_path), args.action]
-    if args.window and args.action in ("status", "read", "send"):
-        driver_args += ["--window", args.window]
-
-    tmp_prompt_file: str | None = None
-    if args.action == "read":
-        driver_args += ["--tail", str(args.tail), "--format", "json"]
-    elif args.action == "send":
-        prompt, perr = load_prompt_text(args)
-        if perr or prompt is None:
-            return emit_error(perr or "Missing prompt", hint="Pass --prompt or --prompt-file for gui send.", compact=args.compact)
-        fd, tmp_prompt_file = tempfile.mkstemp(prefix="agent_controller_gui_", suffix=".txt")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
-        driver_args += ["--file", tmp_prompt_file, "--wait", str(args.wait)]
-        if args.verify:
-            driver_args += ["--verify", args.verify]
-
-    try:
-        proc = subprocess.run(
-            driver_args,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=max(args.wait + 30, 60) if args.action == "send" else 30,
-            check=False,
+    rc, res = desktop_transport.desktop_read(target=rec["target"], window=rec.get("window"), turns=args.turns)
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    if rc == 0 and res.get("ok"):
+        bounded, truncated, reply_file = bound_reply_output(
+            str(res.get("latestReply") or ""),
+            tag=f"read-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=args.output_file,
         )
-    finally:
-        if tmp_prompt_file:
-            Path(tmp_prompt_file).unlink(missing_ok=True)
+        res["latestReply"] = bounded
+        res["truncated"] = truncated
+        if reply_file:
+            res["reply_file"] = reply_file
+        # Bound per-turn text in stdout so huge histories never blow caller context
+        per_turn_cap = max(2000, max_chars // max(len(res.get("turns") or [1]), 1))
+        for t in res.get("turns", []):
+            txt = str(t.get("text") or "")
+            if max_chars > 0 and len(txt) > per_turn_cap:
+                t["text"] = txt[:per_turn_cap] + "... [truncated]"
+                t["truncated"] = True
+        res["session"] = rec["session"]
+    emit_json(res, compact=args.compact)
+    return rc
 
-    if proc.stderr.strip():
-        print(proc.stderr.strip(), file=sys.stderr)
 
-    objs = run_json_objects(proc.stdout)
-    if objs:
-        emit_json(objs[-1], compact=args.compact)
-    else:
-        emit_json({"ok": proc.returncode == 0, "raw_output": proc.stdout.strip()}, compact=args.compact)
-    return proc.returncode
+def cmd_status(args: argparse.Namespace) -> int:
+    rec, err_code = _require_session(args.session, compact=args.compact)
+    if rec is None:
+        return err_code
+    if rec["transport"] == "desktop":
+        rc, res = desktop_transport.desktop_status(target=rec["target"], window=rec.get("window"))
+        res["session"] = rec["session"]
+        res["turns_completed"] = rec.get("turns_completed", 0)
+        res["max_turns"] = rec.get("max_turns", DEFAULT_MAX_TURNS)
+        # Keep status lightweight
+        if isinstance(res.get("latestReply"), str) and len(res["latestReply"]) > 800:
+            res["latestReply"] = res["latestReply"][:800] + "..."
+        res.pop("turns", None)
+        emit_json(res, compact=args.compact)
+        return rc
+    emit_json({"ok": True, **rec}, compact=args.compact)
+    return EXIT_OK
+
+
+def cmd_click(args: argparse.Namespace) -> int:
+    rec, err_code = _require_session(args.session, compact=args.compact)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("click is only supported for desktop sessions.", compact=args.compact)
+    if not args.action_id and not args.label:
+        return emit_error("click requires --action-id <id> or --label <substring>.", compact=args.compact)
+
+    rc, res = desktop_transport.desktop_click(
+        target=rec["target"],
+        window=rec.get("window"),
+        action_id=args.action_id,
+        label=args.label,
+        wait_sec=args.wait,
+        restore_focus=bool(rec.get("restore_focus", True)),
+    )
+    if "latestReply" in res:
+        max_chars = int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+        bounded, truncated, reply_file = bound_reply_output(
+            str(res.get("latestReply") or ""),
+            tag=f"click-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=None,
+        )
+        res["latestReply"] = bounded
+        res["truncated"] = truncated
+        if reply_file:
+            res["reply_file"] = reply_file
+    res["session"] = rec["session"]
+    emit_json(res, compact=args.compact)
+    return rc
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    rec, err_code = _require_session(args.session, compact=args.compact)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("cancel is only supported for active desktop sessions.", compact=args.compact)
+    rc, res = desktop_transport.desktop_cancel(target=rec["target"], window=rec.get("window"))
+    res["session"] = rec["session"]
+    emit_json(res, compact=args.compact)
+    return rc
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    rec = session_store.load_session(args.session)
+    if rec is None:
+        return emit_error(f"Unknown session '{args.session}'.", compact=args.compact)
+    rec["status"] = "stopped"
+    session_store.save_session(rec)
+    emit_json(
+        {
+            "ok": True,
+            "session": rec["session"],
+            "status": "stopped",
+            "turns_completed": rec.get("turns_completed", 0),
+        },
+        compact=args.compact,
+    )
+    return EXIT_OK
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    items = session_store.list_sessions(include_stopped=args.all)
+    emit_json({"ok": True, "count": len(items), "sessions": items}, compact=args.compact)
+    return EXIT_OK
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    res = session_store.gc_sessions(max_age_hours=args.max_age_hours)
+    emit_json(res, compact=args.compact)
+    return EXIT_OK
 
 
 def cmd_self_test(args: argparse.Namespace) -> int:
-    results: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
 
-    def check(name: str, condition: bool, detail: str = "") -> None:
-        results.append({"name": name, "passed": bool(condition), "detail": detail})
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "passed": bool(ok), "detail": detail})
 
-    # 1. Cursor JSON parser
-    c_raw = json.dumps({"type": "result", "is_error": False, "result": "CURSOR_OK", "session_id": "cid-1", "duration_ms": 123})
-    c_parsed = parse_cursor_output(c_raw, None)
-    check("parse_cursor_output", c_parsed["session_id"] == "cid-1" and c_parsed["reply"] == "CURSOR_OK" and not c_parsed["is_error"])
+    # 1. Swift engine presence
+    check("desktop_swift_source_present", desktop_transport.swift_source_path().is_file(), str(desktop_transport.swift_source_path()))
 
-    # 2. Copilot JSONL parser (matches verified v1.0.129 schema)
-    cop_raw = "\n".join(
-        [
-            json.dumps({"type": "session.start", "data": {"sessionId": "uuid-cop-1"}}),
-            json.dumps({"type": "assistant.message", "data": {"content": "thinking...", "phase": "commentary", "model": "m1"}}),
-            json.dumps({"type": "assistant.message", "data": {"content": "FINAL_OK", "phase": "final_answer", "model": "m1"}}),
-            json.dumps({"type": "result", "sessionId": "uuid-cop-1", "exitCode": 0, "usage": {"premiumRequests": 1}}),
-        ]
-    )
-    cop_parsed = parse_copilot_output(cop_raw, None)
+    # 2. Desktop target alias normalization
     check(
-        "parse_copilot_output",
-        cop_parsed["session_id"] == "uuid-cop-1" and cop_parsed["reply"] == "FINAL_OK" and cop_parsed["model"] == "m1" and not cop_parsed["is_error"],
+        "desktop_target_aliases",
+        desktop_transport.normalize_desktop_target("copilot") == "vscode"
+        and desktop_transport.normalize_desktop_target("grok") == "cursor",
     )
 
-    # 3. Claude JSON parser
-    cl_raw = json.dumps({"type": "result", "is_error": False, "result": "CLAUDE_OK", "session_id": "cl-1"})
-    cl_parsed = parse_claude_output(cl_raw, None)
-    check("parse_claude_output", cl_parsed["session_id"] == "cl-1" and cl_parsed["reply"] == "CLAUDE_OK")
+    # 3. Copilot deny rule validation (rejects broken mcp: prefix, accepts valid server(tool))
+    bad_ok, _ = cli_fallback.validate_copilot_deny_rule("mcp:confluence*")
+    good_ok, _ = cli_fallback.validate_copilot_deny_rule("runlayer-plugin(execute_tool)")
+    shell_ok, _ = cli_fallback.validate_copilot_deny_rule("shell(git push)")
+    check("copilot_deny_rule_validation", (not bad_ok) and good_ok and shell_ok)
 
-    # 4. Codex JSONL parser
-    cx_raw = "\n".join(
-        [
-            json.dumps({"type": "thread.started", "thread_id": "th-99"}),
-            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "CODEX_OK"}}),
-            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10}}),
-        ]
-    )
-    cx_parsed = parse_codex_output(cx_raw, None)
-    check("parse_codex_output", cx_parsed["session_id"] == "th-99" and cx_parsed["reply"] == "CODEX_OK")
-
-    # 5. Command builders & read-only invariants
-    argv_cop, warns_cop = build_headless_command(
-        target="copilot",
-        binary="/opt/homebrew/bin/copilot",
-        workspace="/tmp",
-        prompt="hello",
-        session_id="uuid-1",
-        session_name=None,
-        read_only=True,
-        allow_all=False,
-        approve_mcps=False,
-        disable_builtin_mcps=True,
-        disable_mcp_servers=["runlayer-plugin"],
-        deny_tools=["mcp:confluence*"],
-        add_dirs=[],
-        model=None,
-        agent=None,
-        mode=None,
-    )
-    check(
-        "build_copilot_readonly_argv",
-        "--no-ask-user" in argv_cop
-        and "--resume" in argv_cop
-        and "uuid-1" in argv_cop
-        and "--disable-builtin-mcps" in argv_cop
-        and "--disable-mcp-server" in argv_cop
-        and "runlayer-plugin" in argv_cop
-        and argv_cop.count("--deny-tool") == 3
-        and not warns_cop,
-    )
-
-    argv_cur, warns_cur = build_headless_command(
+    # 4. CLI default read-only + Cursor '--' dash guard + Copilot '--session-id' pre-assignment
+    cur_argv, _, _ = cli_fallback.build_cli_command(
         target="cursor",
         binary="cursor-agent",
         workspace="/tmp",
-        prompt="hello",
-        session_id="chat-1",
-        session_name=None,
-        read_only=True,
-        allow_all=False,
-        approve_mcps=True,
-        disable_builtin_mcps=False,
-        disable_mcp_servers=[],
+        prompt="- list item",
+        target_session_id=None,
+        is_new_session=True,
+        permission="read-only",
+        mcp_profile="none",
         deny_tools=[],
-        add_dirs=["/extra"],
-        model="gpt-5",
+        add_dirs=[],
+        model=None,
         agent=None,
-        mode=None,
     )
     check(
-        "build_cursor_readonly_argv",
-        "--trust" in argv_cur
-        and "--mode" in argv_cur
-        and "ask" in argv_cur
-        and "--approve-mcps" in argv_cur
-        and "--resume" in argv_cur
-        and "chat-1" in argv_cur
-        and not warns_cur,
+        "cursor_cli_readonly_and_dash_guard",
+        "--mode" in cur_argv and "ask" in cur_argv and cur_argv[-2:] == ["--", "- list item"],
     )
 
-    # 6. Swift source presence
-    check("swift_source_present", SWIFT_SOURCE.is_file(), str(SWIFT_SOURCE))
+    cop_argv, _, cop_sid = cli_fallback.build_cli_command(
+        target="copilot",
+        binary="copilot",
+        workspace="/tmp",
+        prompt="hi",
+        target_session_id=None,
+        is_new_session=True,
+        permission="read-only",
+        mcp_profile="none",
+        deny_tools=["runlayer-plugin(execute_tool)"],
+        add_dirs=[],
+        model=None,
+        agent=None,
+    )
+    check(
+        "copilot_cli_readonly_and_preassigned_sid",
+        bool(cop_sid)
+        and "--session-id" in cop_argv
+        and "--no-ask-user" in cop_argv
+        and "--disable-builtin-mcps" in cop_argv
+        and cop_argv.count("--deny-tool") == 3,
+    )
 
-    passed = sum(1 for r in results if r["passed"])
-    ok = passed == len(results)
-    emit_json({"ok": ok, "passed": passed, "total": len(results), "checks": results}, compact=args.compact)
-    return 0 if ok else 1
+    # 5. Output bounding ALWAYS caps stdout even when --output-file is specified
+    with tempfile.TemporaryDirectory(prefix="ac_test_") as td:
+        out_f = str(Path(td) / "full.txt")
+        bounded, trunc, rfile = bound_reply_output("A" * 500, tag="test", max_reply_chars=100, output_file=out_f)
+        check(
+            "output_file_still_bounds_stdout",
+            trunc and len(bounded) < 260 and rfile == out_f and len(Path(out_f).read_text(encoding="utf-8")) == 500,
+        )
+
+    # 6. Session store lifecycle + circuit breaker check
+    old_cache = os.environ.get("AGENT_CONTROLLER_CACHE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_sess_") as td:
+        os.environ["AGENT_CONTROLLER_CACHE_DIR"] = td
+        try:
+            s = session_store.create_session({"transport": "desktop", "target": "cursor", "max_turns": 2})
+            loaded = session_store.load_session(s["session"])
+            check("session_store_roundtrip", loaded is not None and loaded["max_turns"] == 2)
+        finally:
+            if old_cache is None:
+                os.environ.pop("AGENT_CONTROLLER_CACHE_DIR", None)
+            else:
+                os.environ["AGENT_CONTROLLER_CACHE_DIR"] = old_cache
+
+    # 7. Optional live macOS desktop engine check
+    if args.live and platform.system() == "Darwin":
+        rc, res = desktop_transport.desktop_discover()
+        apps = res.get("apps", []) if isinstance(res, dict) else []
+        running = [a["app"] for a in apps if a.get("running")]
+        check("live_desktop_discover", rc == 0 and bool(res.get("ok")), f"running={running}")
+
+    passed = sum(1 for c in checks if c["passed"])
+    ok = passed == len(checks)
+    emit_json({"ok": ok, "passed": passed, "total": len(checks), "checks": checks}, compact=args.compact)
+    return EXIT_OK if ok else EXIT_ERROR
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent_controller.py",
-        description="Unified non-interactive controller for driving Cursor, GitHub Copilot, Claude Code, and Codex.",
-        epilog="Exit codes: 0=success, 1=usage/config/target error, 2=timeout.",
+        description="Desktop-First unified controller for Cursor Desktop & VS Code Copilot Desktop (with optional hardened CLI fallback).",
+        epilog=(
+            "Exit codes: 0=ok, 1=config/target error, 2=timeout, "
+            "3=circuit breaker (max_turns), 4=waiting for interactive approval/question card."
+        ),
     )
     p.add_argument("--compact", action="store_true", help="Emit single-line JSON on stdout.")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_disc = sub.add_parser("discover", help="Detect installed coding-agent CLIs and optional macOS Cursor GUI windows.")
-    p_disc.add_argument("--probe-gui", action="store_true", help="Compile/run cursor-ax-driver to inspect open Cursor windows on macOS.")
+    p_disc = sub.add_parser("discover", help="Inspect running Cursor / VS Code Desktop windows and available CLI fallbacks.")
+    p_disc.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Filter desktop discovery to one app.")
     p_disc.set_defaults(func=cmd_discover)
 
-    p_send = sub.add_parser("send", help="Send a single non-interactive turn to a target agent CLI and return normalized JSON.")
-    p_send.add_argument("--target", required=True, choices=TARGETS, help="Target coding agent CLI.")
-    p_send.add_argument("--workspace", default=".", help="Target workspace directory (default: current directory).")
-    p_send.add_argument("--prompt", help="Prompt text to send (mutually exclusive with --prompt-file).")
+    p_start = sub.add_parser("start", help="Create a persistent controller session (defaults to --transport desktop).")
+    p_start.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot", "claude", "codex"), help="Target desktop app (cursor, vscode/copilot) or CLI target.")
+    p_start.add_argument("--transport", default="desktop", choices=("desktop", "cli"), help="Transport mode (default: desktop).")
+    p_start.add_argument("--window", help="Desktop window title substring or 0-based index.")
+    p_start.add_argument("--new-chat", action="store_true", help="Desktop: click New Chat / New Session before attaching.")
+    p_start.add_argument("--workspace-name", help="Desktop (Cursor): workspace name for 'New Agent in <workspace>' when used with --new-chat.")
+    p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app after focus-fallback send.")
+    p_start.add_argument("--no-focus-fallback", action="store_true", help="Desktop: fail instead of activating window if pure background AX send does not sync.")
+    p_start.add_argument("--allow-self-control", action="store_true", help="Desktop: bypass self-control deadlock guard (use with caution).")
+    p_start.add_argument("--workspace", default=".", help="CLI fallback: workspace directory (default: current directory).")
+    p_start.add_argument("--permission", default="read-only", choices=PERMISSIONS, help="CLI fallback permission tier (default: read-only).")
+    p_start.add_argument("--mcp-profile", default="none", choices=("none", "default"), help="CLI fallback MCP loading profile (default: none for fast cold start).")
+    p_start.add_argument("--deny-tool", action="append", default=[], help="CLI fallback tool deny rule (repeatable; Copilot syntax: 'shell', 'write', '<server>(<tool>)').")
+    p_start.add_argument("--add-dir", action="append", default=[], help="CLI fallback additional workspace root (repeatable).")
+    p_start.add_argument("--model", help="CLI fallback model override.")
+    p_start.add_argument("--agent", help="CLI fallback custom agent name.")
+    p_start.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help=f"Session circuit breaker turn cap (default: {DEFAULT_MAX_TURNS}).")
+    p_start.add_argument("--max-reply-chars", type=int, default=DEFAULT_MAX_REPLY_CHARS, help=f"Always cap stdout reply at N chars (default: {DEFAULT_MAX_REPLY_CHARS}; 0=unlimited).")
+    p_start.add_argument("--ledger", help="Optional JSONL audit ledger path bound to this session.")
+    p_start.set_defaults(func=cmd_start)
+
+    p_send = sub.add_parser("send", help="Send one turn to an active session (enforces circuit breakers & bounded output).")
+    p_send.add_argument("--session", required=True, help="Session handle returned by 'start'.")
+    p_send.add_argument("--prompt", help="Prompt text, or '-' to read UTF-8 text from stdin.")
     p_send.add_argument("--prompt-file", help="Path to UTF-8 text file containing the prompt.")
-    p_send.add_argument("--session", help="Existing session_id / chat_id to resume multi-turn context.")
-    p_send.add_argument("--session-name", help="Optional human name for a new Copilot session.")
-    p_send.add_argument("--read-only", action="store_true", help="Restrict target to read-only/Q&A mode (recommended default for probes).")
-    p_send.add_argument("--allow-all", action="store_true", help="Auto-approve target tool executions (mutually exclusive with --read-only).")
-    p_send.add_argument("--approve-mcps", action="store_true", help="Auto-approve MCP servers (Cursor).")
-    p_send.add_argument("--disable-builtin-mcps", action="store_true", help="Disable built-in MCPs for faster cold start (Copilot).")
-    p_send.add_argument("--disable-mcp-server", action="append", default=[], help="Disable a named MCP server for faster cold start (repeatable; Copilot).")
-    p_send.add_argument("--deny-tool", action="append", default=[], help="Tool deny rule (repeatable; enforced natively by Copilot/Claude).")
-    p_send.add_argument("--add-dir", action="append", default=[], help="Additional workspace directory (repeatable).")
-    p_send.add_argument("--model", help="Override target model ID.")
-    p_send.add_argument("--agent", help="Custom agent name (Copilot / Claude).")
-    p_send.add_argument("--mode", choices=("plan", "ask"), help="Execution mode override (Cursor).")
-    p_send.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help=f"Per-turn timeout in seconds (default: {DEFAULT_TIMEOUT_SEC}).")
-    p_send.add_argument("--max-reply-chars", type=int, default=DEFAULT_MAX_REPLY_CHARS, help=f"Truncate stdout reply above N chars and spill to cache file (0=unlimited, default: {DEFAULT_MAX_REPLY_CHARS}).")
-    p_send.add_argument("--output-file", help="Write full reply text to this file in addition to JSON stdout.")
-    p_send.add_argument("--ledger", help="Append structured per-turn JSONL audit record to this path.")
-    p_send.add_argument("--dry-run", action="store_true", help="Print the exact argv that would be executed without invoking the target.")
+    p_send.add_argument("--verify", help="Desktop: custom substring verified in prompt input before submitting.")
+    p_send.add_argument("--timeout", type=int, help="Per-turn timeout in seconds (default: 180 desktop / 240 cli; 0=fire without wait on desktop).")
+    p_send.add_argument("--max-reply-chars", type=int, help="Override session stdout reply cap for this turn.")
+    p_send.add_argument("--output-file", help="Write full untruncated reply to this path (stdout remains bounded).")
+    p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
     p_send.set_defaults(func=cmd_send)
 
-    p_gui = sub.add_parser("gui", help="macOS Accessibility fallback for live Cursor / Grok Build Desktop windows.")
-    p_gui.add_argument("action", choices=("compile", "list-windows", "status", "read", "send"), help="GUI action to run.")
-    p_gui.add_argument("--window", help="Case-insensitive window title substring filter.")
-    p_gui.add_argument("--tail", type=int, default=120, help="Number of trailing AX lines to read (default: 120).")
-    p_gui.add_argument("--prompt", help="Prompt text for gui send.")
-    p_gui.add_argument("--prompt-file", help="UTF-8 prompt file for gui send.")
-    p_gui.add_argument("--verify", help="Substring verified in Prompt field before pressing Return.")
-    p_gui.add_argument("--wait", type=int, default=180, help="Seconds to wait for Worked-for completion marker (default: 180; 0=no wait).")
-    p_gui.set_defaults(func=cmd_gui)
+    p_read = sub.add_parser("read", help="Read structured user/assistant turns from a desktop session.")
+    p_read.add_argument("--session", required=True, help="Desktop session handle.")
+    p_read.add_argument("--turns", type=int, default=6, help="Trailing turns to include (default: 6).")
+    p_read.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_read.add_argument("--output-file", help="Write full latestReply to file.")
+    p_read.set_defaults(func=cmd_read)
 
-    p_test = sub.add_parser("self-test", help="Run offline deterministic unit checks for parsers and command builders.")
+    p_status = sub.add_parser("status", help="Inspect live status, busy state, turn counter, and pending actions.")
+    p_status.add_argument("--session", required=True, help="Session handle.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_click = sub.add_parser("click", help="Click a discovered desktop approval/question/action button.")
+    p_click.add_argument("--session", required=True, help="Desktop session handle.")
+    p_click.add_argument("--action-id", help="Exact action id from pendingActions (e.g. act-1).")
+    p_click.add_argument("--label", help="Case-insensitive button label substring.")
+    p_click.add_argument("--wait", type=int, default=0, help="Seconds to wait for completion after clicking (default: 0).")
+    p_click.set_defaults(func=cmd_click)
+
+    p_cancel = sub.add_parser("cancel", help="Cancel an in-flight desktop generation via its Stop/Cancel button.")
+    p_cancel.add_argument("--session", required=True, help="Desktop session handle.")
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    p_stop = sub.add_parser("stop", help="Mark a session stopped cleanly.")
+    p_stop.add_argument("--session", required=True, help="Session handle.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_list = sub.add_parser("list", help="List controller sessions.")
+    p_list.add_argument("--all", action="store_true", help="Include stopped sessions.")
+    p_list.set_defaults(func=cmd_list)
+
+    p_gc = sub.add_parser("gc", help="Garbage-collect stopped and expired sessions from cache.")
+    p_gc.add_argument("--max-age-hours", type=int, default=24, help="Expire sessions idle longer than N hours (default: 24).")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_test = sub.add_parser("self-test", help="Run deterministic offline unit checks (add --live to probe macOS desktop apps).")
+    p_test.add_argument("--live", action="store_true", help="Also run live read-only desktop discovery on macOS.")
     p_test.set_defaults(func=cmd_self_test)
 
     return p

@@ -43,7 +43,7 @@ git -C ~/projects/agi-skills pull --ff-only && ~/projects/agi-skills/install.sh
 
 | Skill | Purpose |
 | :--- | :--- |
-| [`agent-controller`](./skills/agent-controller/SKILL.md) | Control and orchestrate Cursor (`cursor-agent`), GitHub Copilot CLI, Claude Code, or Codex across multi-turn sessions via a unified non-interactive JSON CLI, with a deterministic macOS Accessibility GUI fallback for Cursor Desktop. |
+| [`agent-controller`](./skills/agent-controller/SKILL.md) | Desktop-first multi-turn controller for **Cursor Desktop** (`Cursor` / `Grok Build`) and **VS Code (GitHub Copilot) Desktop** via a native macOS Accessibility engine (`desktop-ax-driver`), with structured turn extraction, interactive approval/question card handling, session circuit breakers, and an optional hardened headless CLI fallback (`--transport cli`). |
 | [`codex-local-model`](./skills/codex-local-model/SKILL.md) | Configure, verify, and toggle any local LLM engine (Ollama, LM Studio, Splash, oMLX, llama.cpp, vLLM, SGLang, or any OpenAI-compatible server) for Codex CLI and ChatGPT Desktop. |
 | [`meeting-intelligence`](./skills/meeting-intelligence/SKILL.md) | Turn meeting transcripts or meeting links into shareable public minutes and a separate private brief covering speaker talk ratios, evidence-backed subtext and latent intent, vague commitments, and follow-up questions, written in the language of your request. |
 
