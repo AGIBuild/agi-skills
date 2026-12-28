@@ -1,0 +1,155 @@
+{
+  "key": "cursor",
+  "aliases": ["grok", "grok-build"],
+  "displayName": "Cursor Desktop",
+  "app": {
+    "bundleIds": ["com.todesktop.230313mzl4w4u92", "com.anysphere.cursor"],
+    "pathContains": ["Cursor.app", "Grok Build.app"],
+    "pathExcludes": ["Helper", "XPCServices"]
+  },
+  "chatRoot": {
+    "selector": { "role": "AXGroup", "desc": "Chat" },
+    "maxDepth": 28,
+    "maxNodes": 3000
+  },
+  "chatTitle": {
+    "scope": "chat",
+    "selector": { "role": "AXHeading" },
+    "source": "title_or_text",
+    "maxDepth": 10,
+    "maxNodes": 200
+  },
+  "transcript": {
+    "selector": {
+      "anyOf": [
+        { "desc": "Chat transcript" },
+        { "classAny": ["mg-transcript-scroller"] }
+      ]
+    },
+    "maxDepth": 25,
+    "maxNodes": 3000
+  },
+  "prompt": {
+    "selector": {
+      "role": "AXTextArea",
+      "anyOf": [
+        { "desc": "Prompt" },
+        { "classAny": ["ui-prompt-input-editor__input", "ProseMirror"] }
+      ]
+    },
+    "skipTranscript": true,
+    "maxDepth": 35,
+    "maxNodes": 6000
+  },
+  "promptContainer": {
+    "selector": { "classAny": ["ui-prompt-input"] },
+    "skipTranscript": true,
+    "maxDepth": 30,
+    "maxNodes": 5000
+  },
+  "metaStrategy": "cursor_buttons",
+  "stopButton": {
+    "scope": "promptContainer",
+    "selector": {
+      "role": "AXButton",
+      "labelContainsAny": ["stop", "cancel generation", "abort"]
+    },
+    "fallbackLabel": "Stop",
+    "maxDepth": 14,
+    "maxNodes": 800
+  },
+  "sendButton": {
+    "scope": "promptContainer",
+    "selector": {
+      "role": "AXButton",
+      "labelContainsAny": ["send", "submit"]
+    },
+    "maxDepth": 14,
+    "maxNodes": 800
+  },
+  "turns": {
+    "rowSelector": {
+      "role": "AXGroup",
+      "anyOf": [
+        { "desc": "You" },
+        { "desc": "Agent" },
+        { "classAny": ["agent-transcript-row-markdown"] }
+      ]
+    },
+    "userSelector": { "role": "AXGroup", "desc": "You" },
+    "assistantSelector": {
+      "role": "AXGroup",
+      "anyOf": [
+        { "desc": "Agent" },
+        { "classAny": ["agent-transcript-row-markdown"] }
+      ]
+    },
+    "skipSubtree": {
+      "anyOf": [
+        { "desc": "Code Block Actions" },
+        { "classAny": ["agent-transcript-turn-actions"] },
+        { "role": "AXStaticText", "valuePrefix": "Message sent " }
+      ]
+    },
+    "fallbackRowDesc": false,
+    "completionAnchors": {
+      "mode": "count_in_transcript",
+      "selector": {
+        "anyOf": [
+          { "role": "AXButton", "titlePrefix": "Worked for " },
+          { "classAny": ["agent-transcript-turn-actions"] }
+        ]
+      }
+    },
+    "busyTailMarkers": [
+      "Thinking",
+      "Planning next moves",
+      "Exploring",
+      "Editing",
+      "Working",
+      "Generating"
+    ],
+    "pendingActionSkip": {
+      "anyOf": [
+        { "desc": "Code Block Actions" },
+        { "classAny": ["agent-transcript-turn-actions", "ui-collapsible-header"] }
+      ]
+    },
+    "pendingActionButton": { "role": "AXButton", "enabled": true }
+  },
+  "chats": {
+    "sidebar": {
+      "selector": { "role": "AXGroup", "desc": "Sidebar" },
+      "maxDepth": 30,
+      "maxNodes": 5000
+    },
+    "listContainer": {
+      "selector": { "role": "AXList" },
+      "maxDepth": 20,
+      "maxNodes": 4000
+    },
+    "rowSelector": {
+      "role": "AXButton",
+      "nonEmptyDesc": true,
+      "hasAction": "AXPress"
+    },
+    "maxDepth": 12,
+    "maxNodes": 2000,
+    "chromeExclude": ["New Chat", "Automations", "Customize", "More", "New Project"],
+    "excludeDescPrefixes": ["New Agent in"],
+    "titleCutBefore": [],
+    "pressable": true
+  },
+  "newChat": {
+    "workspaceDescContains": "New Agent in",
+    "buttonSelector": {
+      "role": "AXButton",
+      "anyOf": [
+        { "title": "New Chat" },
+        { "descContains": "New Chat" }
+      ]
+    },
+    "maxDepth": 25,
+    "maxNodes": 3000
+  }
+}

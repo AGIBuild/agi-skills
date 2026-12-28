@@ -1,0 +1,1769 @@
+#!/usr/bin/env python3
+"""Desktop-First unified controller for Cursor Desktop and VS Code (GitHub Copilot) Desktop,
+with an optional hardened Headless CLI fallback (--transport cli).
+
+Design invariants:
+- Zero third-party dependencies (Python 3.11+ stdlib + native macOS Swift AX engine).
+- Session-centric cohesion: target, window/workspace, permission, circuit breakers,
+  and audit ledger are bound once in `start` and enforced deterministically by the tool.
+- Strict stream separation: stdout is always valid JSON; diagnostics stream to stderr.
+- Bounded context protection: stdout replies are always capped by --max-reply-chars even
+  when --output-file is provided.
+- Exit codes: 0=ok, 1=config/target error, 2=timeout, 3=circuit breaker, 4=waiting for card/action.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+# Ensure local sibling package `controller` resolves regardless of caller cwd
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from controller import cli_fallback, desktop_transport, matrix_verify, session_reader, session_store
+from controller.models import (
+    ALL_CLI_TARGETS,
+    DEFAULT_CLI_TIMEOUT_SEC,
+    DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    DEFAULT_DESKTOP_TIMEOUT_SEC,
+    DEFAULT_MAX_REPLY_CHARS,
+    DEFAULT_MAX_TURNS,
+    EXIT_CIRCUIT_BREAKER,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_TIMEOUT,
+    EXIT_WAITING_FOR_ACTION,
+    PERMISSIONS,
+    bound_reply_output,
+    emit_error,
+    emit_json,
+    prune_empty,
+)
+
+
+def _driver_error_class(res: dict[str, Any] | None, *, default: str | None = None) -> str | None:
+    if isinstance(res, dict):
+        ec = res.get("errorClass") or res.get("error_class")
+        if ec:
+            return str(ec)
+        err = str(res.get("error") or "")
+        if "AXIsProcessTrusted=false" in err or "CGPreflightPostEventAccess=false" in err:
+            return "permission"
+    return default
+
+
+def _is_pretty(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "pretty", False)) and not bool(getattr(args, "compact", False))
+
+
+def _read_prompt(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    prompt_arg = getattr(args, "prompt", None)
+    file_arg = getattr(args, "prompt_file", None)
+    if prompt_arg is not None and file_arg is not None:
+        return None, "Provide either --prompt or --prompt-file, not both."
+    if file_arg is not None:
+        p = Path(file_arg).expanduser()
+        if not p.is_file():
+            return None, f"Prompt file not found: {p}"
+        text = p.read_text(encoding="utf-8").strip()
+        return (text, None) if text else (None, f"Prompt file is empty: {p}")
+    if prompt_arg == "-":
+        text = sys.stdin.read().strip()
+        return (text, None) if text else (None, "Stdin prompt ('--prompt -') was empty.")
+    if prompt_arg is not None:
+        text = prompt_arg.strip()
+        return (text, None) if text else (None, "--prompt must be non-empty.")
+    return None, "Missing prompt. Pass --prompt <text>, --prompt - (stdin), or --prompt-file <path>."
+
+
+def _require_session(session_id: str, *, pretty: bool) -> tuple[dict[str, Any] | None, int]:
+    rec = session_store.load_session(session_id)
+    if rec is None:
+        code = emit_error(
+            f"Unknown session '{session_id}'.",
+            hint="Run 'python3 scripts/agent_controller.py list' or create a new session with 'start'.",
+            pretty=pretty,
+        )
+        return None, code
+    if rec.get("status") == "stopped":
+        code = emit_error(
+            f"Session '{session_id}' is stopped.",
+            hint="Start a new session with 'python3 scripts/agent_controller.py start ...'.",
+            pretty=pretty,
+        )
+        return None, code
+    return rec, EXIT_OK
+
+
+def _lean_window_summary(w: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "index": w.get("index"),
+        "title": w.get("title"),
+        "hasPrompt": bool(w.get("hasPrompt")),
+        "state": w.get("windowState"),
+    }
+    if w.get("chatTitle") and w.get("chatTitle") != w.get("title"):
+        out["chatTitle"] = w["chatTitle"]
+    if w.get("mode"):
+        out["mode"] = w["mode"]
+    if w.get("model"):
+        out["model"] = w["model"]
+    if w.get("busy"):
+        out["busy"] = True
+    if w.get("minimized"):
+        out["minimized"] = True
+    if w.get("turnCount"):
+        out["turns"] = w["turnCount"]
+    if w.get("pendingActionCount"):
+        out["pendingActions"] = w["pendingActionCount"]
+    return prune_empty(out, keep_keys=("index", "hasPrompt"))
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    desktop_apps: list[dict[str, Any]] = []
+    desktop_err: dict[str, Any] = {}
+    ax_trusted: bool | None = None
+    post_trusted: bool | None = None
+    ax_hint: str | None = None
+    if platform.system() == "Darwin":
+        rc, res = desktop_transport.desktop_discover(target=args.target)
+        if rc == 0 and res.get("ok"):
+            if "accessibilityTrusted" in res:
+                ax_trusted = bool(res["accessibilityTrusted"])
+            post_trusted = res.get("postEventTrusted")
+            if res.get("hint"):
+                ax_hint = str(res["hint"])
+            for app in res.get("apps", []):
+                entry: dict[str, Any] = {"app": app.get("app"), "running": bool(app.get("running"))}
+                if entry["running"]:
+                    entry["windows"] = [_lean_window_summary(w) for w in app.get("windows", [])]
+                desktop_apps.append(entry)
+        else:
+            desktop_err["error"] = res.get("error")
+            if res.get("hint"):
+                desktop_err["hint"] = res["hint"]
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "caller": desktop_transport.detect_caller_desktop_host(),
+        "apps": desktop_apps,
+    }
+    if ax_trusted is False or post_trusted is False:
+        if ax_trusted is False:
+            payload["accessibilityTrusted"] = False
+        if post_trusted is False:
+            payload["postEventTrusted"] = False
+        if ax_hint:
+            payload["hint"] = ax_hint
+    if desktop_err:
+        payload["desktop_error"] = desktop_err
+    if args.include_cli or platform.system() != "Darwin":
+        payload["cli"] = {
+            k: prune_empty({"available": v["available"], "version": v["version"], "tier": v["tier"]}, keep_keys=("available",))
+            for k, v in cli_fallback.discover_cli_targets().items()
+        }
+    emit_json(prune_empty(payload, keep_keys=("ok", "apps")), pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_chats(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rc, res = desktop_transport.desktop_chats(target=args.target, window=args.window)
+    if rc != 0 or not res.get("ok"):
+        return emit_error(str(res.get("error") or "Failed to list chats."), hint=res.get("hint"), code=rc or EXIT_ERROR, pretty=pretty)
+    emit_json(
+        prune_empty(
+            {
+                "ok": True,
+                "window": res.get("window"),
+                "current": res.get("currentChat"),
+                "chats": [("* " if c.get("selected") else "") + c["title"] for c in res.get("chats", [])],
+            },
+            keep_keys=("ok", "chats"),
+        ),
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
+# discover flag -> (Settings pane name, deep link). Order matters: Accessibility first.
+_PERMISSION_PANES = {
+    "accessibilityTrusted": ("Accessibility", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+    "postEventTrusted": ("Input Monitoring", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"),
+}
+
+
+def cmd_grant_accessibility(args: argparse.Namespace) -> int:
+    """Guide the user through macOS Accessibility consent: open the pane, then poll until granted."""
+    pretty = _is_pretty(args)
+    if platform.system() != "Darwin":
+        return emit_error("Accessibility permission only applies to macOS.", hint="Use --transport cli.", pretty=pretty)
+
+    def first_missing(prompt: bool = False) -> str | None:
+        _, res = desktop_transport.desktop_discover(prompt_permissions=prompt)
+        return next((k for k in _PERMISSION_PANES if res.get(k) is False or not res.get("ok")), None)
+
+    missing = first_missing(prompt=True)
+    if missing is None:
+        emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
+        return EXIT_OK
+
+    # The driver runs as its own .app (see desktop_transport.driver_app_path), so that is the app to grant.
+    exe = str(desktop_transport.driver_app_path())
+    how = f"switch ON 'AgentControllerDriver' (if absent: click '+', press Cmd+Shift+G, paste this path, add it):\n  {exe}"
+    deadline = time.monotonic() + args.wait
+    announced = None
+    while missing is not None and time.monotonic() < deadline:
+        if missing != announced:
+            pane, url = _PERMISSION_PANES[missing]
+            print(f"ACTION REQUIRED: in System Settings -> Privacy & Security -> {pane}, {how}\nWaiting up to {args.wait}s...", file=sys.stderr)
+            subprocess.run(["open", url], check=False)
+            announced = missing
+        time.sleep(2)
+        missing = first_missing()
+    if missing is None:
+        emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
+        return EXIT_OK
+    pane = _PERMISSION_PANES[missing][0]
+    return emit_error(
+        f"{pane} permission still not granted after {args.wait}s.",
+        hint=f"Grant {pane} to '{exe}', then re-run 'grant-accessibility' — or use --transport cli.",
+        code=EXIT_TIMEOUT,
+        pretty=pretty,
+    )
+
+
+def _reconcile_with_store(rec: dict[str, Any], res: dict[str, Any], rc: int) -> tuple[int, str, str, list[dict[str, Any]], str]:
+    """After the DOM trigger, make the native session store authoritative.
+
+    Returns (exit_code, reply, reply_source, subagents_spawned, turn_error). Uses rec["pending"],
+    the pre-send context saved by 'send' so that 'wait'/'click' apply the same freshness gate.
+    """
+    pending = rec.get("pending") or {}
+    reply = str(res.get("latestReply") or "")
+    needle = pending.get("needle")
+
+    def resolve() -> str | None:
+        return session_reader.resolve_native_session_id(
+            target=rec["target"], prompt_needle=needle, since_ts=pending.get("since"), chat_title=res.get("chatTitle")
+        )
+
+    native_sid = rec.get("target_session_id")
+    if not native_sid:
+        native_sid = resolve()
+        if native_sid:
+            rec["target_session_id"] = native_sid
+    if rc not in (EXIT_OK, EXIT_TIMEOUT):
+        return rc, reply, "dom", [], ""
+
+    fetched: dict[str, Any] = {}
+    if native_sid:
+        fetched = session_reader.fetch_fresh_turn_from_store(
+            target=rec["target"],
+            session_id=native_sid,
+            prompt_needle=needle,
+            before_store_turns=pending.get("before_turns"),
+            before_subagent_ids=set(pending.get("before_subagents") or []),
+        )
+    if not fetched.get("fresh") and needle:
+        # The bound id may be wrong (pre-bound by title, or the chat was switched in the UI)
+        other = resolve()
+        if other and other != native_sid:
+            rec["target_session_id"] = other
+            fetched = session_reader.fetch_fresh_turn_from_store(target=rec["target"], session_id=other, prompt_needle=needle)
+
+    if not fetched.get("fresh"):
+        return rc, reply, "dom_pending_store", [], ""
+    error = str(fetched.get("error") or "")
+    if rc == EXIT_TIMEOUT and not error:
+        return rc, reply, "dom", [], ""
+    return (
+        EXIT_ERROR if error else rc,
+        str(fetched.get("reply") or ("" if error else reply)),
+        str(fetched.get("source") or "store"),
+        list(fetched.get("subagents_spawned") or []),
+        error,
+    )
+
+
+def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    reply_only = bool(getattr(args, "reply_only", False))
+    turns_done = int(rec.get("turns_completed") or 0)
+    max_turns = int(rec.get("max_turns") or DEFAULT_MAX_TURNS)
+    if max_turns > 0 and turns_done >= max_turns:
+        return emit_error(
+            f"Circuit breaker tripped: session '{rec['session']}' reached max_turns ({turns_done}/{max_turns}).",
+            hint="Inspect progress, stop this session, or start a fresh session with a higher --max-turns if intended.",
+            code=EXIT_CIRCUIT_BREAKER,
+            pretty=pretty,
+            extra={"circuit_breaker": "max_turns_exceeded", "turns": turns_done, "max_turns": max_turns},
+        )
+
+    max_chars_arg = getattr(args, "max_reply_chars", None)
+    max_chars = max_chars_arg if max_chars_arg is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    output_file = getattr(args, "output_file", None)
+    transport = rec["transport"]
+
+    if transport == "desktop":
+        timeout_arg = getattr(args, "timeout", None)
+        wait_sec = timeout_arg if timeout_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+        stall_arg = getattr(args, "stall_timeout", None)
+        stall_sec = stall_arg if stall_arg is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+        send_started_at = time.time()
+
+        # Snapshot pre-turn native store baseline (when already bound) for freshness & subagent delta detection
+        existing_sid = rec.get("target_session_id")
+        watch_path = session_reader.native_store_path(rec["target"], existing_sid)
+        before_store_turns: int | None = None
+        before_subagent_ids: set[str] = set()
+        if existing_sid:
+            pre_snap = session_reader.read_native_session(
+                target=rec["target"],
+                session_id=existing_sid,
+                turns_limit=1,
+                include_subagents=True,
+            )
+            if pre_snap.get("ok"):
+                before_store_turns = int(pre_snap.get("turn_count") or 0)
+                before_subagent_ids = {str(s.get("id")) for s in (pre_snap.get("subagents") or []) if s.get("id")}
+
+        # Step 1+2: Send via Desktop AX and track DOM + disk activity purely inside the Swift tool (0 LLM tokens)
+        rc, res = desktop_transport.desktop_send(
+            target=rec["target"],
+            prompt=prompt,
+            window=rec.get("window"),
+            verify=getattr(args, "verify", None),
+            wait_sec=wait_sec,
+            stall_timeout_sec=stall_sec,
+            watch_file=str(watch_path) if watch_path else None,
+            restore_focus=bool(rec.get("restore_focus", True)),
+            allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
+        )
+
+        # Step 3: Bind native target_session_id and read the authoritative reply + subagent delta from native store
+        native_sid = existing_sid
+        reply = str(res.get("latestReply") or "")
+        reply_source = "dom"
+        subagents_spawned: list[dict[str, Any]] = []
+        turn_error = ""
+        if res.get("sent"):
+            rec["pending"] = {
+                "needle": prompt[:80],
+                "since": send_started_at,
+                "before_turns": before_store_turns,
+                "before_subagents": sorted(before_subagent_ids),
+                "baseline": res.get("baseline"),
+            }
+            if wait_sec > 0:
+                rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+                if rc in (EXIT_OK, EXIT_ERROR):
+                    rec.pop("pending", None)
+            elif not native_sid:
+                rec["target_session_id"] = session_reader.resolve_native_session_id(
+                    target=rec["target"], prompt_needle=prompt[:80], since_ts=send_started_at
+                )
+            native_sid = rec.get("target_session_id")
+
+        bounded, truncated, reply_file = bound_reply_output(
+            reply,
+            tag=f"desktop-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=output_file,
+        )
+
+        next_turn = turns_done + 1 if res.get("sent") else turns_done
+        rec["turns_completed"] = next_turn
+        if res.get("chatTitle"):
+            rec["chat_title"] = res["chatTitle"]
+        session_store.save_session(rec)
+
+        session_store.append_ledger(
+            rec.get("ledger"),
+            {
+                "session": rec["session"],
+                "transport": "desktop",
+                "target": rec["target"],
+                "target_session_id": native_sid,
+                "turn": next_turn,
+                "ok": bool(res.get("ok")) and not turn_error,
+                "exit_code": rc,
+                "waiting_for_action": bool(res.get("waitingForAction", False)),
+                "send_method": res.get("sendMethod"),
+                "reply_source": reply_source,
+                "subagents_spawned": len(subagents_spawned),
+                "window_state_before": res.get("windowStateBefore"),
+                "window_state_after": res.get("windowStateAfter"),
+                "prompt_preview": prompt[:200],
+                "reply_preview": bounded[:300],
+            },
+        )
+
+        if reply_only and rc == EXIT_OK:
+            print(bounded)
+            return rc
+
+        store_file = session_reader.native_store_path(rec["target"], native_sid)
+        out: dict[str, Any] = {
+            "ok": bool(res.get("ok")) and not turn_error,
+            "session": rec["session"],
+            "target_session_id": native_sid,
+            "store_path": str(store_file) if store_file else None,
+            "turn": next_turn,
+            "send_method": res.get("sendMethod"),
+            "reply_source": reply_source if wait_sec > 0 else None,
+            "reply": bounded,
+        }
+        if subagents_spawned:
+            out["subagents_spawned"] = subagents_spawned
+        if res.get("windowStateBefore") and res.get("windowStateBefore") != "foreground_top":
+            out["state"] = res["windowStateBefore"]
+        if res.get("waitingForAction"):
+            out["waiting_for_action"] = True
+            out["pendingActions"] = res.get("pendingActions", [])
+        elif res.get("pendingActions"):
+            # Only surface non-stop blocking actions if present
+            non_stop = [a for a in res["pendingActions"] if a.get("category") != "stop"]
+            if non_stop:
+                out["pendingActions"] = non_stop
+        if truncated:
+            out["truncated"] = True
+        if reply_file:
+            out["reply_file"] = reply_file
+        if rc != EXIT_OK:
+            out["exit_code"] = rc
+            if res.get("stalled"):
+                out["stalled"] = True
+                out["idle_sec"] = res.get("idleSec")
+            ec = "target_error" if turn_error else _driver_error_class(res)
+            if ec:
+                out["error_class"] = ec
+        if turn_error:
+            out["error"] = f"Target turn failed: {turn_error}"
+        elif res.get("error"):
+            out["error"] = res["error"]
+        if res.get("hint"):
+            out["hint"] = res["hint"]
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "turn", "reply")), pretty=pretty)
+        return rc
+
+    # CLI fallback send
+    timeout_arg = getattr(args, "timeout", None)
+    timeout_sec = timeout_arg if timeout_arg is not None else DEFAULT_CLI_TIMEOUT_SEC
+    dry_run = bool(getattr(args, "dry_run", False))
+    is_new = rec.get("target_session_id") is None
+    rc, res = cli_fallback.cli_send_turn(
+        target=rec["target"],
+        workspace=rec["workspace"],
+        prompt=prompt,
+        target_session_id=rec.get("target_session_id"),
+        is_new_session=is_new,
+        permission=rec.get("permission", "read-only"),
+        mcp_profile=rec.get("mcp_profile", "none"),
+        deny_tools=rec.get("deny_tools", []),
+        add_dirs=rec.get("add_dirs", []),
+        model=rec.get("model"),
+        agent=rec.get("agent"),
+        timeout=timeout_sec,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        res["session"] = rec["session"]
+        emit_json(res, pretty=pretty)
+        return rc
+
+    if res.get("target_session_id"):
+        rec["target_session_id"] = res["target_session_id"]
+    next_turn = turns_done + 1
+    rec["turns_completed"] = next_turn
+    session_store.save_session(rec)
+
+    raw_reply = str(res.get("reply") or res.get("partial_reply") or "")
+    bounded, truncated, reply_file = bound_reply_output(
+        raw_reply,
+        tag=f"cli-{rec['target']}",
+        max_reply_chars=max_chars,
+        output_file=output_file,
+    )
+    session_store.append_ledger(
+        rec.get("ledger"),
+        {
+            "session": rec["session"],
+            "transport": "cli",
+            "target": rec["target"],
+            "target_session_id": rec.get("target_session_id"),
+            "turn": next_turn,
+            "ok": bool(res.get("ok")),
+            "exit_code": rc,
+            "duration_ms": res.get("duration_ms"),
+            "prompt_preview": prompt[:200],
+            "reply_preview": bounded[:300],
+        },
+    )
+
+    if reply_only and rc == EXIT_OK:
+        print(bounded)
+        return rc
+
+    out = {
+        "ok": bool(res.get("ok")),
+        "session": rec["session"],
+        "target_session_id": rec.get("target_session_id"),
+        "turn": next_turn,
+        "reply": bounded,
+    }
+    if truncated:
+        out["truncated"] = True
+    if reply_file:
+        out["reply_file"] = reply_file
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+    if res.get("error"):
+        out["error"] = res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    if res.get("warnings"):
+        out["warnings"] = res["warnings"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session", "turn", "reply")), pretty=pretty)
+    return rc
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    has_initial_prompt = (getattr(args, "prompt", None) is not None) or (getattr(args, "prompt_file", None) is not None)
+    initial_prompt: str | None = None
+    if has_initial_prompt:
+        initial_prompt, perr = _read_prompt(args)
+        if perr or initial_prompt is None:
+            return emit_error(perr or "Invalid prompt", pretty=pretty)
+
+    transport = args.transport
+    if transport == "desktop":
+        try:
+            desktop_target = desktop_transport.normalize_desktop_target(args.target)
+        except ValueError as exc:
+            return emit_error(str(exc), pretty=pretty)
+
+        caller_host = desktop_transport.detect_caller_desktop_host()
+        if caller_host == desktop_target and not args.allow_self_control:
+            return emit_error(
+                f"Self-control guard blocked targeting '{desktop_target}' from inside '{caller_host}'.",
+                hint=(
+                    "Control the OTHER desktop IDE (e.g. VS Code -> cursor, or Cursor -> vscode), "
+                    "pass --allow-self-control to target an isolated separate window, or use --transport cli."
+                ),
+                pretty=pretty,
+                extra={"caller_host": caller_host, "target": desktop_target},
+            )
+
+        if args.new_chat and (args.chat_title or args.session_id):
+            return emit_error("--new-chat cannot be combined with --chat-title/--session-id.", pretty=pretty)
+
+        # Attach to an EXISTING conversation: by native --session-id (title looked up in the store) or by --chat-title.
+        chat_title = args.chat_title
+        if args.session_id and not chat_title:
+            meta = session_reader.read_native_session(target=desktop_target, session_id=args.session_id, turns_limit=1)
+            if not meta.get("ok"):
+                return emit_error(
+                    f"Native session '{args.session_id}' not found for {desktop_target}.",
+                    hint="Run 'sessions' to list valid native session ids.",
+                    pretty=pretty,
+                )
+            chat_title = str(meta.get("title") or "").strip() or None
+            if not chat_title:
+                return emit_error(
+                    f"Native session '{args.session_id}' has no title to locate in the UI.",
+                    hint="Open that chat manually or pass --chat-title '<sidebar title>'.",
+                    pretty=pretty,
+                )
+
+        if chat_title:
+            rc, snap = desktop_transport.desktop_open_chat(
+                target=desktop_target,
+                title=chat_title,
+                window=args.window,
+                restore_focus=not args.no_restore_focus,
+            )
+        elif args.new_chat:
+            rc, snap = desktop_transport.desktop_new_chat(
+                target=desktop_target,
+                window=args.window,
+                workspace_name=args.workspace_name,
+                restore_focus=not args.no_restore_focus,
+            )
+        else:
+            rc, snap = desktop_transport.desktop_status(target=desktop_target, window=args.window)
+
+        if rc != 0 or not snap.get("ok"):
+            return emit_error(
+                str(snap.get("error") or f"Failed to attach to {desktop_target} desktop window."),
+                hint=snap.get("hint"),
+                code=rc if rc != 0 else EXIT_ERROR,
+                pretty=pretty,
+                extra={k: snap[k] for k in ("candidates", "available") if k in snap},
+            )
+
+        if not snap.get("hasChatPanel") or not snap.get("hasPrompt"):
+            return emit_error(
+                f"Desktop window '{snap.get('window')}' does not expose an active Chat prompt.",
+                hint=f"Open the Chat/Agent sidebar in {snap.get('appName') or desktop_target} and retry.",
+                pretty=pretty,
+                extra={"window": snap.get("window"), "hasChatPanel": snap.get("hasChatPanel"), "hasPrompt": snap.get("hasPrompt")},
+            )
+
+        native_sid = args.session_id
+        if not native_sid and not args.new_chat:
+            native_sid = session_reader.resolve_native_session_id(
+                target=desktop_target,
+                chat_title=snap.get("chatTitle"),
+            )
+
+        rec = session_store.create_session(
+            {
+                "transport": "desktop",
+                "target": desktop_target,
+                "target_session_id": native_sid,
+                "window": args.window or snap.get("window"),
+                "window_index": snap.get("windowIndex"),
+                "chat_title": snap.get("chatTitle", ""),
+                "max_turns": args.max_turns,
+                "max_reply_chars": args.max_reply_chars,
+                "restore_focus": not args.no_restore_focus,
+                "allow_focus_fallback": not args.no_focus_fallback,
+                "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+            }
+        )
+        if initial_prompt is not None:
+            return _execute_send(rec, initial_prompt, args)
+
+        emit_json(
+            prune_empty(
+                {
+                    "ok": True,
+                    "session": rec["session"],
+                    "target": desktop_target,
+                    "target_session_id": native_sid,
+                    "window": snap.get("window"),
+                    "state": snap.get("windowState"),
+                    "mode": snap.get("mode"),
+                    "model": snap.get("model"),
+                    "busy": True if snap.get("busy") else None,
+                    "pendingActions": snap.get("pendingActions"),
+                },
+                keep_keys=("ok", "session", "target", "window"),
+            ),
+            pretty=pretty,
+        )
+        return EXIT_OK
+
+    # Optional CLI fallback session
+    cli_target = args.target.lower()
+    if cli_target == "vscode":
+        cli_target = "copilot"
+    if cli_target not in ALL_CLI_TARGETS:
+        return emit_error(
+            f"Unsupported CLI target '{args.target}'.",
+            hint=f"Choose from: {', '.join(ALL_CLI_TARGETS)}.",
+            pretty=pretty,
+        )
+    workspace = str(Path(args.workspace).expanduser().resolve())
+    if not Path(workspace).is_dir():
+        return emit_error(f"Workspace directory does not exist: {workspace}", pretty=pretty)
+
+    if cli_target == "copilot":
+        for rule in args.deny_tool or []:
+            ok_rule, err = cli_fallback.validate_copilot_deny_rule(rule)
+            if not ok_rule:
+                return emit_error(err or f"Invalid rule: {rule}", pretty=pretty)
+
+    bname = cli_fallback.target_binary_name(cli_target)
+    if not cli_fallback.find_binary(bname):
+        return emit_error(
+            f"Target CLI '{bname}' not found on PATH.",
+            hint="Use --transport desktop (default on macOS) or install the target CLI.",
+            pretty=pretty,
+        )
+
+    rec = session_store.create_session(
+        {
+            "transport": "cli",
+            "target": cli_target,
+            "workspace": workspace,
+            "target_session_id": args.session_id,
+            "permission": args.permission,
+            "mcp_profile": args.mcp_profile,
+            "deny_tools": list(args.deny_tool or []),
+            "add_dirs": list(args.add_dir or []),
+            "model": args.model,
+            "agent": args.agent,
+            "max_turns": args.max_turns,
+            "max_reply_chars": args.max_reply_chars,
+            "ledger": str(Path(args.ledger).expanduser()) if args.ledger else None,
+        }
+    )
+    if initial_prompt is not None:
+        return _execute_send(rec, initial_prompt, args)
+
+    emit_json(
+        {
+            "ok": True,
+            "session": rec["session"],
+            "transport": "cli",
+            "target": cli_target,
+            "permission": rec["permission"],
+        },
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+
+    prompt, perr = _read_prompt(args)
+    if perr or prompt is None:
+        return emit_error(perr or "Invalid prompt", pretty=pretty)
+
+    return _execute_send(rec, prompt, args)
+
+
+def _resolve_read_target(args: argparse.Namespace, *, pretty: bool) -> tuple[dict[str, Any] | None, str | None, str | None, int]:
+    """Resolve (controller_session_rec_or_None, target_name, native_session_id, err_code)."""
+    sess_arg = getattr(args, "session", None)
+    target_arg = getattr(args, "target", None)
+    native_id_arg = getattr(args, "session_id", None)
+
+    if sess_arg:
+        rec = session_store.load_session(sess_arg)
+        if rec is None:
+            code = emit_error(
+                f"Unknown session '{sess_arg}'.",
+                hint="Run 'list' for controller handles, or pass '--target copilot|cursor --session-id <uuid>'.",
+                pretty=pretty,
+            )
+            return None, None, None, code
+        return rec, str(rec["target"]), native_id_arg or rec.get("target_session_id"), EXIT_OK
+
+    if target_arg and native_id_arg:
+        return None, str(target_arg), str(native_id_arg), EXIT_OK
+
+    code = emit_error(
+        "Provide either --session <controller-handle> or both --target <copilot|vscode|cursor> and --session-id <native-uuid>.",
+        hint="Run 'sessions' to discover native target session IDs on disk.",
+        pretty=pretty,
+    )
+    return None, None, None, code
+
+
+def _bound_turns(turns_list: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    per_turn_cap = max(2000, max_chars // max(len(turns_list), 1)) if max_chars > 0 else 0
+    out: list[dict[str, Any]] = []
+    for t in turns_list:
+        txt = str(t.get("text") or "")
+        item: dict[str, Any] = {"role": t.get("role"), "text": txt}
+        if per_turn_cap > 0 and len(txt) > per_turn_cap:
+            item["text"] = txt[:per_turn_cap] + "... [truncated]"
+            item["truncated"] = True
+        if t.get("tools"):
+            item["tools"] = t["tools"]
+        out.append(item)
+    return out
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, target, native_sid, err_code = _resolve_read_target(args, pretty=pretty)
+    if err_code != EXIT_OK or target is None:
+        return err_code
+
+    max_chars = (
+        args.max_reply_chars
+        if args.max_reply_chars is not None
+        else int((rec or {}).get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    )
+    source_pref = args.source  # auto | store | ui
+
+    # 1. Native session-store data plane FIRST (zero UI scraping, complete history + subagents)
+    if source_pref in ("auto", "store"):
+        if not native_sid and rec and rec.get("transport") == "desktop":
+            native_sid = session_reader.resolve_native_session_id(
+                target=target,
+                chat_title=rec.get("chat_title"),
+            )
+            if native_sid:
+                rec["target_session_id"] = native_sid
+                session_store.save_session(rec)
+
+        if native_sid:
+            native = session_reader.read_native_session(
+                target=target,
+                session_id=native_sid,
+                turns_limit=args.turns,
+                include_tools=args.include_tools,
+                include_subagents=args.include_subagents,
+            )
+            native_has_data = bool(native.get("ok")) and (
+                source_pref == "store"
+                or bool(native.get("turns"))
+                or int((rec or {}).get("turns_completed") or 0) == 0
+            )
+            if native_has_data:
+                bounded_latest, truncated, reply_file = bound_reply_output(
+                    str(native.get("latest_reply") or ""),
+                    tag=f"read-{target}",
+                    max_reply_chars=max_chars,
+                    output_file=args.output_file,
+                )
+                if args.reply_only:
+                    print(bounded_latest)
+                    return EXIT_OK
+
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "session": rec["session"] if rec else None,
+                    "target": native.get("target"),
+                    "session_id": native_sid,
+                    "source": native.get("source"),
+                    "store_path": native.get("store_path"),
+                    "title": native.get("title"),
+                    "model": native.get("model"),
+                    "busy": True if native.get("busy") else None,
+                    "error": native.get("last_error"),
+                    "total_turns": native.get("turn_count"),
+                    "turns": _bound_turns(native.get("turns", []), max_chars),
+                }
+                if native.get("subagent_count"):
+                    out["subagent_count"] = native["subagent_count"]
+                    if args.include_subagents:
+                        out["subagents"] = native.get("subagents", [])
+                if truncated:
+                    out["truncated"] = True
+                if reply_file:
+                    out["reply_file"] = reply_file
+                emit_json(prune_empty(out, keep_keys=("ok", "session_id", "turns")), pretty=pretty)
+                return EXIT_OK
+            if native.get("error_class") == "schema_unsupported" or source_pref == "store":
+                extra = {"store_path": native["store_path"]} if native.get("store_path") else None
+                return emit_error(
+                    str(native.get("error") or "Session not found in native store."),
+                    hint=native.get("hint"),
+                    error_class=native.get("error_class") or "target_error",
+                    extra=extra,
+                    pretty=pretty,
+                )
+        elif source_pref == "store":
+            return emit_error(
+                "No native target session_id bound to this session yet.",
+                hint="Pass '--target copilot|cursor --session-id <uuid>' (from 'sessions') or send at least one turn first.",
+                pretty=pretty,
+            )
+
+    # 2. Fallback to Desktop UI AX reader only when --source ui or store index not yet available
+    if rec is None or rec.get("transport") != "desktop":
+        return emit_error(
+            "Native store read failed and no active Desktop window handle is attached for UI fallback.",
+            hint="Verify the native --session-id via 'sessions' or attach a Desktop session with 'start'.",
+            pretty=pretty,
+        )
+
+    rc, res = desktop_transport.desktop_read(target=rec["target"], window=rec.get("window"), turns=args.turns)
+    if rc == 0 and res.get("ok"):
+        bounded_latest, truncated, reply_file = bound_reply_output(
+            str(res.get("latestReply") or ""),
+            tag=f"read-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=args.output_file,
+        )
+        if args.reply_only:
+            print(bounded_latest)
+            return rc
+
+        out = {
+            "ok": True,
+            "session": rec["session"],
+            "session_id": native_sid,
+            "source": "ui:desktop-ax",
+            "busy": True if res.get("busy") else None,
+            "turns": _bound_turns(res.get("turns", []), max_chars),
+            "pendingActions": [a for a in res.get("pendingActions", []) if a.get("category") != "stop"],
+        }
+        if truncated:
+            out["truncated"] = True
+        if reply_file:
+            out["reply_file"] = reply_file
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "turns")), pretty=pretty)
+        return rc
+
+    emit_json(res, pretty=pretty)
+    return rc
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    items = session_reader.list_native_sessions(target=args.target, limit=args.limit, query=args.query)
+    emit_json({"ok": True, "count": len(items), "sessions": items}, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_subagents(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, target, native_sid, err_code = _resolve_read_target(args, pretty=pretty)
+    if err_code != EXIT_OK or target is None:
+        return err_code
+
+    if not native_sid and rec and rec.get("transport") == "desktop":
+        native_sid = session_reader.resolve_native_session_id(target=target, chat_title=rec.get("chat_title"))
+    if not native_sid:
+        return emit_error(
+            "No native target session_id found for subagent inspection.",
+            hint="Pass '--target copilot|cursor --session-id <uuid>' (discoverable via 'sessions').",
+            pretty=pretty,
+        )
+
+    native = session_reader.read_native_session(
+        target=target,
+        session_id=native_sid,
+        turns_limit=1,
+        include_tools=args.include_tools,
+        include_subagents=not bool(args.agent_id),
+        subagent_filter=args.agent_id,
+    )
+    if not native.get("ok"):
+        return emit_error(str(native.get("error") or "Failed to read native session."), hint=native.get("hint"), pretty=pretty)
+
+    subs = native.get("subagents", [])
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int((rec or {}).get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+
+    if args.agent_id:
+        if not subs:
+            return emit_error(
+                f"No subagent matching '--agent-id {args.agent_id}' in session '{native_sid}'.",
+                hint="Omit --agent-id to list all subagents in this session.",
+                pretty=pretty,
+            )
+        sub = dict(subs[0])
+        bounded_res, truncated, reply_file = bound_reply_output(
+            str(sub.get("result") or ""),
+            tag=f"subagent-{sub.get('id', 'sub')}",
+            max_reply_chars=max_chars,
+            output_file=args.output_file,
+        )
+        if args.reply_only:
+            print(bounded_res)
+            return EXIT_OK
+        sub["result"] = bounded_res
+        if sub.get("turns"):
+            sub["turns"] = _bound_turns(sub["turns"], max_chars)
+        if truncated:
+            sub["truncated"] = True
+        if reply_file:
+            sub["reply_file"] = reply_file
+        out = {
+            "ok": True,
+            "session_id": native_sid,
+            "source": native.get("source"),
+            "subagent": prune_empty(sub, keep_keys=("id", "name", "status")),
+        }
+        emit_json(out, pretty=pretty)
+        return EXIT_OK
+
+    # Compact listing of all subagents in this session
+    lean_subs = [
+        prune_empty(
+            {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "agent_type": s.get("agent_type"),
+                "model": s.get("model"),
+                "status": s.get("status"),
+                "inner_turns": s.get("inner_turns"),
+                "tool_calls": s.get("tool_calls"),
+                "tokens": s.get("tokens"),
+                "duration_ms": s.get("duration_ms"),
+                "description": s.get("description"),
+            },
+            keep_keys=("id", "name", "status"),
+        )
+        for s in subs
+    ]
+    out_list: dict[str, Any] = {
+        "ok": True,
+        "session_id": native_sid,
+        "source": native.get("source"),
+        "count": len(lean_subs),
+        "subagents": lean_subs,
+    }
+    if native.get("subagent_note"):
+        out_list["note"] = native["subagent_note"]
+    emit_json(out_list, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    if rec["transport"] == "desktop":
+        rc, res = desktop_transport.desktop_status(target=rec["target"], window=rec.get("window"))
+        if rc != 0 or not res.get("ok"):
+            emit_json(res, pretty=pretty)
+            return rc
+        out: dict[str, Any] = {
+            "ok": True,
+            "session": rec["session"],
+            "target": rec["target"],
+            "window": res.get("window"),
+            "state": res.get("windowState"),
+            "busy": bool(res.get("busy")),
+            "turns": rec.get("turns_completed", 0),
+            "max_turns": rec.get("max_turns", DEFAULT_MAX_TURNS),
+            "mode": res.get("mode"),
+            "model": res.get("model"),
+            "pendingActions": res.get("pendingActions"),
+        }
+        emit_json(prune_empty(out, keep_keys=("ok", "session", "busy", "turns")), pretty=pretty)
+        return rc
+    emit_json(prune_empty({"ok": True, **rec}, keep_keys=("ok", "session")), pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Wait for an in-flight desktop turn via pure tool-level DOM tracking (0 LLM tokens),
+    then immediately read the authoritative reply + subagents from the native session store."""
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("wait is only applicable to desktop sessions.", pretty=pretty)
+
+    wait_sec = args.timeout if args.timeout is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+    stall_sec = args.stall_timeout if args.stall_timeout is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+    watch_path = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
+    pending = rec.get("pending") or {}
+    res: dict[str, Any] = {}
+    rc, reply, reply_source, subagents_spawned, turn_error = EXIT_OK, "", "dom", [], ""
+
+    # A turn that already failed on disk needs no DOM wait
+    if pending and rec.get("target_session_id"):
+        early = session_reader.fetch_fresh_turn_from_store(
+            target=rec["target"],
+            session_id=rec["target_session_id"],
+            prompt_needle=pending.get("needle"),
+            before_store_turns=pending.get("before_turns"),
+            sync_wait_sec=0.0,
+        )
+        if early.get("fresh") and early.get("error"):
+            rc, reply, reply_source, turn_error = EXIT_ERROR, str(early.get("reply") or ""), str(early.get("source")), str(early["error"])
+
+    if not turn_error:
+        rc, res = desktop_transport.desktop_wait(
+            target=rec["target"],
+            window=rec.get("window"),
+            wait_sec=wait_sec,
+            stall_timeout_sec=stall_sec,
+            watch_file=str(watch_path) if watch_path else None,
+            restore_focus=bool(rec.get("restore_focus", True)),
+            baseline=pending.get("baseline"),
+        )
+        rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+
+    if rc in (EXIT_OK, EXIT_ERROR):
+        rec.pop("pending", None)
+    session_store.save_session(rec)
+
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    bounded, truncated, reply_file = bound_reply_output(
+        reply,
+        tag=f"wait-{rec['target']}",
+        max_reply_chars=max_chars,
+        output_file=args.output_file,
+    )
+    if args.reply_only and rc == EXIT_OK:
+        print(bounded)
+        return rc
+
+    store_file = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
+    out: dict[str, Any] = {
+        "ok": rc in (EXIT_OK, EXIT_WAITING_FOR_ACTION),
+        "session": rec["session"],
+        "target_session_id": rec.get("target_session_id"),
+        "store_path": str(store_file) if store_file else None,
+        "reply_source": reply_source,
+        "reply": bounded,
+    }
+    if res.get("alreadyIdle"):
+        out["already_idle"] = True
+    if subagents_spawned:
+        out["subagents_spawned"] = subagents_spawned
+    if res.get("waitingForAction"):
+        out["waiting_for_action"] = True
+        out["pendingActions"] = res.get("pendingActions", [])
+    if truncated:
+        out["truncated"] = True
+    if reply_file:
+        out["reply_file"] = reply_file
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+        if res.get("stalled"):
+            out["stalled"] = True
+            out["idle_sec"] = res.get("idleSec")
+        ec = "target_error" if turn_error else _driver_error_class(res)
+        if ec:
+            out["error_class"] = ec
+    if turn_error or res.get("error"):
+        out["error"] = f"Target turn failed: {turn_error}" if turn_error else res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session", "reply")), pretty=pretty)
+    return rc
+
+
+def cmd_click(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("click is only supported for desktop sessions.", error_class="config", pretty=pretty)
+    if not args.action_id and not args.label:
+        return emit_error("click requires --action-id <id> or --label <substring>.", error_class="config", pretty=pretty)
+
+    stall_sec = args.stall_timeout if args.stall_timeout is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+    watch_path = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
+    rc, res = desktop_transport.desktop_click(
+        target=rec["target"],
+        window=rec.get("window"),
+        action_id=args.action_id,
+        label=args.label,
+        wait_sec=args.wait,
+        stall_timeout_sec=stall_sec,
+        watch_file=str(watch_path) if watch_path else None,
+        restore_focus=bool(rec.get("restore_focus", True)),
+    )
+    out: dict[str, Any] = {
+        "ok": bool(res.get("ok")),
+        "session": rec["session"],
+        "clicked": res.get("clicked"),
+    }
+    turn_error = ""
+    if "latestReply" in res:
+        rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+        if rc in (EXIT_OK, EXIT_ERROR):
+            rec.pop("pending", None)
+        session_store.save_session(rec)
+        max_chars = int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+        bounded, truncated, reply_file = bound_reply_output(
+            reply,
+            tag=f"click-{rec['target']}",
+            max_reply_chars=max_chars,
+            output_file=None,
+        )
+        out["reply"] = bounded
+        out["reply_source"] = reply_source
+        if subagents_spawned:
+            out["subagents_spawned"] = subagents_spawned
+        if truncated:
+            out["truncated"] = True
+        if reply_file:
+            out["reply_file"] = reply_file
+    out["target_session_id"] = rec.get("target_session_id")
+    if res.get("waitingForAction"):
+        out["waiting_for_action"] = True
+        out["pendingActions"] = res.get("pendingActions", [])
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+    if turn_error:
+        out["ok"] = False
+        out["error"] = f"Target turn failed: {turn_error}"
+    elif res.get("error"):
+        out["error"] = res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session")), pretty=pretty)
+    return rc
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("cancel is only supported for active desktop sessions.", pretty=pretty)
+    rc, res = desktop_transport.desktop_cancel(target=rec["target"], window=rec.get("window"))
+    out = prune_empty({"ok": bool(res.get("ok")), "session": rec["session"], "cancelled": bool(res.get("cancelled")), "reason": res.get("reason")}, keep_keys=("ok", "session", "cancelled"))
+    emit_json(out, pretty=pretty)
+    return rc
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rec = session_store.load_session(args.session)
+    if rec is None:
+        return emit_error(f"Unknown session '{args.session}'.", pretty=pretty)
+    rec["status"] = "stopped"
+    session_store.save_session(rec)
+    emit_json(
+        {"ok": True, "session": rec["session"], "status": "stopped", "turns": rec.get("turns_completed", 0)},
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    items = session_store.list_sessions(include_stopped=args.all)
+    lean = [
+        prune_empty(
+            {
+                "session": r.get("session"),
+                "target": r.get("target"),
+                "transport": r.get("transport"),
+                "window": r.get("window"),
+                "status": r.get("status"),
+                "turns": r.get("turns_completed", 0),
+            },
+            keep_keys=("session", "turns"),
+        )
+        for r in items
+    ]
+    emit_json({"ok": True, "count": len(lean), "sessions": lean}, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    res = session_store.gc_sessions(max_age_hours=args.max_age_hours)
+    emit_json(res, pretty=_is_pretty(args))
+    return EXIT_OK
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """L2 escape hatch: dump bounded AX tree nodes with stable dot-paths (for UI drift diagnosis / recovery)."""
+    pretty = _is_pretty(args)
+    try:
+        rc, res = desktop_transport.desktop_inspect(
+            target=args.target,
+            window=args.window,
+            query=args.query,
+            max_depth=args.max_depth,
+            max_nodes=args.max_nodes,
+        )
+    except ValueError as exc:
+        return emit_error(str(exc), error_class="config", pretty=pretty)
+    if rc != EXIT_OK or not res.get("ok"):
+        return emit_error(
+            str(res.get("error") or "inspect failed"),
+            hint=res.get("hint"),
+            error_class=_driver_error_class(res, default="target_error"),
+            code=rc or EXIT_ERROR,
+            pretty=pretty,
+        )
+    emit_json(res, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_act(args: argparse.Namespace) -> int:
+    """L2 escape hatch: execute an atomic press, click, or focus-guarded paste on an inspected AX node path."""
+    pretty = _is_pretty(args)
+    text: str | None = None
+    if args.op == "focus-paste":
+        text, err = _read_prompt(args)
+        if err or not text:
+            return emit_error(err or "focus-paste requires --prompt or --prompt-file.", error_class="config", pretty=pretty)
+    try:
+        rc, res = desktop_transport.desktop_act(
+            target=args.target,
+            path=args.path,
+            op=args.op,
+            window=args.window,
+            text=text,
+            replace=bool(args.replace),
+            restore_focus=not bool(args.no_restore_focus),
+        )
+    except ValueError as exc:
+        return emit_error(str(exc), error_class="config", pretty=pretty)
+    if rc != EXIT_OK or not res.get("ok"):
+        return emit_error(
+            str(res.get("error") or "act failed"),
+            hint=res.get("hint"),
+            error_class=_driver_error_class(res, default="target_error"),
+            code=rc or EXIT_ERROR,
+            pretty=pretty,
+        )
+    emit_json(res, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_verify_matrix(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()] if args.scenarios else None
+    ok, report = matrix_verify.run_desktop_matrix(
+        target=args.target,
+        window=args.window,
+        other_app=args.other_app,
+        other_window=args.other_window,
+        scenarios=scenarios,
+        new_chat=not args.no_new_chat,
+        timeout_sec=args.timeout,
+    )
+    emit_json(report, pretty=pretty)
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+def cmd_self_test(args: argparse.Namespace) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "passed": bool(ok), "detail": detail})
+
+    # 1. Swift engine presence
+    check("desktop_swift_source_present", desktop_transport.swift_source_path().is_file(), str(desktop_transport.swift_source_path()))
+
+    # 2. Desktop target alias normalization
+    check(
+        "desktop_target_aliases",
+        desktop_transport.normalize_desktop_target("copilot") == "vscode"
+        and desktop_transport.normalize_desktop_target("grok") == "cursor",
+    )
+
+    # 3. Copilot deny rule validation (rejects broken mcp: prefix, accepts valid server(tool))
+    bad_ok, _ = cli_fallback.validate_copilot_deny_rule("mcp:confluence*")
+    good_ok, _ = cli_fallback.validate_copilot_deny_rule("runlayer-plugin(execute_tool)")
+    shell_ok, _ = cli_fallback.validate_copilot_deny_rule("shell(git push)")
+    check("copilot_deny_rule_validation", (not bad_ok) and good_ok and shell_ok)
+
+    # 4. CLI default read-only + Cursor '--' dash guard + Copilot '--session-id' pre-assignment
+    cur_argv, _, _ = cli_fallback.build_cli_command(
+        target="cursor",
+        binary="cursor-agent",
+        workspace="/tmp",
+        prompt="- list item",
+        target_session_id=None,
+        is_new_session=True,
+        permission="read-only",
+        mcp_profile="none",
+        deny_tools=[],
+        add_dirs=[],
+        model=None,
+        agent=None,
+    )
+    check(
+        "cursor_cli_readonly_and_dash_guard",
+        "--mode" in cur_argv and "ask" in cur_argv and cur_argv[-2:] == ["--", "- list item"],
+    )
+
+    cop_argv, _, cop_sid = cli_fallback.build_cli_command(
+        target="copilot",
+        binary="copilot",
+        workspace="/tmp",
+        prompt="hi",
+        target_session_id=None,
+        is_new_session=True,
+        permission="read-only",
+        mcp_profile="none",
+        deny_tools=["runlayer-plugin(execute_tool)"],
+        add_dirs=[],
+        model=None,
+        agent=None,
+    )
+    check(
+        "copilot_cli_readonly_and_preassigned_sid",
+        bool(cop_sid)
+        and "--session-id" in cop_argv
+        and "--no-ask-user" in cop_argv
+        and "--disable-builtin-mcps" in cop_argv
+        and cop_argv.count("--deny-tool") == 3,
+    )
+
+    # 5. Output bounding ALWAYS caps stdout even when --output-file is specified
+    with tempfile.TemporaryDirectory(prefix="ac_test_") as td:
+        out_f = str(Path(td) / "full.txt")
+        bounded, trunc, rfile = bound_reply_output("A" * 500, tag="test", max_reply_chars=100, output_file=out_f)
+        check(
+            "output_file_still_bounds_stdout",
+            trunc and len(bounded) < 260 and rfile == out_f and len(Path(out_f).read_text(encoding="utf-8")) == 500,
+        )
+
+    # 6. Session store lifecycle + circuit breaker check
+    old_cache = os.environ.get("AGENT_CONTROLLER_CACHE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_sess_") as td:
+        os.environ["AGENT_CONTROLLER_CACHE_DIR"] = td
+        try:
+            s = session_store.create_session({"transport": "desktop", "target": "cursor", "max_turns": 2})
+            loaded = session_store.load_session(s["session"])
+            check("session_store_roundtrip", loaded is not None and loaded["max_turns"] == 2)
+        finally:
+            if old_cache is None:
+                os.environ.pop("AGENT_CONTROLLER_CACHE_DIR", None)
+            else:
+                os.environ["AGENT_CONTROLLER_CACHE_DIR"] = old_cache
+
+    # 7. Sparse pruning minimizes token overhead
+    pruned = prune_empty({"ok": True, "a": "", "b": [], "c": None, "d": "val"}, keep_keys=("ok",))
+    check("sparse_json_pruning", pruned == {"ok": True, "d": "val"})
+
+    # 8. Native session_reader parses Copilot events.jsonl with TWO PARALLEL subagents (zero cross-talk)
+    old_cop_dir = os.environ.get("COPILOT_SESSION_STATE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_cop_store_") as td:
+        os.environ["COPILOT_SESSION_STATE_DIR"] = td
+        try:
+            sid = "11111111-2222-3333-4444-555555555555"
+            sdir = Path(td) / sid
+            sdir.mkdir(parents=True)
+            events = [
+                {"id": "e1", "type": "user.message", "data": {"messageId": "m-main", "content": "Audit X and Y", "parentAgentTaskId": "main-task-uuid-0"}},
+                {"id": "e2", "parentId": "e1", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_A", "toolName": "task", "arguments": {"name": "sec-A", "agent_type": "security-review", "prompt": "Scan X"}}},
+                {"id": "e3", "parentId": "e2", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_B", "toolName": "task", "arguments": {"name": "perf-B", "agent_type": "explore", "prompt": "Profile Y"}}},
+                {"id": "e4", "type": "subagent.started", "data": {"toolCallId": "call_sub_A", "agentName": "security-review", "agentDisplayName": "sec-A", "model": "gpt-6-luna", "interactionId": "int-shared"}},
+                {"id": "e5", "type": "subagent.started", "data": {"toolCallId": "call_sub_B", "agentName": "explore", "agentDisplayName": "perf-B", "model": "gpt-6-luna", "interactionId": "int-shared"}},
+                {"id": "e6", "type": "user.message", "data": {"messageId": "m-sub-A", "content": "Scan X", "parentAgentTaskId": "task-uuid-A", "turnId": "0"}},
+                {"id": "e7", "parentId": "e6", "type": "system.message", "data": {"content": "sys A"}},
+                {"id": "e8", "parentId": "e7", "type": "assistant.turn_start", "data": {"turnId": "0", "parentToolCallId": "call_sub_A"}},
+                {"id": "e9", "type": "user.message", "data": {"messageId": "m-sub-B", "content": "Profile Y", "parentAgentTaskId": "task-uuid-B", "turnId": "0"}},
+                {"id": "e10", "parentId": "e9", "type": "system.message", "data": {"content": "sys B"}},
+                {"id": "e11", "parentId": "e10", "type": "assistant.turn_start", "data": {"turnId": "0", "parentToolCallId": "call_sub_B"}},
+                {"id": "e12", "type": "assistant.message", "data": {"originatingMessageId": "m-sub-A", "content": "Sub A found SQLi", "toolRequests": [{"toolCallId": "tc_inner_A"}]}},
+                {"id": "e13", "type": "tool.execution_start", "data": {"toolCallId": "tc_inner_A", "toolName": "grep", "ownerNativeSessionId": "own-A"}},
+                {"id": "e14", "type": "assistant.message", "data": {"originatingMessageId": "m-sub-B", "content": "Sub B found 2x alloc", "toolRequests": [{"toolCallId": "tc_inner_B"}]}},
+                {"id": "e15", "type": "tool.execution_start", "data": {"toolCallId": "tc_inner_B", "toolName": "bash", "ownerNativeSessionId": "own-B"}},
+                {"id": "e16", "type": "subagent.completed", "data": {"toolCallId": "call_sub_A", "totalToolCalls": 1, "totalTokens": 500, "durationMs": 800}},
+                {"id": "e17", "type": "subagent.completed", "data": {"toolCallId": "call_sub_B", "totalToolCalls": 1, "totalTokens": 600, "durationMs": 900}},
+                {"id": "e18", "type": "tool.execution_complete", "data": {"toolCallId": "call_sub_A", "success": True, "result": {"content": "Report A"}}},
+                {"id": "e19", "type": "tool.execution_complete", "data": {"toolCallId": "call_sub_B", "success": True, "result": {"content": "Report B"}}},
+                {"id": "e20", "type": "assistant.message", "data": {"originatingMessageId": "m-main", "content": "Main summary done."}},
+            ]
+            (sdir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            parsed_a = session_reader.read_native_session(target="copilot", session_id=sid, include_tools=True, subagent_filter="sec-A")
+            parsed_b = session_reader.read_native_session(target="copilot", session_id=sid, include_tools=True, subagent_filter="perf-B")
+            sub_ok = (
+                parsed_a.get("ok")
+                and parsed_a.get("latest_reply") == "Main summary done."
+                and parsed_a.get("subagent_count") == 2
+                and [t["text"] for t in parsed_a["subagents"][0]["turns"]] == ["Scan X", "Sub A found SQLi"]
+                and [t["tool"] for t in parsed_a["subagents"][0]["tools"]] == ["grep"]
+                and [t["text"] for t in parsed_b["subagents"][0]["turns"]] == ["Profile Y", "Sub B found 2x alloc"]
+                and [t["tool"] for t in parsed_b["subagents"][0]["tools"]] == ["bash"]
+            )
+            check("native_copilot_store_and_parallel_subagents", bool(sub_ok))
+            # Freshness gate: rejects stale turn when before_store_turns equals current count and prompt mismatches, accepts fresh prompt+subagent delta
+            stale = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Unflushed Turn 2", before_store_turns=2, sync_wait_sec=0.0
+            )
+            fresh = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Audit X and Y", before_store_turns=0, before_subagent_ids={"call_sub_A"}, sync_wait_sec=0.0
+            )
+            check(
+                "store_freshness_gate_and_subagent_delta",
+                (not stale.get("fresh"))
+                and fresh.get("fresh")
+                and fresh.get("reply") == "Main summary done."
+                and [s["id"] for s in fresh.get("subagents_spawned", [])] == ["call_sub_B"],
+            )
+            repeated = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Audit X and Y", before_store_turns=2, sync_wait_sec=0.0
+            )
+            check("repeated_prompt_is_not_stale_match", not repeated.get("fresh"))
+
+            prompt = 'Say "hi"\nthen stop'
+            target_sid, caller_sid = "22222222-target", "33333333-caller"
+            rows = {
+                target_sid: [
+                    {"type": "user.message", "timestamp": "2026-01-01T00:00:00Z", "data": {"content": prompt}},
+                    {"type": "session.error", "data": {"message": "ETIMEDOUT"}},
+                ],
+                caller_sid: [
+                    {"type": "tool.execution_start", "data": {"toolName": "bash", "arguments": {"command": prompt}}},
+                ],
+            }
+            for name, evs in rows.items():
+                (Path(td) / name).mkdir()
+                (Path(td) / name / "events.jsonl").write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+            check(
+                "resolve_escaped_prompt_skips_caller_session",
+                session_reader.resolve_native_session_id(target="copilot", prompt_needle=prompt) == target_sid,
+            )
+            failed = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=target_sid, prompt_needle=prompt, sync_wait_sec=0.0
+            )
+            check("errored_turn_surfaces_error", failed.get("fresh") and failed.get("error") == "ETIMEDOUT" and failed.get("reply") == "")
+            rec = {"target": "vscode", "target_session_id": target_sid, "pending": {"needle": prompt}}
+            outcome = _reconcile_with_store(rec, {"latestReply": "placeholder"}, EXIT_TIMEOUT)
+            check("dom_timeout_on_failed_turn_reports_error", outcome[0] == EXIT_ERROR and outcome[4] == "ETIMEDOUT" and outcome[1] == "")
+        finally:
+            if old_cop_dir is None:
+                os.environ.pop("COPILOT_SESSION_STATE_DIR", None)
+            else:
+                os.environ["COPILOT_SESSION_STATE_DIR"] = old_cop_dir
+
+    # 9. Native session_reader parses Cursor agent-transcripts + subagents JSONL
+    old_cur_proj = os.environ.get("CURSOR_PROJECTS_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_cur_store_") as td:
+        os.environ["CURSOR_PROJECTS_DIR"] = td
+        try:
+            csid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            tdir = Path(td) / "demo-proj" / "agent-transcripts" / csid
+            (tdir / "subagents").mkdir(parents=True)
+            (tdir / f"{csid}.jsonl").write_text(
+                json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nCheck API\n</user_query>"}]}}) + "\n"
+                + json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "API checked OK."}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (tdir / "subagents" / "sub-explore-1.jsonl").write_text(
+                json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Find routes"}]}}) + "\n"
+                + json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "3 routes found"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            cparsed = session_reader.read_native_session(target="cursor", session_id=csid, subagent_filter="sub-explore-1")
+            cur_sub_ok = (
+                cparsed.get("ok")
+                and cparsed.get("latest_reply") == "API checked OK."
+                and cparsed.get("subagent_count") == 1
+                and cparsed["subagents"][0].get("result") == "3 routes found"
+            )
+            check("native_cursor_store_and_subagents", bool(cur_sub_ok))
+        finally:
+            if old_cur_proj is None:
+                os.environ.pop("CURSOR_PROJECTS_DIR", None)
+            else:
+                os.environ["CURSOR_PROJECTS_DIR"] = old_cur_proj
+
+    # 10. Spec-driven adapters, AX path validation, and schema_unsupported error taxonomy
+    keys, aliases = desktop_transport.load_adapter_keys()
+    check("declarative_adapter_specs_loaded", "cursor" in keys and "vscode" in keys and aliases.get("copilot") == "vscode", f"keys={sorted(keys)}")
+    check(
+        "ax_path_validation",
+        desktop_transport.validate_ax_path("0.2.1.4")
+        and desktop_transport.validate_ax_path("0")
+        and not desktop_transport.validate_ax_path("1.2")
+        and not desktop_transport.validate_ax_path("../etc")
+        and not desktop_transport.validate_ax_path("0.-1"),
+    )
+    old_cop_bad = os.environ.get("COPILOT_SESSION_STATE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_bad_store_") as td:
+        os.environ["COPILOT_SESSION_STATE_DIR"] = td
+        try:
+            bad_sid = "99999999-9999-9999-9999-999999999999"
+            sdir = Path(td) / bad_sid
+            sdir.mkdir(parents=True)
+            (sdir / "events.jsonl").write_text("NOT_JSON_SCHEMA_V2\n{broken\n", encoding="utf-8")
+            bad_res = session_reader.read_native_session(target="copilot", session_id=bad_sid)
+            check(
+                "schema_unsupported_explicit",
+                not bad_res.get("ok") and bad_res.get("error_class") == "schema_unsupported" and bool(bad_res.get("store_path")),
+            )
+        finally:
+            if old_cop_bad is None:
+                os.environ.pop("COPILOT_SESSION_STATE_DIR", None)
+            else:
+                os.environ["COPILOT_SESSION_STATE_DIR"] = old_cop_bad
+
+    # 11. Optional live macOS desktop engine check
+    if args.live and platform.system() == "Darwin":
+        rc, res = desktop_transport.desktop_discover()
+        apps = res.get("apps", []) if isinstance(res, dict) else []
+        running = [a["app"] for a in apps if a.get("running")]
+        check("live_desktop_discover", rc == 0 and bool(res.get("ok")), f"running={running}")
+
+    passed = sum(1 for c in checks if c["passed"])
+    ok = passed == len(checks)
+    emit_json({"ok": ok, "passed": passed, "total": len(checks), "checks": checks}, pretty=_is_pretty(args))
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agent_controller.py",
+        description="Desktop-First unified controller for Cursor Desktop & VS Code Copilot Desktop (with optional hardened CLI fallback).",
+        epilog=(
+            "Exit codes: 0=ok, 1=config/target error, 2=timeout, "
+            "3=circuit breaker (max_turns), 4=waiting for interactive approval/question card."
+        ),
+    )
+    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default is compact single-line JSON to minimize tokens).")
+    p.add_argument("--compact", action="store_true", help="Force compact single-line JSON (default).")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_disc = sub.add_parser("discover", help="Inspect running Desktop windows (add --include-cli for CLI fallback probe).")
+    p_disc.add_argument("--target", help="Filter desktop discovery to one adapter key or alias (e.g. cursor, vscode, copilot).")
+    p_disc.add_argument("--include-cli", action="store_true", help="Also probe headless CLI binaries (omitted by default to minimize tokens).")
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_grant = sub.add_parser("grant-accessibility", help="Open macOS Accessibility & Input Monitoring settings and wait until AgentControllerDriver.app is granted (one-time).")
+    p_grant.add_argument("--wait", type=int, default=120, help="Seconds to wait for the user to grant permission (default: 120).")
+    p_grant.set_defaults(func=cmd_grant_accessibility)
+
+    p_chats = sub.add_parser("chats", help="List existing chats visible in a desktop app's sidebar (use a title with 'start --chat-title').")
+    p_chats.add_argument("--target", required=True, help="Desktop adapter key or alias (e.g. cursor, vscode, copilot).")
+    p_chats.add_argument("--window", help="Window title substring or 0-based index.")
+    p_chats.set_defaults(func=cmd_chats)
+
+    p_start = sub.add_parser("start", help="Create a persistent controller session (defaults to --transport desktop; optional --prompt sends Turn 1 immediately).")
+    p_start.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot", "claude", "codex"), help="Target desktop app (cursor, vscode/copilot) or CLI target.")
+    p_start.add_argument("--transport", default="desktop", choices=("desktop", "cli"), help="Transport mode (default: desktop).")
+    p_start.add_argument("--window", help="Desktop window title substring or 0-based index.")
+    p_start.add_argument("--session-id", help="Attach to an existing native target session_id (Copilot sdkSessionId / Cursor session_id); desktop transport opens that chat in the window by its stored title.")
+    p_start.add_argument("--new-chat", action="store_true", help="Desktop: click New Chat / New Session before attaching.")
+    p_start.add_argument("--chat-title", help="Desktop: open the EXISTING sidebar chat whose title matches (exact, else unique substring) before attaching. See 'chats'.")
+    p_start.add_argument("--workspace-name", help="Desktop (Cursor): workspace name for 'New Agent in <workspace>' when used with --new-chat.")
+    p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app/window state after focus-fallback send.")
+    p_start.add_argument("--no-focus-fallback", action="store_true", help="Desktop: fail instead of activating window if pure background AX send does not sync.")
+    p_start.add_argument("--allow-self-control", action="store_true", help="Desktop: bypass self-control deadlock guard (use with caution).")
+    p_start.add_argument("--workspace", default=".", help="CLI fallback: workspace directory (default: current directory).")
+    p_start.add_argument("--permission", default="read-only", choices=PERMISSIONS, help="CLI fallback permission tier (default: read-only).")
+    p_start.add_argument("--mcp-profile", default="none", choices=("none", "default"), help="CLI fallback MCP loading profile (default: none for fast cold start).")
+    p_start.add_argument("--deny-tool", action="append", default=[], help="CLI fallback tool deny rule (repeatable; Copilot syntax: 'shell', 'write', '<server>(<tool>)').")
+    p_start.add_argument("--add-dir", action="append", default=[], help="CLI fallback additional workspace root (repeatable).")
+    p_start.add_argument("--model", help="CLI fallback model override.")
+    p_start.add_argument("--agent", help="CLI fallback custom agent name.")
+    p_start.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help=f"Session circuit breaker turn cap (default: {DEFAULT_MAX_TURNS}).")
+    p_start.add_argument("--max-reply-chars", type=int, default=DEFAULT_MAX_REPLY_CHARS, help=f"Always cap stdout reply at N chars (default: {DEFAULT_MAX_REPLY_CHARS}; 0=unlimited).")
+    p_start.add_argument("--ledger", help="Optional JSONL audit ledger path bound to this session.")
+    p_start.add_argument("--prompt", help="Optional Turn 1 prompt (or '-' for stdin) to start & send in a single tool call.")
+    p_start.add_argument("--prompt-file", help="Optional Turn 1 prompt file path.")
+    p_start.add_argument("--verify", help="Optional custom substring verified before submitting Turn 1.")
+    p_start.add_argument("--timeout", type=int, help=f"Optional Turn 1 hard timeout in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC} desktop / {DEFAULT_CLI_TIMEOUT_SEC} cli).")
+    p_start.add_argument("--stall-timeout", type=int, help=f"Desktop: abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
+    p_start.add_argument("--output-file", help="Optional Turn 1 full reply file path.")
+    p_start.add_argument("--reply-only", action="store_true", help="With --prompt, output raw reply text only on exit 0.")
+    p_start.set_defaults(func=cmd_start)
+
+    p_send = sub.add_parser("send", help="Send one turn to an active session (enforces circuit breakers & bounded output).")
+    p_send.add_argument("--session", required=True, help="Session handle returned by 'start'.")
+    p_send.add_argument("--prompt", help="Prompt text, or '-' to read UTF-8 text from stdin.")
+    p_send.add_argument("--prompt-file", help="Path to UTF-8 text file containing the prompt.")
+    p_send.add_argument("--verify", help="Desktop: custom substring verified in prompt input before submitting.")
+    p_send.add_argument("--timeout", type=int, help=f"Hard wait ceiling in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC} desktop / {DEFAULT_CLI_TIMEOUT_SEC} cli; 0=fire without wait on desktop).")
+    p_send.add_argument("--stall-timeout", type=int, help=f"Desktop: abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
+    p_send.add_argument("--max-reply-chars", type=int, help="Override session stdout reply cap for this turn.")
+    p_send.add_argument("--output-file", help="Write full untruncated reply to this path (stdout remains bounded).")
+    p_send.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0 (zero JSON wrapper overhead).")
+    p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
+    p_send.set_defaults(func=cmd_send)
+
+    p_wait = sub.add_parser("wait", help="Wait for an in-flight desktop turn using tool-level DOM + disk activity signals (0 LLM tokens), then read authoritative result from native session store.")
+    p_wait.add_argument("--session", required=True, help="Desktop session handle.")
+    p_wait.add_argument("--timeout", type=int, help=f"Hard wait ceiling in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC}).")
+    p_wait.add_argument("--stall-timeout", type=int, help=f"Abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
+    p_wait.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_wait.add_argument("--output-file", help="Write full untruncated reply to file.")
+    p_wait.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0.")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_read = sub.add_parser("read", help="Read structured conversation history by native session_id (native store first, UI fallback).")
+    p_read.add_argument("--session", help="Controller session handle (from 'start').")
+    p_read.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Target app when reading directly by native --session-id.")
+    p_read.add_argument("--session-id", help="Native target session_id / agent_id (from 'sessions' or 'start'/'send').")
+    p_read.add_argument("--source", default="auto", choices=("auto", "store", "ui"), help="Data source: auto (native store first, UI fallback), store (native disk store only), or ui (AX DOM).")
+    p_read.add_argument("--turns", type=int, default=6, help="Trailing turns to include (default: 6; 0=all).")
+    p_read.add_argument("--include-tools", action="store_true", help="Include tool execution summaries inside turns.")
+    p_read.add_argument("--include-subagents", action="store_true", help="Include spawned subagent summaries & transcripts.")
+    p_read.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_read.add_argument("--output-file", help="Write full latestReply to file.")
+    p_read.add_argument("--reply-only", action="store_true", help="Output only the latest assistant reply text.")
+    p_read.set_defaults(func=cmd_read)
+
+    p_sessions = sub.add_parser("sessions", help="List native persisted sessions across Copilot and Cursor directly from disk (no UI scraping).")
+    p_sessions.add_argument("--target", default="all", choices=("all", "copilot", "vscode", "cursor"), help="Filter by target (default: all).")
+    p_sessions.add_argument("--limit", type=int, default=10, help="Max sessions to return (default: 10).")
+    p_sessions.add_argument("--query", help="Filter by session_id, title, or workspace substring.")
+    p_sessions.set_defaults(func=cmd_sessions)
+
+    p_sub = sub.add_parser("subagents", help="List subagents spawned by a session or read one subagent's full inner conversation by --agent-id.")
+    p_sub.add_argument("--session", help="Controller session handle (from 'start').")
+    p_sub.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Target app when querying directly by native --session-id.")
+    p_sub.add_argument("--session-id", help="Native target session_id (discoverable via 'sessions').")
+    p_sub.add_argument("--agent-id", help="Filter to one subagent by toolCallId, subagent id, or name substring to inspect its full prompt, inner turns, and result.")
+    p_sub.add_argument("--include-tools", action="store_true", help="With --agent-id, also include inner tool calls.")
+    p_sub.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_sub.add_argument("--output-file", help="With --agent-id, write full subagent result to file.")
+    p_sub.add_argument("--reply-only", action="store_true", help="With --agent-id, output only the subagent's bounded result text.")
+    p_sub.set_defaults(func=cmd_subagents)
+
+    p_status = sub.add_parser("status", help="Inspect live status, window state, busy state, turn counter, and pending actions.")
+    p_status.add_argument("--session", required=True, help="Session handle.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_click = sub.add_parser("click", help="Click a discovered desktop approval/question/action button.")
+    p_click.add_argument("--session", required=True, help="Desktop session handle.")
+    p_click.add_argument("--action-id", help="Exact action id from pendingActions (e.g. act-1).")
+    p_click.add_argument("--label", help="Case-insensitive button label substring.")
+    p_click.add_argument("--wait", type=int, default=0, help="Hard wait ceiling in seconds after clicking (default: 0).")
+    p_click.add_argument("--stall-timeout", type=int, help=f"Abort wait if no activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}).")
+    p_click.set_defaults(func=cmd_click)
+
+    p_insp = sub.add_parser("inspect", help="L2 escape hatch: dump bounded AX tree nodes with dot-paths (for ui_drift diagnosis).")
+    p_insp.add_argument("--target", required=True, help="Desktop adapter key or alias (e.g. cursor, vscode, copilot).")
+    p_insp.add_argument("--window", help="Window title substring or 0-based index.")
+    p_insp.add_argument("--query", help="Case-insensitive filter against role, desc, title, value, or CSS classes.")
+    p_insp.add_argument("--max-depth", type=int, default=56, help="Max AX tree depth (default: 56, max: 96).")
+    p_insp.add_argument("--max-nodes", type=int, default=400, help="Max matching nodes returned (default: 400, max: 2000).")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_act = sub.add_parser("act", help="L2 escape hatch: execute press, click, or focus-paste on an inspected AX dot-path.")
+    p_act.add_argument("--target", required=True, help="Desktop adapter key or alias.")
+    p_act.add_argument("--window", help="Window title substring or 0-based index.")
+    p_act.add_argument("--path", required=True, help="Dot-separated AX path from 'inspect' (e.g. '0.2.1.4').")
+    p_act.add_argument("--op", required=True, choices=("press", "click", "focus-paste"), help="Atomic operation.")
+    p_act.add_argument("--prompt", help="Text for focus-paste (or '-' for stdin).")
+    p_act.add_argument("--prompt-file", help="UTF-8 file for focus-paste.")
+    p_act.add_argument("--replace", action="store_true", help="With focus-paste, send Cmd+A before Cmd+V.")
+    p_act.add_argument("--no-restore-focus", action="store_true", help="Leave focus on target window after action.")
+    p_act.set_defaults(func=cmd_act)
+
+    p_cancel = sub.add_parser("cancel", help="Cancel an in-flight desktop generation via its Stop/Cancel button.")
+    p_cancel.add_argument("--session", required=True, help="Desktop session handle.")
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    p_stop = sub.add_parser("stop", help="Mark a session stopped cleanly.")
+    p_stop.add_argument("--session", required=True, help="Session handle.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_list = sub.add_parser("list", help="List controller sessions.")
+    p_list.add_argument("--all", action="store_true", help="Include stopped sessions.")
+    p_list.set_defaults(func=cmd_list)
+
+    p_gc = sub.add_parser("gc", help="Garbage-collect stopped and expired sessions from cache.")
+    p_gc.add_argument("--max-age-hours", type=int, default=24, help="Expire sessions idle longer than N hours (default: 24).")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_mat = sub.add_parser("verify-matrix", help="Run encapsulated 4-scenario desktop window verification (top, behind, minimized, occluded) and restore original geometry.")
+    p_mat.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot"), help="Desktop app under test.")
+    p_mat.add_argument("--window", help="Target window title substring or index.")
+    p_mat.add_argument("--other-app", choices=("cursor", "vscode", "copilot"), help="Coverer desktop app for behind/occluded scenarios (defaults to the other IDE).")
+    p_mat.add_argument("--other-window", help="Coverer window title substring or index.")
+    p_mat.add_argument("--scenarios", help="Comma-separated subset of: top,behind,minimized,occluded (default: all four).")
+    p_mat.add_argument("--no-new-chat", action="store_true", help="Keep current chat instead of clicking New Chat before matrix.")
+    p_mat.add_argument("--timeout", type=int, default=90, help="Per-scenario wait timeout in seconds (default: 90).")
+    p_mat.set_defaults(func=cmd_verify_matrix)
+
+    p_test = sub.add_parser("self-test", help="Run deterministic offline unit checks (add --live to probe macOS desktop apps).")
+    p_test.add_argument("--live", action="store_true", help="Also run live read-only desktop discovery on macOS.")
+    p_test.set_defaults(func=cmd_self_test)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

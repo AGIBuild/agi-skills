@@ -1,0 +1,7 @@
+interface:
+  display_name: "Agent Controller"
+  short_description: "Desktop-first multi-turn controller for Cursor and VS Code Copilot"
+  default_prompt: "Use $agent-controller to discover running Cursor and VS Code Desktop windows and drive a multi-turn session."
+
+policy:
+  allow_implicit_invocation: true
