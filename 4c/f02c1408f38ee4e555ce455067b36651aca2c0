@@ -1,0 +1,26 @@
+skills/agent-controller/SKILL.md
+  s_0617681f20d7a4::t_c97bb98deeec99 86-87
+skills/agent-controller/scripts/controller/desktop_transport.py
+  s_0617681f20d7a4::t_68302e7c7f2f80 5
+  s_0617681f20d7a4::t_8c90986732bb24 250
+  s_0617681f20d7a4::t_f0476721e137a3 100-111,113,116-127,131-142,152-156,161-164,168,206
+skills/agent-controller/scripts/agent_controller.py
+  s_0617681f20d7a4::t_0445033861ca9c 208,211,213-218,220-222,224-231,236-237,239-241,243,246-247,249-256,260-267,269,275-276
+  s_0617681f20d7a4::t_0814828b584f50 1581,1592-1600
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4cf02c1408f38ee4e555ce455067b36651aca2c0",
+  "prompts": {},
+  "sessions": {
+    "s_0617681f20d7a4": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "7221fcf9-1299-4c22-b1a5-7b03f1632650",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
