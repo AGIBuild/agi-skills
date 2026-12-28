@@ -55,9 +55,42 @@ def cursor_molten_index_db() -> Path:
     return cursor_molten_dir() / "molten-search-index.sqlite"
 
 
+def grok_daemon_dir() -> Path:
+    override = os.environ.get("GROK_DAEMON_DIR")
+    return Path(override).expanduser() if override else _home() / ".grok" / "agent-host-daemon"
+
+
 def cursor_projects_dir() -> Path:
     override = os.environ.get("CURSOR_PROJECTS_DIR")
     return Path(override).expanduser() if override else _home() / ".cursor" / "projects"
+
+
+def cursor_project_roots() -> list[Path]:
+    """Return project directories that store per-session Cursor/Grok agent-transcripts.
+
+    When CURSOR_PROJECTS_DIR is explicitly overridden (e.g. in offline tests), only include
+    GROK_DAEMON_DIR if explicitly set as well so tests stay isolated from real user data.
+    """
+    cur_override = os.environ.get("CURSOR_PROJECTS_DIR")
+    grok_override = os.environ.get("GROK_DAEMON_DIR")
+    roots: list[Path] = []
+    if grok_override or not cur_override:
+        roots.append(grok_daemon_dir() / "projects")
+    roots.append(cursor_projects_dir())
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        if r not in seen and r.is_dir():
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+_SAFE_SID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _is_safe_session_id(session_id: str | None) -> bool:
+    return bool(session_id and _SAFE_SID_RE.match(session_id) and ".." not in session_id)
 
 
 def cursor_chats_dir() -> Path:
@@ -167,6 +200,8 @@ def _copilot_agent_host_metadata() -> dict[str, dict[str, Any]]:
 
 
 def _copilot_events_path(session_id: str) -> Path | None:
+    if not _is_safe_session_id(session_id):
+        return None
     p = copilot_session_state_dir() / session_id / "events.jsonl"
     return p if p.is_file() else None
 
@@ -681,7 +716,80 @@ def list_copilot_sessions(*, limit: int = 10, query: str | None = None) -> list[
     return out
 
 
-# MARK: - Cursor Native Session & Subagent Reader (Molten SQLite + agent-transcripts JSONL + chats store.db)
+# MARK: - Cursor / Grok Build Native Session & Subagent Reader
+# Supports:
+#   1. Per-session real-time JSONL transcripts + subagents/*.jsonl under
+#      ~/.grok/agent-host-daemon/projects/*/agent-transcripts/<sid>/ (Cursor Desktop / Grok Build)
+#      and ~/.cursor/projects/*/agent-transcripts/<sid>/ (Cursor CLI & Classic Cursor)
+#   2. Per-session daemon metadata & WAL (~/.grok/agent-host-daemon/sessions/<sid>/{meta.json,session.sqlite-wal})
+#   3. Molten subagent-links.json + fallback molten-search-index.sqlite
+
+def _read_grok_session_meta(session_id: str) -> dict[str, Any]:
+    if not _is_safe_session_id(session_id):
+        return {}
+    if os.environ.get("CURSOR_PROJECTS_DIR") and not os.environ.get("GROK_DAEMON_DIR"):
+        return {}
+    p = grok_daemon_dir() / "sessions" / session_id / "meta.json"
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _read_cursor_subagent_links() -> dict[str, dict[str, Any]]:
+    """Read ~/Library/Application Support/Cursor/molten/subagent-links.json (sub_id -> {parentId, title})."""
+    if os.environ.get("CURSOR_PROJECTS_DIR") and not os.environ.get("CURSOR_MOLTEN_DIR"):
+        return {}
+    p = cursor_molten_dir() / "subagent-links.json"
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _read_molten_session_meta(session_id: str) -> dict[str, Any]:
+    db = cursor_molten_index_db()
+    if not db.is_file():
+        return {}
+    try:
+        con = _connect_ro(db)
+        row = con.execute(
+            "SELECT title, workspace, updated_at FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        con.close()
+        if row:
+            return {"title": str(row[0] or ""), "workspace": str(row[1] or ""), "updated_at": _iso_from_ms(row[2])}
+    except sqlite3.Error:
+        pass
+    return {}
+
+
+def _iter_recent_cursor_transcripts(*, since_ts: float | None = None, limit: int = 30) -> list[tuple[float, Path]]:
+    cutoff = (since_ts - 5.0) if since_ts else 0.0
+    entries: list[tuple[float, Path]] = []
+    for root in cursor_project_roots():
+        try:
+            for jf in root.glob("*/agent-transcripts/*/*.jsonl"):
+                if jf.parent.name == "subagents" or jf.stem != jf.parent.name:
+                    continue
+                try:
+                    mt = jf.stat().st_mtime
+                except OSError:
+                    continue
+                if mt >= cutoff:
+                    entries.append((mt, jf))
+        except OSError:
+            continue
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    return entries[:limit]
+
 
 def resolve_cursor_session_id(
     *,
@@ -689,13 +797,27 @@ def resolve_cursor_session_id(
     since_ts: float | None = None,
     chat_title: str | None = None,
 ) -> str | None:
-    """Resolve native Cursor conversation_id / session_id (SQLite, then molten.log + read-cursors.json).
+    """Resolve native Cursor/Grok conversation_id / session_id.
 
-    The log/read-cursor guesses require since_ts (a just-submitted turn); without it they could
-    bind whichever conversation happened to be active last.
+    Checks per-session JSONL transcripts & daemon meta first (0ms lag), then Molten SQLite,
+    molten.log, and read-cursors.json. Log/read-cursor guesses require since_ts.
     """
-    db = cursor_molten_index_db()
     needle = (prompt_needle or "").strip()[:80]
+    needle_ws = " ".join(needle.split())
+
+    # 1. Per-session JSONL transcripts (0ms latency for Grok Build & Cursor CLI)
+    if needle:
+        for _, jf in _iter_recent_cursor_transcripts(since_ts=since_ts, limit=15):
+            turns, _ = _parse_cursor_jsonl_file(jf)
+            for t in reversed(turns):
+                if t.get("role") == "user":
+                    utxt = str(t.get("text") or "")
+                    if needle in utxt or (needle_ws and needle_ws in " ".join(utxt.split())):
+                        return jf.stem
+                    break
+
+    # 2. Molten SQLite prompt match
+    db = cursor_molten_index_db()
     if needle and db.is_file():
         try:
             con = _connect_ro(db)
@@ -717,7 +839,7 @@ def resolve_cursor_session_id(
         except sqlite3.Error:
             pass
 
-    # 2. molten/logs/molten.log: latest conversation_id written since this turn was submitted
+    # 3. molten/logs/molten.log: latest conversation_id written since this turn was submitted
     mlog = cursor_molten_dir() / "logs" / "molten.log"
     if since_ts and mlog.is_file():
         try:
@@ -742,7 +864,7 @@ def resolve_cursor_session_id(
         except OSError:
             pass
 
-    # 3. Fallback: latest active entry in molten/read-cursors.json
+    # 4. Fallback: latest active entry in molten/read-cursors.json
     rc_path = cursor_molten_dir() / "read-cursors.json"
     if since_ts and rc_path.is_file():
         try:
@@ -754,36 +876,87 @@ def resolve_cursor_session_id(
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
-    # 4. Fallback: match title in molten-search-index.sqlite
-    if chat_title and db.is_file():
+    # 5. Match title in daemon sessions/*/meta.json (0ms) then molten-search-index.sqlite
+    if chat_title:
         clean_title = chat_title.removeprefix("Chat:").strip()
-        if clean_title:
-            try:
-                con = _connect_ro(db)
-                row = con.execute(
-                    "SELECT session_id FROM sessions WHERE title LIKE ? ORDER BY updated_at DESC LIMIT 1",
-                    (f"%{clean_title}%",),
-                ).fetchone()
-                con.close()
-                if row and row[0]:
-                    return str(row[0])
-            except sqlite3.Error:
-                pass
+        low_title = clean_title.lower()
+        if clean_title and low_title not in ("new agent", "new chat", ""):
+            if not (os.environ.get("CURSOR_PROJECTS_DIR") and not os.environ.get("GROK_DAEMON_DIR")):
+                sroot = grok_daemon_dir() / "sessions"
+                if sroot.is_dir():
+                    best: tuple[float, str] | None = None
+                    try:
+                        for mf in sroot.glob("*/meta.json"):
+                            try:
+                                meta = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
+                            except (OSError, json.JSONDecodeError):
+                                continue
+                            t = str(meta.get("title") or "").strip().lower()
+                            if t and (low_title == t or low_title in t or t in low_title):
+                                upd = float(meta.get("updatedAtMs") or 0)
+                                sid_val = str(meta.get("sessionId") or mf.parent.name)
+                                if best is None or upd > best[0]:
+                                    best = (upd, sid_val)
+                    except OSError:
+                        pass
+                    if best:
+                        return best[1]
+            if db.is_file():
+                try:
+                    con = _connect_ro(db)
+                    row = con.execute(
+                        "SELECT session_id FROM sessions WHERE title LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                        (f"%{clean_title}%",),
+                    ).fetchone()
+                    con.close()
+                    if row and row[0]:
+                        return str(row[0])
+                except sqlite3.Error:
+                    pass
     return None
 
 
 def _find_cursor_transcript_dir(session_id: str) -> Path | None:
-    proj = cursor_projects_dir()
-    if not proj.is_dir():
+    if not _is_safe_session_id(session_id):
         return None
-    for p in proj.glob(f"*/agent-transcripts/{session_id}"):
-        if p.is_dir():
-            return p
+    for root in cursor_project_roots():
+        for p in root.glob(f"*/agent-transcripts/{session_id}"):
+            if p.is_dir():
+                return p
     return None
 
 
-def _parse_cursor_jsonl_file(jsonl_path: Path) -> list[dict[str, Any]]:
+def _parse_cursor_jsonl_file(
+    jsonl_path: Path,
+    *,
+    include_tools: bool = False,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Parse Cursor / Grok Build JSONL transcript into collapsed logical turns.
+
+    Within each user->assistant exchange, keeps the final non-empty assistant text chunk
+    (preventing pre-tool transitional bubbles from bloating output or displacing the final reply),
+    while optionally attaching all tool_use calls when include_tools=True.
+    Returns (turns, turn_ended_status).
+    """
     turns: list[dict[str, Any]] = []
+    cur_asst_text = ""
+    cur_tools: list[dict[str, Any]] = []
+    has_asst_chunk = False
+    turn_ended_status: str | None = None
+
+    def flush_assistant() -> None:
+        nonlocal cur_asst_text, cur_tools, has_asst_chunk
+        if not has_asst_chunk:
+            return
+        if cur_asst_text or (include_tools and cur_tools):
+            entry: dict[str, Any] = {"role": "assistant", "text": cur_asst_text}
+            if include_tools and cur_tools:
+                entry["tools"] = list(cur_tools)
+            turns.append(entry)
+        cur_asst_text = ""
+        cur_tools = []
+        has_asst_chunk = False
+
     try:
         with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
@@ -794,61 +967,108 @@ def _parse_cursor_jsonl_file(jsonl_path: Path) -> list[dict[str, Any]]:
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if ev.get("type") == "turn_ended" and ev.get("status"):
+                    turn_ended_status = str(ev["status"])
+                    continue
                 role = ev.get("role")
                 if role not in ("user", "assistant"):
                     continue
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                 content = msg.get("content")
                 text_parts: list[str] = []
+                tool_uses: list[dict[str, Any]] = []
                 if isinstance(content, str):
                     text_parts.append(content)
                 elif isinstance(content, list):
                     for blk in content:
-                        if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                        if not isinstance(blk, dict):
+                            continue
+                        btype = blk.get("type")
+                        if btype == "text" and blk.get("text"):
                             text_parts.append(str(blk["text"]))
+                        elif btype == "tool_use":
+                            t_input = blk.get("input")
+                            tool_uses.append(
+                                {
+                                    "id": str(blk.get("id") or ""),
+                                    "tool": str(blk.get("name") or ""),
+                                    "args_preview": json.dumps(t_input, ensure_ascii=False)[:300] if t_input else "",
+                                }
+                            )
                 text = "\n".join(text_parts).strip()
-                # Strip Cursor's injected <timestamp>...</timestamp> and <user_query> wrapper
                 if role == "user":
+                    flush_assistant()
+                    # Strip Cursor's injected <timestamp>...</timestamp> and <user_query> wrapper
                     m = re.search(r"<user_query>\s*(.*?)\s*</user_query>", text, re.DOTALL)
                     if m:
                         text = m.group(1).strip()
-                if text:
-                    turns.append({"role": role, "text": text})
+                    if text:
+                        turns.append({"role": "user", "text": text})
+                else:
+                    has_asst_chunk = True
+                    if text:
+                        cur_asst_text = text
+                    if tool_uses:
+                        cur_tools.extend(tool_uses)
+        flush_assistant()
     except OSError:
         pass
-    return turns
+    return turns, turn_ended_status
 
 
-def _read_cursor_subagents_from_transcripts(session_id: str, *, subagent_filter: str | None = None) -> list[dict[str, Any]]:
+def _read_cursor_subagents_from_transcripts(
+    session_id: str,
+    *,
+    include_tools: bool = False,
+    subagent_filter: str | None = None,
+) -> list[dict[str, Any]]:
     tdir = _find_cursor_transcript_dir(session_id)
     if tdir is None:
         return []
     sub_dir = tdir / "subagents"
     if not sub_dir.is_dir():
         return []
+    links = _read_cursor_subagent_links()
     subs: list[dict[str, Any]] = []
     for jf in sorted(sub_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime):
         sub_id = jf.stem
-        if subagent_filter and subagent_filter.lower() not in sub_id.lower():
-            continue
-        turns = _parse_cursor_jsonl_file(jf)
+        link = links.get(sub_id) if isinstance(links.get(sub_id), dict) else {}
+        link_title = str(link.get("title") or "").strip() if link.get("parentId") in (None, session_id) else ""
+        display_name = link_title or sub_id
+        if subagent_filter:
+            fq = subagent_filter.lower()
+            if fq not in sub_id.lower() and fq not in display_name.lower():
+                continue
+        turns, ended_status = _parse_cursor_jsonl_file(jf, include_tools=True)
         prompt = next((t["text"] for t in turns if t["role"] == "user"), "")
         result = next((t["text"] for t in reversed(turns) if t["role"] == "assistant"), "")
+        all_tools = [tool for t in turns for tool in (t.get("tools") or [])]
+        if ended_status == "success":
+            status = "completed"
+        elif ended_status:
+            status = ended_status
+        else:
+            status = "completed" if result else "unknown"
         item: dict[str, Any] = {
             "id": sub_id,
-            "name": sub_id,
+            "name": display_name,
             "agent_type": "cursor-subagent",
-            "status": "completed" if result else "unknown",
+            "status": status,
             "inner_turns": len(turns),
+            "tool_calls": len(all_tools),
             "source": "cursor-transcript-subagent-jsonl",
         }
         if subagent_filter:
             item["prompt"] = prompt
-            item["turns"] = turns
+            item["turns"] = [{k: v for k, v in t.items() if k != "tools"} for t in turns]
             item["result"] = result
+            if include_tools and all_tools:
+                item["tools"] = all_tools
         else:
             item["prompt_preview"] = prompt[:300]
             item["result_preview"] = result[:500]
+            if include_tools and all_tools:
+                item["tools"] = all_tools
         subs.append(item)
     return subs
 
@@ -857,25 +1077,41 @@ def _read_cursor_session(
     session_id: str,
     *,
     turns_limit: int = 0,
+    include_tools: bool = False,
     include_subagents: bool = False,
     subagent_filter: str | None = None,
 ) -> dict[str, Any]:
-    # 1. Check ~/.cursor/projects/*/agent-transcripts/<session_id>/<session_id>.jsonl (Cursor CLI & Classic Cursor)
+    if not _is_safe_session_id(session_id):
+        return {"ok": False, "error": f"Invalid Cursor session_id '{session_id}'."}
+
+    # 1. Check per-session JSONL transcripts first (~/.grok/agent-host-daemon/projects & ~/.cursor/projects)
     tdir = _find_cursor_transcript_dir(session_id)
-    subagents = _read_cursor_subagents_from_transcripts(session_id, subagent_filter=subagent_filter)
+    subagents = _read_cursor_subagents_from_transcripts(
+        session_id,
+        include_tools=include_tools,
+        subagent_filter=subagent_filter,
+    )
 
     if tdir is not None:
         main_jsonl = tdir / f"{session_id}.jsonl"
         if main_jsonl.is_file():
-            turns = _parse_cursor_jsonl_file(main_jsonl)
+            turns, _ = _parse_cursor_jsonl_file(main_jsonl, include_tools=include_tools)
             selected = turns[-turns_limit:] if turns_limit > 0 else turns
             latest_reply = next((t["text"] for t in reversed(turns) if t["role"] == "assistant"), "")
-            return {
+            gmeta = _read_grok_session_meta(session_id)
+            mmeta = _read_molten_session_meta(session_id) if not gmeta.get("title") else {}
+            title = str(gmeta.get("title") or mmeta.get("title") or "")
+            ws_paths = gmeta.get("workspacePaths")
+            workspace = str(ws_paths[0]) if isinstance(ws_paths, list) and ws_paths else str(mmeta.get("workspace") or "")
+            out_j: dict[str, Any] = {
                 "ok": True,
                 "target": "cursor",
                 "session_id": session_id,
                 "source": "store:cursor-transcript-jsonl",
                 "store_path": str(main_jsonl),
+                "title": title,
+                "workspace": workspace,
+                "updated_at": _iso_from_ms(gmeta.get("updatedAtMs")) or _iso_from_sec(main_jsonl.stat().st_mtime),
                 "turn_count": len(turns),
                 "latest_reply": latest_reply,
                 "turns": selected,
@@ -885,8 +1121,9 @@ def _read_cursor_session(
                     for s in subagents
                 ],
             }
+            return out_j
 
-    # 2. Check Cursor Desktop Molten SQLite index (~/Library/Application Support/Cursor/molten/molten-search-index.sqlite)
+    # 2. Fallback: Cursor Desktop Molten SQLite search index
     db = cursor_molten_index_db()
     if db.is_file():
         try:
@@ -909,7 +1146,8 @@ def _read_cursor_session(
                 ).fetchall()
                 con.close()
 
-                # In Molten index, idx == 0 is the user prompt for that turn; idx > 0 are assistant output chunks
+                # In Molten index, idx == 0 is the user prompt; idx > 0 are incremental assistant chunks.
+                # Keep only the final non-empty idx > 0 chunk per turn so pre-tool commentary never bloats replies.
                 turns: list[dict[str, Any]] = []
                 by_turn: dict[int, list[tuple[int, str]]] = {}
                 for turn_no, idx, body in mrows:
@@ -922,7 +1160,7 @@ def _read_cursor_session(
                     if user_texts:
                         turns.append({"role": "user", "text": "\n\n".join(user_texts)})
                     if asst_texts:
-                        turns.append({"role": "assistant", "text": "\n\n".join(asst_texts)})
+                        turns.append({"role": "assistant", "text": asst_texts[-1]})
 
                 selected = turns[-turns_limit:] if turns_limit > 0 else turns
                 latest_reply = next((t["text"] for t in reversed(turns) if t["role"] == "assistant"), "")
@@ -943,8 +1181,9 @@ def _read_cursor_session(
                 }
                 if not subagents:
                     out["subagent_note"] = (
-                        "Cursor Molten local SQLite indexes main session turns; local subagent transcripts appear here "
-                        "when written under ~/.cursor/projects/*/agent-transcripts/<session_id>/subagents/."
+                        "No local subagent JSONL transcripts found for this session under "
+                        "~/.grok/agent-host-daemon/projects/*/agent-transcripts/<session_id>/subagents/ "
+                        "or ~/.cursor/projects/*/agent-transcripts/<session_id>/subagents/."
                     )
                 return out
             con.close()
@@ -960,7 +1199,7 @@ def _read_cursor_session(
     return {
         "ok": False,
         "error": f"Cursor session '{session_id}' not found in agent-transcripts or molten-search-index.sqlite.",
-        "hint": "Cursor Desktop's Molten search index syncs ~10-15s after a brand-new turn; retry shortly or pass --source ui.",
+        "hint": "Wait a moment for the first turn to flush to disk or pass --source ui.",
     }
 
 
@@ -985,50 +1224,54 @@ def list_cursor_sessions(*, limit: int = 10, query: str | None = None) -> list[d
                 if q and q not in sid_s.lower() and q not in t_s.lower() and q not in ws_s.lower():
                     continue
                 seen.add(sid_s)
+                tdir = _find_cursor_transcript_dir(sid_s)
+                sub_dir = (tdir / "subagents") if tdir else None
+                sub_cnt = len(list(sub_dir.glob("*.jsonl"))) if (sub_dir and sub_dir.is_dir()) else 0
                 item: dict[str, Any] = {
                     "target": "cursor",
                     "session_id": sid_s,
                     "updated_at": _iso_from_ms(updated_at),
-                    "source": "cursor-molten-sqlite",
+                    "source": "cursor-transcript-jsonl" if (tdir and (tdir / f"{sid_s}.jsonl").is_file()) else "cursor-molten-sqlite",
                 }
                 if t_s:
                     item["title"] = t_s
                 if ws_s:
                     item["workspace"] = ws_s
+                if sub_cnt:
+                    item["subagents"] = sub_cnt
                 out.append(item)
                 if len(out) >= limit:
                     return out
         except sqlite3.Error:
             pass
 
-    # Also include recent ~/.cursor/projects/*/agent-transcripts/<sid>/<sid>.jsonl sessions
-    proj = cursor_projects_dir()
-    if proj.is_dir():
-        files = sorted(proj.glob("*/agent-transcripts/*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for jf in files:
-            if len(out) >= limit:
-                break
-            if jf.parent.name == "subagents":
-                continue
-            sid_s = jf.stem
-            if sid_s in seen:
-                continue
-            proj_name = jf.parent.parent.parent.name
-            if q and q not in sid_s.lower() and q not in proj_name.lower():
-                continue
-            sub_dir = jf.parent / "subagents"
-            sub_cnt = len(list(sub_dir.glob("*.jsonl"))) if sub_dir.is_dir() else 0
-            item = {
-                "target": "cursor",
-                "session_id": sid_s,
-                "workspace": proj_name,
-                "updated_at": _iso_from_sec(jf.stat().st_mtime),
-                "source": "cursor-transcript-jsonl",
-            }
-            if sub_cnt:
-                item["subagents"] = sub_cnt
-            out.append(item)
-            seen.add(sid_s)
+    # Also include recent per-session JSONL transcripts across Grok Build & Cursor CLI roots
+    for mtime, jf in _iter_recent_cursor_transcripts(limit=max(limit * 4, 40)):
+        if len(out) >= limit:
+            break
+        sid_s = jf.stem
+        if sid_s in seen:
+            continue
+        proj_name = jf.parent.parent.parent.name
+        gmeta = _read_grok_session_meta(sid_s)
+        title = str(gmeta.get("title") or "")
+        if q and q not in sid_s.lower() and q not in proj_name.lower() and q not in title.lower():
+            continue
+        sub_dir = jf.parent / "subagents"
+        sub_cnt = len(list(sub_dir.glob("*.jsonl"))) if sub_dir.is_dir() else 0
+        item = {
+            "target": "cursor",
+            "session_id": sid_s,
+            "workspace": proj_name,
+            "updated_at": _iso_from_sec(mtime),
+            "source": "cursor-transcript-jsonl",
+        }
+        if title:
+            item["title"] = title
+        if sub_cnt:
+            item["subagents"] = sub_cnt
+        out.append(item)
+        seen.add(sid_s)
 
     return out
 
@@ -1068,6 +1311,7 @@ def read_native_session(
         return _read_cursor_session(
             session_id,
             turns_limit=turns_limit,
+            include_tools=include_tools,
             include_subagents=include_subagents,
             subagent_filter=subagent_filter,
         )
@@ -1089,13 +1333,35 @@ def resolve_native_session_id(
     return None
 
 
+def _normalize_alnum(text: str) -> str:
+    """Strip Markdown punctuation & whitespace so flattened DOM text matches rich Markdown store text."""
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+def store_covers_dom_reply(store_reply: str, dom_reply: str) -> bool:
+    """Verify the store reply has caught up to the DOM reply (prevents lagging transitional bubbles
+    from overwriting a complete DOM reply, while still accepting richer/longer store Markdown when DOM truncated)."""
+    dom_norm = _normalize_alnum(dom_reply)
+    if not dom_norm:
+        return True
+    store_norm = _normalize_alnum(store_reply)
+    if not store_norm:
+        return False
+    tail = dom_norm[-120:] if len(dom_norm) > 120 else dom_norm
+    return tail in store_norm
+
+
 def _is_turn_fresh(
     snap: dict[str, Any],
     *,
     prompt_needle: str | None,
     before_store_turns: int | None,
 ) -> bool:
-    """Guarantee we never return a stale prior turn from disk while the current turn is still flushing."""
+    """Guarantee we never return a stale prior turn from disk while the current turn is still flushing.
+
+    Enforces BOTH baseline growth (blocks repeated prompts like 'continue' from matching Turn N-1)
+    AND latest user prompt match (blocks a stale lagging baseline from matching Turn N-1 as Turn N).
+    """
     if not snap.get("ok"):
         return False
     turns = snap.get("turns") or []
@@ -1105,23 +1371,26 @@ def _is_turn_fresh(
     if not errored and (turns[-1].get("role") != "assistant" or not str(turns[-1].get("text") or "").strip()):
         return False
 
-    # A known baseline is authoritative: prompts like "continue" repeat, so text matching is not enough
     if before_store_turns is not None:
-        return int(snap.get("turn_count") or len(turns)) > before_store_turns
+        if int(snap.get("turn_count") or len(turns)) <= before_store_turns:
+            return False
 
     needle = (prompt_needle or "").strip()[:60]
     if not needle:
         return True
+    needle_ws = " ".join(needle.split())
     for turn in reversed(turns):
         if turn.get("role") == "user":
-            return needle in str(turn.get("text") or "")
+            utxt = str(turn.get("text") or "")
+            return needle in utxt or (bool(needle_ws) and needle_ws in " ".join(utxt.split()))
     return False
 
 
 def native_store_path(target: str, session_id: str | None) -> Path | None:
-    """Return the live on-disk file backing a native session (used for watch-file activity & direct inspection)."""
-    if not session_id:
+    """Return the primary on-disk store backing a native session (for direct inspection / store_path reporting)."""
+    if not _is_safe_session_id(session_id):
         return None
+    assert session_id is not None
     norm = normalize_store_target(target)
     if norm == "copilot":
         return _copilot_events_path(session_id)
@@ -1137,6 +1406,34 @@ def native_store_path(target: str, session_id: str | None) -> Path | None:
     return None
 
 
+def native_watch_path(target: str, session_id: str | None) -> Path | None:
+    """Return a strictly per-session exclusive file for --watch-file liveness tracking.
+
+    NEVER returns shared multi-session databases like molten-search-index.sqlite, whose unrelated
+    background writes would falsely reset stall_timeout.
+    """
+    if not _is_safe_session_id(session_id):
+        return None
+    assert session_id is not None
+    norm = normalize_store_target(target)
+    if norm == "copilot":
+        return _copilot_events_path(session_id)
+    if norm == "cursor":
+        # Prefer Grok Build's live per-session WAL/SQLite (updated on every tool step during active turns)
+        if not (os.environ.get("CURSOR_PROJECTS_DIR") and not os.environ.get("GROK_DAEMON_DIR")):
+            sdir = grok_daemon_dir() / "sessions" / session_id
+            for fname in ("session.sqlite-wal", "session.sqlite", "meta.json"):
+                cand = sdir / fname
+                if cand.is_file():
+                    return cand
+        tdir = _find_cursor_transcript_dir(session_id)
+        if tdir is not None:
+            jf = tdir / f"{session_id}.jsonl"
+            if jf.is_file():
+                return jf
+    return None
+
+
 def fetch_fresh_turn_from_store(
     *,
     target: str,
@@ -1144,17 +1441,20 @@ def fetch_fresh_turn_from_store(
     prompt_needle: str | None = None,
     before_store_turns: int | None = None,
     before_subagent_ids: set[str] | None = None,
+    dom_reply: str | None = None,
     sync_wait_sec: float | None = None,
 ) -> dict[str, Any]:
-    """After DOM detects turn completion, immediately read the authoritative reply & subagent delta by session_id.
+    """After DOM detects turn completion, read the authoritative reply & subagent delta by session_id.
 
-    Polls lightly up to `sync_wait_sec` (default 0.6s Copilot / 2.0s Cursor) to avoid long waits while
-    enforcing the freshness gate so stale prior turns are never returned.
+    Polls lightly up to `sync_wait_sec` (default 0.6s Copilot / 2.0s Cursor) while enforcing both
+    turn freshness and DOM-vs-store completeness so stale transitional bubbles never overwrite DOM.
     """
     norm = normalize_store_target(target)
     budget = sync_wait_sec if sync_wait_sec is not None else (0.6 if norm == "copilot" else 2.0)
     deadline = time.monotonic() + max(0.0, budget)
     prev_subs = before_subagent_ids or set()
+    saw_incomplete_store = False
+    last_store_path: str | None = None
 
     while True:
         snap = read_native_session(
@@ -1171,31 +1471,43 @@ def fetch_fresh_turn_from_store(
                 "store_path": snap.get("store_path"),
             }
         if _is_turn_fresh(snap, prompt_needle=prompt_needle, before_store_turns=before_store_turns):
-            new_subs: list[dict[str, Any]] = []
-            for s in snap.get("subagents") or []:
-                sid = str(s.get("id") or "")
-                if sid and sid not in prev_subs:
-                    item: dict[str, Any] = {
-                        "id": sid,
-                        "name": s.get("name") or s.get("agent_type"),
-                        "status": s.get("status"),
-                    }
-                    if s.get("agent_type") and s.get("agent_type") != item["name"]:
-                        item["agent_type"] = s["agent_type"]
-                    if s.get("tool_calls"):
-                        item["tool_calls"] = s["tool_calls"]
-                    new_subs.append(item)
             tail = (snap.get("turns") or [{}])[-1]
-            return {
-                "fresh": True,
-                "reply": str(tail.get("text") or "") if tail.get("role") == "assistant" else "",
-                "error": str(snap.get("last_error") or ""),
-                "source": str(snap.get("source") or "store"),
-                "store_path": snap.get("store_path"),
-                "turn_count": int(snap.get("turn_count") or 0),
-                "subagents_spawned": new_subs,
-            }
+            store_reply = str(tail.get("text") or "") if tail.get("role") == "assistant" else ""
+            err_text = str(snap.get("last_error") or "")
+            if not err_text and dom_reply and not store_covers_dom_reply(store_reply, dom_reply):
+                saw_incomplete_store = True
+                last_store_path = snap.get("store_path")
+            else:
+                new_subs: list[dict[str, Any]] = []
+                for s in snap.get("subagents") or []:
+                    sid = str(s.get("id") or "")
+                    if sid and sid not in prev_subs:
+                        item: dict[str, Any] = {
+                            "id": sid,
+                            "name": s.get("name") or s.get("agent_type"),
+                            "status": s.get("status"),
+                        }
+                        if s.get("agent_type") and s.get("agent_type") != item["name"]:
+                            item["agent_type"] = s["agent_type"]
+                        if s.get("tool_calls"):
+                            item["tool_calls"] = s["tool_calls"]
+                        new_subs.append(item)
+                return {
+                    "fresh": True,
+                    "reply": store_reply,
+                    "error": err_text,
+                    "source": str(snap.get("source") or "store"),
+                    "store_path": snap.get("store_path"),
+                    "title": str(snap.get("title") or ""),
+                    "turn_count": int(snap.get("turn_count") or 0),
+                    "subagents_spawned": new_subs,
+                }
 
         if time.monotonic() >= deadline:
-            return {"fresh": False}
+            res: dict[str, Any] = {"fresh": False}
+            if saw_incomplete_store:
+                res["stale_reason"] = "dom_newer_than_store"
+                if last_store_path:
+                    res["store_path"] = last_store_path
+            return res
         time.sleep(0.25)
