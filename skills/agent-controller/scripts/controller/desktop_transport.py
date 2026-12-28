@@ -348,6 +348,7 @@ def desktop_send(
     target: str,
     prompt: str,
     window: str | None = None,
+    expected_chat: str | None = None,
     verify: str | None = None,
     wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
     stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
@@ -365,6 +366,8 @@ def desktop_send(
         ]
         if window:
             args += ["--window", window]
+        if expected_chat:
+            args += ["--expected-chat", expected_chat]
         if verify:
             args += ["--verify", verify]
         if watch_file:

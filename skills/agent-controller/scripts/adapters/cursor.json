@@ -52,6 +52,7 @@
     "scope": "promptContainer",
     "selector": {
       "role": "AXButton",
+      "enabled": true,
       "labelContainsAny": ["stop", "cancel generation", "abort"]
     },
     "fallbackLabel": "Stop",

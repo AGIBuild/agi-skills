@@ -546,11 +546,19 @@ func countQuickNodes(_ el: AXUIElement, cap: Int) -> Int {
     return count
 }
 
-func collectCleanText(_ root: AXUIElement, skipSubtree: (AXUIElement) -> Bool = { _ in false }, maxNodes: Int = 4000) -> String {
+func collectCleanTextBounded(_ root: AXUIElement, skipSubtree: (AXUIElement) -> Bool = { _ in false }, maxNodes: Int = 4000, maxDepth: Int = 64) -> (text: String, truncated: Bool) {
     var parts: [String] = []
     var visited = 0
+    var truncated = false
     func walk(_ el: AXUIElement, _ depth: Int) {
-        if visited >= maxNodes || depth > 45 { return }
+        if visited >= maxNodes {
+            truncated = true
+            return
+        }
+        if depth > maxDepth {
+            truncated = true
+            return
+        }
         if skipSubtree(el) { return }
         visited += 1
         let role = axRole(el)
@@ -599,7 +607,11 @@ func collectCleanText(_ root: AXUIElement, skipSubtree: (AXUIElement) -> Bool = 
             compact.append(line)
         }
     }
-    return compact.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return (compact.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), truncated)
+}
+
+func collectCleanText(_ root: AXUIElement, skipSubtree: (AXUIElement) -> Bool = { _ in false }, maxNodes: Int = 4000) -> String {
+    return collectCleanTextBounded(root, skipSubtree: skipSubtree, maxNodes: maxNodes).text
 }
 
 func findFirst(_ root: AXUIElement, maxDepth: Int = 50, maxNodes: Int = 9000, skip: (AXUIElement) -> Bool = { _ in false }, match: (AXUIElement) -> Bool) -> AXUIElement? {
@@ -671,6 +683,7 @@ struct WindowSnapshot {
     let model: String
     let busy: Bool
     let completionAnchors: Int
+    let domTruncated: Bool
     let turns: [ChatTurn]
     let pendingActions: [PendingAction]
     let promptElement: AXUIElement?
@@ -693,6 +706,8 @@ struct WindowSnapshot {
 struct TurnSignal {
     let busy: Bool
     let promptReady: Bool
+    let hasActiveProgress: Bool
+    let hasBusyTail: Bool
     let assistantCount: Int
     let completionAnchors: Int
     let tailSignature: String
@@ -744,6 +759,22 @@ func actionCategory(label: String) -> String? {
     }
     if l.hasPrefix("submit") || l.hasPrefix("send answer") || l.hasPrefix("confirm") {
         return "question"
+    }
+    return nil
+}
+
+/// Stricter classifier for interactive cards rendered outside the transcript (e.g. docked AskQuestion / approval bars),
+/// deliberately excluding post-edit file review controls like "Keep", "Keep all", "Undo", or "Dismiss".
+func dockActionCategory(label: String) -> String? {
+    let l = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if l.isEmpty || l.count > 80 { return nil }
+    if l.hasPrefix("submit") || l.hasPrefix("send answer") || l.hasPrefix("confirm") || l == "skip" {
+        return "question"
+    }
+    let dockApprovalExact = ["allow", "allow once", "allow always", "allow for this session", "approve", "reject", "deny", "decline"]
+    if dockApprovalExact.contains(l) { return "approval" }
+    if l.hasPrefix("allow ") || l.hasPrefix("approve ") || l.hasPrefix("reject ") || l.hasPrefix("deny ") || l.hasPrefix("run ") {
+        return "approval"
     }
     return nil
 }
@@ -951,31 +982,60 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         return ("", "")
     }
 
-    private func extractAssistantText(_ row: AXUIElement, maxNodes: Int) -> String {
+    private func extractAssistantText(_ row: AXUIElement, maxNodes: Int) -> (text: String, truncated: Bool) {
         let skip = skipFn(spec.turns.skipSubtree)
         var text = ""
+        var truncated = false
         if let partsSel = spec.turns.assistantPartsSelector {
             let parts = findAll(row, maxDepth: 15, maxNodes: maxNodes, skip: skip) { partsSel.matches($0) }
-            text = parts.map { collectCleanText($0, maxNodes: min(maxNodes, 1500)) }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            var chunks: [String] = []
+            for p in parts {
+                let res = collectCleanTextBounded(p, maxNodes: min(maxNodes, 6000))
+                if res.truncated { truncated = true }
+                if !res.text.isEmpty { chunks.append(res.text) }
+            }
+            text = chunks.joined(separator: "\n\n")
         } else {
-            text = collectCleanText(row, skipSubtree: skip, maxNodes: maxNodes)
+            let res = collectCleanTextBounded(row, skipSubtree: skip, maxNodes: maxNodes)
+            text = res.text
+            truncated = res.truncated
         }
         if text.isEmpty && spec.turns.fallbackRowDesc {
             text = stripA11yHint(axDesc(row))
         }
-        return text
+        return (text, truncated)
     }
 
-    private func collectPendingActions(transcript: AXUIElement, stopBtn: AXUIElement?, maxNodes: Int) -> [PendingAction] {
+    private func collectPendingActions(chat: AXUIElement?, transcript: AXUIElement?, stopBtn: AXUIElement?, maxNodes: Int) -> [PendingAction] {
         var actions: [PendingAction] = []
+        var seenLabels: Set<String> = []
         let skip = skipFn(spec.turns.pendingActionSkip)
-        let btns = findAll(transcript, maxDepth: 25, maxNodes: maxNodes, skip: skip) { spec.turns.pendingActionButton.matches($0) }
         var idx = 0
-        for b in btns {
-            let label = axTitle(b).isEmpty ? axDesc(b) : axTitle(b)
-            if let cat = actionCategory(label: label) {
-                idx += 1
-                actions.append(PendingAction(id: "act-\(idx)", label: label, category: cat, element: b))
+        if let tr = transcript {
+            let btns = findAll(tr, maxDepth: 25, maxNodes: maxNodes, skip: skip) { spec.turns.pendingActionButton.matches($0) }
+            for b in btns {
+                let label = axTitle(b).isEmpty ? axDesc(b) : axTitle(b)
+                if let cat = actionCategory(label: label) {
+                    idx += 1
+                    seenLabels.insert("\(cat):\(label.lowercased())")
+                    actions.append(PendingAction(id: "act-\(idx)", label: label, category: cat, element: b))
+                }
+            }
+        }
+        // Also scan chat dock outside transcript for AskQuestion / tool approval overlays (e.g. Submit / Skip / Allow)
+        if let chatRoot = chat {
+            let dockSkip = skipFn(spec.turns.pendingActionSkip, transcript: true)
+            let dockBtns = findAll(chatRoot, maxDepth: 20, maxNodes: 2500, skip: dockSkip) { spec.turns.pendingActionButton.matches($0) }
+            for b in dockBtns {
+                let label = axTitle(b).isEmpty ? axDesc(b) : axTitle(b)
+                if let cat = dockActionCategory(label: label) {
+                    let key = "\(cat):\(label.lowercased())"
+                    if !seenLabels.contains(key) {
+                        idx += 1
+                        seenLabels.insert(key)
+                        actions.append(PendingAction(id: "act-\(idx)", label: label, category: cat, element: b))
+                    }
+                }
             }
         }
         if let sb = stopBtn {
@@ -1006,7 +1066,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
                 appKey: key, appName: app.localizedName ?? displayName, bundleId: app.bundleIdentifier ?? "",
                 pid: app.processIdentifier, windowIndex: index, windowTitle: wTitle, chatTitle: "",
                 hasChatPanel: false, hasPrompt: false, mode: "", model: "", busy: false,
-                completionAnchors: 0, turns: [], pendingActions: [],
+                completionAnchors: 0, domTruncated: false, turns: [], pendingActions: [],
                 promptElement: nil, sendButton: nil, stopButton: nil
             )
         }
@@ -1018,6 +1078,22 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         if let te = titleEl {
             if spec.chatTitle.source == "desc" {
                 chatTitle = axDesc(te)
+            } else if spec.chatTitle.source == "text_or_desc" {
+                let firstText = findFirst(te, maxDepth: 6, maxNodes: 30, match: {
+                    guard axRole($0) == "AXStaticText" else { return false }
+                    let v = axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !v.isEmpty && v.lowercased() != "chat" && v.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+                }).map { axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                if !firstText.isEmpty {
+                    chatTitle = firstText
+                } else {
+                    let rawDesc = axDesc(te)
+                    if let lastSeg = rawDesc.components(separatedBy: " / ").last?.trimmingCharacters(in: .whitespacesAndNewlines), !lastSeg.isEmpty {
+                        chatTitle = lastSeg
+                    } else {
+                        chatTitle = rawDesc
+                    }
+                }
             } else {
                 chatTitle = axTitle(te).isEmpty ? collectCleanText(te, maxNodes: 20) : axTitle(te)
             }
@@ -1056,6 +1132,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         let meta = extractMeta(chat: chat, promptEl: promptEl, promptContainer: promptContainer)
         var turns: [ChatTurn] = []
         var anchorCount = 0
+        var domTruncated = false
         var busy = (stopBtn != nil) || (activeProgress != nil)
         var actions: [PendingAction] = []
 
@@ -1070,10 +1147,12 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
                 let role = isUser ? "user" : "assistant"
                 let text: String
                 if isUser {
-                    let t = collectCleanText(row, skipSubtree: skipFn(spec.turns.skipSubtree), maxNodes: 1500)
+                    let t = collectCleanText(row, skipSubtree: skipFn(spec.turns.skipSubtree), maxNodes: 2000)
                     text = t.isEmpty ? axDesc(row) : t
                 } else {
-                    text = extractAssistantText(row, maxNodes: 3500)
+                    let extracted = extractAssistantText(row, maxNodes: 15000)
+                    text = extracted.text
+                    if extracted.truncated { domTruncated = true }
                 }
                 if !text.isEmpty {
                     if isSticky && isUser {
@@ -1098,18 +1177,16 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             if !busy && hasBusyTailMarker(transcript: transcript, maxNodes: 5000, suffixCount: 10) {
                 busy = true
             }
-            actions = collectPendingActions(transcript: transcript, stopBtn: stopBtn, maxNodes: 6000)
-        } else if let sb = stopBtn {
-            let fallback = spec.stopButton.fallbackLabel ?? "Stop"
-            let label = !axTitle(sb).isEmpty ? axTitle(sb) : (!axDesc(sb).isEmpty ? axDesc(sb) : fallback)
-            actions.append(PendingAction(id: "stop", label: label, category: "stop", element: sb))
+            actions = collectPendingActions(chat: chat, transcript: transcript, stopBtn: stopBtn, maxNodes: 6000)
+        } else {
+            actions = collectPendingActions(chat: chat, transcript: nil, stopBtn: stopBtn, maxNodes: 3000)
         }
 
         return WindowSnapshot(
             appKey: key, appName: app.localizedName ?? displayName, bundleId: app.bundleIdentifier ?? "",
             pid: app.processIdentifier, windowIndex: index, windowTitle: wTitle, chatTitle: chatTitle,
             hasChatPanel: true, hasPrompt: promptEl != nil, mode: meta.mode, model: meta.model,
-            busy: busy, completionAnchors: anchorCount, turns: turns, pendingActions: actions,
+            busy: busy, completionAnchors: anchorCount, domTruncated: domTruncated, turns: turns, pendingActions: actions,
             promptElement: promptEl, sendButton: sendBtn, stopButton: stopBtn
         )
     }
@@ -1174,7 +1251,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
     func inspectTurnSignal(window: AXUIElement) -> TurnSignal {
         guard let chat = findFirst(window, maxDepth: spec.chatRoot.maxDepth, maxNodes: spec.chatRoot.maxNodes,
                                    skip: skipFn(spec.chatRoot.skip), match: { spec.chatRoot.selector.matches($0) }) else {
-            return TurnSignal(busy: false, promptReady: false, assistantCount: 0, completionAnchors: 0, tailSignature: "", pendingActions: [])
+            return TurnSignal(busy: false, promptReady: false, hasActiveProgress: false, hasBusyTail: false, assistantCount: 0, completionAnchors: 0, tailSignature: "", pendingActions: [])
         }
 
         let promptEl = findFirst(chat, maxDepth: spec.prompt.maxDepth, maxNodes: min(spec.prompt.maxNodes, 4500),
@@ -1198,7 +1275,9 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             findFirst(chat, maxDepth: ap.maxDepth, maxNodes: ap.maxNodes, match: { ap.selector.matches($0) })
         }
 
-        var busy = (stopBtn != nil) || (activeProgress != nil)
+        let hasActiveProgress = (activeProgress != nil)
+        var hasBusyTail = false
+        var busy = (stopBtn != nil) || hasActiveProgress
         var assistantCount = 0
         var completionAnchors = 0
         var tailSig = ""
@@ -1209,7 +1288,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             let asstNodes = findAll(transcript, maxDepth: 18, maxNodes: 5000) { spec.turns.assistantSelector.matches($0) }
             assistantCount = asstNodes.count
             if let lastAsst = asstNodes.last {
-                let rawTail = extractAssistantText(lastAsst, maxNodes: 1800)
+                let rawTail = extractAssistantText(lastAsst, maxNodes: 6000).text
                 tailSig = rawTail.isEmpty ? "" : "\(rawTail.count):\(String(rawTail.suffix(240)))"
                 if spec.turns.completionAnchors.mode == "last_row_has" {
                     let hasFooter = findFirst(lastAsst, maxDepth: 12, maxNodes: 600, match: {
@@ -1223,19 +1302,18 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
                     spec.turns.completionAnchors.selector.matches($0)
                 }.count
             }
-            if !busy && hasBusyTailMarker(transcript: transcript, maxNodes: 3500, suffixCount: 8) {
+            hasBusyTail = hasBusyTailMarker(transcript: transcript, maxNodes: 3500, suffixCount: 8)
+            if !busy && hasBusyTail {
                 busy = true
             }
-            actions = collectPendingActions(transcript: transcript, stopBtn: stopBtn, maxNodes: 4500)
-        } else if let sb = stopBtn {
-            let fallback = spec.stopButton.fallbackLabel ?? "Stop"
-            let label = !axTitle(sb).isEmpty ? axTitle(sb) : (!axDesc(sb).isEmpty ? axDesc(sb) : fallback)
-            actions.append(PendingAction(id: "stop", label: label, category: "stop", element: sb))
+            actions = collectPendingActions(chat: chat, transcript: transcript, stopBtn: stopBtn, maxNodes: 4500)
+        } else {
+            actions = collectPendingActions(chat: chat, transcript: nil, stopBtn: stopBtn, maxNodes: 3000)
         }
 
         let promptReady = (promptEl != nil) && !busy
-        return TurnSignal(busy: busy, promptReady: promptReady, assistantCount: assistantCount,
-                          completionAnchors: completionAnchors, tailSignature: tailSig, pendingActions: actions)
+        return TurnSignal(busy: busy, promptReady: promptReady, hasActiveProgress: hasActiveProgress, hasBusyTail: hasBusyTail,
+                          assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig, pendingActions: actions)
     }
 }
 
@@ -1386,7 +1464,17 @@ struct WaitOutcome {
     let waitingForAction: Bool
     let stalled: Bool
     let idleSec: Int
+    let stickyStop: Bool
     let snapshot: WindowSnapshot
+
+    init(completed: Bool, waitingForAction: Bool, stalled: Bool, idleSec: Int, stickyStop: Bool = false, snapshot: WindowSnapshot) {
+        self.completed = completed
+        self.waitingForAction = waitingForAction
+        self.stalled = stalled
+        self.idleSec = idleSec
+        self.stickyStop = stickyStop
+        self.snapshot = snapshot
+    }
 }
 
 func waitForTurnCompletion(
@@ -1407,10 +1495,12 @@ func waitForTurnCompletion(
     var interval: TimeInterval = 0.20
     var sawBusy = !requireChange
     var stableSince: Date? = nil
+    var blockingSince: Date? = nil
     var lastTailSig = beforeSignal.tailSignature
     var lastFlushTime = startTime
     var lastActivityAt = startTime
     let beforeBlockingIds = beforeSignal.blockingKeys
+    let stickyStopIdleSec: TimeInterval = 15.0
 
     func activityKey(_ sig: TurnSignal) -> String {
         return "\(sig.busy)|\(sig.assistantCount)|\(sig.completionAnchors)|\(sig.tailSignature)|\(sig.blockingKeys.count)|\(fileActivityFingerprint(watchFile))"
@@ -1529,15 +1619,32 @@ func waitForTurnCompletion(
             lastTailSig = sig.tailSignature
         }
 
-        if !newBlocking.isEmpty {
-            if let since = stableSince, Date().timeIntervalSince(since) >= 0.85 {
-                return WaitOutcome(completed: false, waitingForAction: true, stalled: false, idleSec: 0,
-                                   snapshot: adapter.inspectWindow(app: app, window: window, index: windowIndex))
+        // Dedicated blocking-card timer (independent of stableSince, because Cursor keeps Stop visible during AskQuestion/approvals)
+        let activeBlocking = sig.blockingKeys.subtracting(beforeBlockingIds)
+        if !activeBlocking.isEmpty {
+            if let bSince = blockingSince {
+                if Date().timeIntervalSince(bSince) >= 0.85 {
+                    return WaitOutcome(completed: false, waitingForAction: true, stalled: false, idleSec: 0,
+                                       snapshot: adapter.inspectWindow(app: app, window: window, index: windowIndex))
+                }
+            } else {
+                blockingSince = Date()
             }
-            if stableSince == nil { stableSince = Date() }
+        } else {
+            blockingSince = nil
         }
 
         let idle = Date().timeIntervalSince(lastActivityAt)
+
+        // Sticky-stop guard: if a completed turn leaves a ghost Stop button with zero DOM/watchFile activity,
+        // a new completion anchor, a new reply, no active progress/busy-tail marker, and no pending card, finish cleanly.
+        if sig.busy && !sig.hasActiveProgress && !sig.hasBusyTail && activeBlocking.isEmpty &&
+           sig.completionAnchors > beforeSignal.completionAnchors && hasReplyIn(sig) && idle >= stickyStopIdleSec {
+            return WaitOutcome(completed: true, waitingForAction: false, stalled: false, idleSec: Int(idle),
+                               stickyStop: true,
+                               snapshot: adapter.inspectWindow(app: app, window: window, index: windowIndex))
+        }
+
         if stallTimeoutSec > 0 && idle >= TimeInterval(stallTimeoutSec) {
             let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
             return WaitOutcome(completed: false, waitingForAction: !finalSnap.blockingActions.isEmpty,
@@ -1581,6 +1688,9 @@ func snapshotSummaryDict(_ s: WindowSnapshot, geometry: WindowGeometryInfo? = ni
         "turns": selectedTurns.map { $0.toDict() },
         "pendingActions": s.pendingActions.map { $0.toDict() }
     ]
+    if s.domTruncated {
+        out["domTruncated"] = true
+    }
     if let g = geometry {
         out["windowState"] = g.state
         out["minimized"] = g.minimized
@@ -1588,6 +1698,140 @@ func snapshotSummaryDict(_ s: WindowSnapshot, geometry: WindowGeometryInfo? = ni
         out["occlusionRatio"] = (g.occlusionRatio * 100.0).rounded() / 100.0
     }
     return out
+}
+
+func normalizeChatTitle(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.lowercased().hasPrefix("chat:") {
+        s = String(s.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return s.lowercased()
+}
+
+func isPlaceholderChatTitle(_ raw: String) -> Bool {
+    let norm = normalizeChatTitle(raw)
+    return norm.isEmpty || norm == "new agent" || norm == "new chat" || norm == "new session"
+}
+
+func chatTitlesMatch(_ actual: String, _ expected: String) -> Bool {
+    let a = normalizeChatTitle(actual)
+    let e = normalizeChatTitle(expected)
+    if e.isEmpty || a.isEmpty { return false }
+    if a == e { return true }
+    if isPlaceholderChatTitle(a) { return false }
+    return a.contains(e) || e.contains(a)
+}
+
+struct OpenChatOutcome {
+    let ok: Bool
+    let alreadyOpen: Bool
+    let openedTitle: String
+    let snapshot: WindowSnapshot
+    let error: String?
+    let errorClass: String?
+    let hint: String?
+    let extra: [String: Any]
+}
+
+func openChatInWindow(
+    adapter: DesktopAppAdapter,
+    app: NSRunningApplication,
+    window: AXUIElement,
+    snap: WindowSnapshot,
+    query: String,
+    restoreFocus: Bool
+) -> OpenChatOutcome {
+    let items = adapter.listChats(window: window)
+    let cleanQuery = query.lowercased().hasPrefix("chat:")
+        ? String(query.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        : query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let exact = items.filter { $0.title.caseInsensitiveCompare(cleanQuery) == .orderedSame }
+    let matches = exact.isEmpty ? items.filter { $0.title.localizedCaseInsensitiveContains(cleanQuery) } : exact
+    if matches.isEmpty {
+        return OpenChatOutcome(
+            ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+            error: "No chat matching '\(cleanQuery)' in \(snap.appName) window '\(snap.windowTitle)'",
+            errorClass: items.isEmpty ? "ui_drift" : "target_error",
+            hint: "Only sidebar rows currently rendered are visible; expand the section or scroll the list, then retry. Run 'chats' to list them.",
+            extra: ["available": Array(items.prefix(30).map { $0.title })]
+        )
+    }
+    if matches.count > 1 {
+        return OpenChatOutcome(
+            ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+            error: "\(matches.count) chats match '\(cleanQuery)'",
+            errorClass: "ambiguous",
+            hint: "Pass a longer or exact --title.",
+            extra: ["candidates": matches.map { $0.title }]
+        )
+    }
+    let target = matches[0]
+    let alreadyActive = snap.chatTitle.isEmpty
+        ? target.selected
+        : chatTitlesMatch(snap.chatTitle, target.title)
+    if alreadyActive {
+        return OpenChatOutcome(
+            ok: true, alreadyOpen: true, openedTitle: target.title, snapshot: snap,
+            error: nil, errorClass: nil, hint: nil, extra: [:]
+        )
+    }
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: window)
+    var opened = false
+    if target.pressable {
+        opened = AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+    } else {
+        if !CGPreflightPostEventAccess() {
+            return OpenChatOutcome(
+                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                error: "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
+                errorClass: "permission",
+                hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
+                extra: [:]
+            )
+        }
+        guard activateWindowAndVerifyFrontmost(app: app, window: window) else {
+            return OpenChatOutcome(
+                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                error: "Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.",
+                errorClass: "target_error", hint: nil, extra: [:]
+            )
+        }
+        AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
+        Thread.sleep(forTimeInterval: 0.25)
+        let titleClickTarget = findFirst(target.element, maxDepth: 6, maxNodes: 20, match: {
+            guard axRole($0) == "AXStaticText" else { return false }
+            let f = axWindowFrame($0)
+            return f.width > 4 && f.height > 4 && !axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })
+        clickCenter(of: titleClickTarget ?? target.element)
+        opened = true
+    }
+    var after = snap
+    var switched = false
+    for attempt in 0..<15 {
+        Thread.sleep(forTimeInterval: 0.2)
+        after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+        if chatTitlesMatch(after.chatTitle, target.title) { switched = true; break }
+        if attempt == 4 && !target.pressable {
+            // Nested or previously-selected monaco-list rows may focus on single click without activating; Return opens the focused row.
+            sendKey(36)
+        }
+    }
+    if restoreFocus && !target.pressable {
+        restoreCtx.restoreFocusNow()
+        restoreCtx.restoreMinimizedAndHidden()
+    }
+    if opened && switched {
+        return OpenChatOutcome(
+            ok: true, alreadyOpen: false, openedTitle: target.title, snapshot: after,
+            error: nil, errorClass: nil, hint: nil, extra: [:]
+        )
+    }
+    return OpenChatOutcome(
+        ok: false, alreadyOpen: false, openedTitle: target.title, snapshot: after,
+        error: "Activated '\(target.title)' but the window did not switch to that chat",
+        errorClass: "target_error", hint: nil, extra: [:]
+    )
 }
 
 func pressSendButtonIfEnabled(_ sbtn: AXUIElement?) -> Bool {
@@ -1696,59 +1940,17 @@ case "open-chat":
     guard let query = argVal("--title"), !query.isEmpty else { fail("open-chat requires --title <substring>") }
     let restoreFocus = !hasFlag("--no-restore-focus")
     let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
-    let items = adapter.listChats(window: win)
-    let exact = items.filter { $0.title.caseInsensitiveCompare(query) == .orderedSame }
-    let matches = exact.isEmpty ? items.filter { $0.title.localizedCaseInsensitiveContains(query) } : exact
-    if matches.isEmpty {
-        fail("No chat matching '\(query)' in \(snap.appName) window '\(snap.windowTitle)'",
-             hint: "Only sidebar rows currently rendered are visible; expand the section or scroll the list, then retry. Run 'chats' to list them.",
-             errorClass: items.isEmpty ? "ui_drift" : "target_error",
-             extra: ["available": items.prefix(30).map { $0.title }])
+    let res = openChatInWindow(adapter: adapter, app: app, window: win, snap: snap, query: query, restoreFocus: restoreFocus)
+    if !res.ok {
+        fail(res.error ?? "Failed to open chat '\(query)'", hint: res.hint, errorClass: res.errorClass, extra: res.extra)
     }
-    if matches.count > 1 {
-        fail("\(matches.count) chats match '\(query)'", hint: "Pass a longer or exact --title.", errorClass: "ambiguous", extra: ["candidates": matches.map { $0.title }])
-    }
-    let target = matches[0]
-    if target.selected || snap.chatTitle.localizedCaseInsensitiveContains(target.title) {
-        var out = snapshotSummaryDict(snap, geometry: inspectWindowGeometry(app: app, window: win), maxTurns: 2)
-        out["ok"] = true; out["action"] = "open-chat"; out["opened"] = target.title; out["alreadyOpen"] = true
-        emitJson(out)
-        finish(0)
-    }
-    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
-    var opened = false
-    if target.pressable {
-        opened = AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
-    } else {
-        if !CGPreflightPostEventAccess() {
-            fail("macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
-                 hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
-                 errorClass: "permission")
-        }
-        guard activateWindowAndVerifyFrontmost(app: app, window: win) else {
-            fail("Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.")
-        }
-        AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
-        Thread.sleep(forTimeInterval: 0.25)
-        clickCenter(of: target.element)
-        opened = true
-    }
-    var after = snap
-    var switched = false
-    for _ in 0..<15 {
-        Thread.sleep(forTimeInterval: 0.2)
-        after = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        if after.chatTitle.localizedCaseInsensitiveContains(target.title) { switched = true; break }
-    }
-    if restoreFocus && !target.pressable {
-        restoreCtx.restoreFocusNow()
-        restoreCtx.restoreMinimizedAndHidden()
-    }
-    var out = snapshotSummaryDict(after, geometry: inspectWindowGeometry(app: app, window: win), maxTurns: 2)
-    out["ok"] = opened && switched; out["action"] = "open-chat"; out["opened"] = target.title
-    if !switched { out["error"] = "Activated '\(target.title)' but the window did not switch to that chat" }
+    var out = snapshotSummaryDict(res.snapshot, geometry: inspectWindowGeometry(app: app, window: win), maxTurns: 2)
+    out["ok"] = true
+    out["action"] = "open-chat"
+    out["opened"] = res.openedTitle
+    if res.alreadyOpen { out["alreadyOpen"] = true }
     emitJson(out)
-    finish(opened && switched ? 0 : 1)
+    finish(0)
 
 case "new-chat":
     guard let appKey = argVal("--app") else { fail("new-chat requires --app cursor|vscode") }
@@ -1854,6 +2056,7 @@ case "click":
     out["clicked"] = act.label
     out["completed"] = outcome.completed
     out["waitingForAction"] = outcome.waitingForAction
+    if outcome.stickyStop { out["stickyStop"] = true }
     out["ok"] = outcome.completed || outcome.waitingForAction
     if !outcome.completed && !outcome.waitingForAction {
         out["stalled"] = outcome.stalled
@@ -1872,6 +2075,7 @@ case "send":
         fail("Could not read non-empty UTF-8 payload from \(filePath)")
     }
     let verifyNeedle = argVal("--verify") ?? String(payload.prefix(28))
+    let expectedChat = argVal("--expected-chat")
     let waitSec = Int(argVal("--wait") ?? "0") ?? 0
     let stallSec = Int(argVal("--stall-timeout") ?? "120") ?? 120
     let watchFile = argVal("--watch-file")
@@ -1883,6 +2087,32 @@ case "send":
     let geomBefore = inspectWindowGeometry(app: app, window: win)
 
     var snap = initialSnap
+    var chatRebound = false
+    if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatTitlesMatch(snap.chatTitle, exp) {
+        let rebindRes = openChatInWindow(adapter: adapter, app: app, window: win, snap: snap, query: exp, restoreFocus: false)
+        if !rebindRes.ok {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            var driftExtra = rebindRes.extra
+            driftExtra["expectedChat"] = exp
+            driftExtra["actualChat"] = snap.chatTitle
+            fail(
+                "Session drifted: expected chat '\(exp)', but window '\(snap.windowTitle)' is showing '\(snap.chatTitle)' and auto-rebind failed (\(rebindRes.error ?? "not found")).",
+                hint: "Run 'rebind --session <handle>' or switch back to '\(exp)' in the sidebar before sending.",
+                errorClass: "session_drifted",
+                extra: driftExtra
+            )
+        }
+        snap = rebindRes.snapshot
+        chatRebound = !rebindRes.alreadyOpen
+        if chatRebound && restoreFocus {
+            // If ax_background succeeds below without focus fallback, restore focus cleanly afterwards
+            // (focus_paste_restore will also restore focus at the end)
+            restoreCtx.restoreFocusNow()
+        }
+    }
     var unminimizedForRecovery = false
     if (!snap.hasChatPanel || snap.promptElement == nil) && (restoreCtx.wasMinimized || restoreCtx.wasHidden) {
         if !allowFocusFallback {
@@ -2035,17 +2265,20 @@ case "send":
             restoreCtx.restoreMinimizedAndHidden()
         }
         let geomAfter = inspectWindowGeometry(app: app, window: win)
-        emitJson([
+        var outNow: [String: Any] = [
             "ok": submitted,
             "app": snap.appKey,
             "window": snap.windowTitle,
+            "chatTitle": snap.chatTitle,
             "sendMethod": sendMethod,
             "windowStateBefore": geomBefore.state,
             "windowStateAfter": geomAfter.state,
             "sent": submitted,
             "waited": false,
             "baseline": baselineDict(beforeSignal)
-        ])
+        ]
+        if chatRebound { outNow["chatRebound"] = true }
+        emitJson(outNow)
         finish(submitted ? 0 : 1)
     }
 
@@ -2064,6 +2297,8 @@ case "send":
     out["windowStateBefore"] = geomBefore.state
     out["windowStateAfter"] = geomAfter.state
     out["sent"] = true
+    if chatRebound { out["chatRebound"] = true }
+    if outcome.stickyStop { out["stickyStop"] = true }
     out["baseline"] = baselineDict(beforeSignal)
     out["completed"] = outcome.completed
     out["waitingForAction"] = outcome.waitingForAction
@@ -2096,7 +2331,7 @@ case "wait":
     let sig0 = adapter.inspectTurnSignal(window: win)
     // With a pre-send baseline, an idle DOM may just mean the response has not started yet
     let baseline: TurnSignal? = argVal("--baseline-count").flatMap { Int($0) }.map { count in
-        TurnSignal(busy: false, promptReady: true, assistantCount: count,
+        TurnSignal(busy: false, promptReady: true, hasActiveProgress: false, hasBusyTail: false, assistantCount: count,
                    completionAnchors: Int(argVal("--baseline-anchors") ?? "0") ?? 0,
                    tailSignature: argVal("--baseline-tail") ?? "", pendingActions: [])
     }
@@ -2132,6 +2367,7 @@ case "wait":
     var out = snapshotSummaryDict(outcome.snapshot, geometry: geomAfter, maxTurns: 2)
     out["completed"] = outcome.completed
     out["waitingForAction"] = outcome.waitingForAction
+    if outcome.stickyStop { out["stickyStop"] = true }
     if outcome.waitingForAction {
         out["ok"] = true
         emitJson(out)

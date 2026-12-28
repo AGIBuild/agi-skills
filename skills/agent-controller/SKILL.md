@@ -13,8 +13,8 @@ Drive **Cursor Desktop** (`cursor`) and **VS Code / GitHub Copilot Desktop** (`v
 ## Ownership & Architecture Boundaries
 
 - **Two-Tier Control Surface (Deterministic Fast-Path + Inspectable Escape Hatch):**
-  - **L1 Fast-Path (`start`, `send`, `wait`, `click`, `cancel`, `chats`):** Default `--transport desktop`. The Swift OS engine (`scripts/desktop-ax-driver.swift`) evaluates declarative per-app specs (`scripts/adapters/*.json`), tracks DOM + native disk file activity purely in tool code (0 LLM tokens for polling), and handles **top**, **behind**, **minimized**, and **occluded** windows. Pass `--transport cli` only on non-macOS hosts, headless CI, or when desktop permission is unavailable.
-  - **Authoritative Native Store (`read`, `sessions`, `subagents`, post-turn reconcile):** Reads turns and parallel subagent trees directly from disk (`store_path`: Copilot `events.jsonl`, Cursor `agent-transcripts/` / Molten SQLite).
+  - **L1 Fast-Path (`start`, `rebind`, `send`, `wait`, `click`, `cancel`, `chats`):** Default `--transport desktop`. The Swift OS engine (`scripts/desktop-ax-driver.swift`) evaluates declarative per-app specs (`scripts/adapters/*.json`), enforces an atomic Chat Title Guard on `send` (auto-rebinding if the window drifted to another chat, or failing closed with `session_drifted`), tracks DOM + per-session disk file activity purely in tool code (0 LLM tokens for polling), and handles **top**, **behind**, **minimized**, and **occluded** windows. Pass `--transport cli` only on non-macOS hosts, headless CI, or when desktop permission is unavailable.
+  - **Authoritative Native Store (`read`, `sessions`, `subagents`, post-turn reconcile):** Reads turns and parallel subagent trees directly from disk (`store_path`: Copilot `events.jsonl`, Cursor/Grok Build per-session `agent-transcripts/<id>/<id>.jsonl` + `subagents/*.jsonl` + `subagent-links.json`, fallback Molten SQLite).
   - **L2 Escape Hatch (`inspect`, `act`, `store_path`):** If an IDE update causes `error_class: ui_drift` or `schema_unsupported`, never guess or loop—run `inspect --target <app> --query <substr>` to see live AX nodes with dot-paths, use `act` or update `scripts/adapters/<app>.json`, or read `store_path` directly.
 - **Stall-Based Liveness & Async Dispatch:** `send`/`wait` stay alive while DOM or `store_path` changes (hard cap default `1800`s) and abort with exit `2` (`error_class: stalled`) only after `--stall-timeout` (default `120`s) of zero progress. Pass `--timeout 0` on `send` for non-blocking dispatch, then `wait`.
 - **Never Auto-Approve Cards Without User Intent:** Approval/question cards exit `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
@@ -59,22 +59,27 @@ python3 scripts/agent_controller.py start --target copilot                      
 # Send follow-up (--prompt - reads multi-line text from stdin; --reply-only strips JSON wrapper):
 python3 scripts/agent_controller.py send --session "<session>" --prompt "Proceed with option B."
 
-# Read full history from native store by session handle OR direct native --session-id (no window needed):
+# Re-attach an existing handle to its original chat/window without resetting turn count or ledger:
+python3 scripts/agent_controller.py rebind --session "<session>"
+
+# Read full history from native store by session handle OR direct native --session-id (no window needed), or live UI:
 python3 scripts/agent_controller.py read --session "<session>" --turns 6
 python3 scripts/agent_controller.py read --target copilot --session-id "<uuid>" --turns 10 --include-subagents
+python3 scripts/agent_controller.py read --target cursor --source ui --turns 4
 
 # List subagents spawned by a session, or inspect ONE subagent's full prompt/turns/result by --agent-id:
-python3 scripts/agent_controller.py subagents --target copilot --session-id "<uuid>"
+python3 scripts/agent_controller.py subagents --target cursor --session-id "<uuid>"
 python3 scripts/agent_controller.py subagents --target copilot --session-id "<uuid>" --agent-id "<toolCallId_or_name>" --include-tools
 ```
 
 Act strictly on deterministic exit codes and `error_class`:
-- **`0`**: Turn finished & authoritative reply returned (`reply_source`, `target_session_id`, `store_path`, `subagents_spawned`).
+- **`0`**: Turn finished & authoritative reply returned (`reply_source`, `target_session_id`, `store_path`, `subagents_spawned`; watch for `dom_newer_than_store`, `dom_truncated`, or `sticky_stop`).
 - **`4`**: Paused on interactive card (`waiting_for_action: true`, `pendingActions`; call `click` only when authorized).
 - **`2`**: Stalled (`error_class: stalled`, no activity for `--stall-timeout`s) or hard `--timeout` reached—resume with `wait`, inspect with `read`/`inspect`, or `cancel`.
 - **`3`**: `max_turns` circuit breaker tripped—stop and report to the user.
 - **`1`**: Branch on `error_class`:
   - `permission` → follow **Accessibility Consent** below (never silently switch transport).
+  - `session_drifted` → window switched away from the session's chat and auto-rebind could not locate it in the sidebar; scroll/expand the sidebar and run `rebind --session "<session>"`.
   - `ui_drift` → run `inspect --target <app> --query <substr>` (and `act` / patch `scripts/adapters/<app>.json`); do not blindly retry L1.
   - `schema_unsupported` → read `store_path` directly or pass `--source ui`.
   - `busy` / `ambiguous` / `target_error` / `config` → read `error` + `hint`.

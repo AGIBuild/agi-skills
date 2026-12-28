@@ -31,7 +31,7 @@
         "outline-tree"
       ]
     },
-    "source": "desc",
+    "source": "text_or_desc",
     "maxDepth": 36,
     "maxNodes": 3000
   },
