@@ -8,6 +8,7 @@
 5. [Interactive Cards (`exit 4`) & `click` / `cancel`](#5-interactive-cards-exit-4--click--cancel)
 6. [Built-In 4-Scenario Verification Matrix (`verify-matrix`)](#6-built-in-4-scenario-verification-matrix-verify-matrix)
 7. [Troubleshooting](#7-troubleshooting)
+8. [Driver Identity, Spec-Driven Adapters & L2 Escape Hatch](#8-driver-identity-spec-driven-adapters--l2-escape-hatch)
 
 ---
 
@@ -97,8 +98,17 @@ The harness uses native Swift `window-op` (zero AppleScript) to arrange each geo
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `AXIsProcessTrusted=false` or `accessibilityTrusted: false` | Host IDE/terminal running `agent_controller.py` lacks macOS Accessibility permission (macOS grants TCC per host app, e.g., `Visual Studio Code.app` vs `Cursor.app` / `Grok Build.app`) | Enable the host app in **System Settings -> Privacy & Security -> Accessibility**, restart the host app if needed, or pass `--transport cli`. |
+| `AXIsProcessTrusted=false`, `CGPreflightPostEventAccess=false`, or `accessibilityTrusted`/`postEventTrusted: false` | The driver `~/.cache/agent-controller/AgentControllerDriver.app` lacks Accessibility and/or Input Monitoring (first install, or its identifier changed) | Run `grant-accessibility` (guides both panes, waits for the grant). See §8. |
 | `does not expose an active Chat prompt` | Chat sidebar is closed or target window is on welcome screen | Open the Chat/Agent panel in the target app, or pass `--window "<title>"`. |
 | `Self-control guard blocked targeting '...'` | Trying to drive the same Desktop IDE hosting your current session | Drive the *other* IDE (e.g., VS Code -> `cursor`, or Cursor -> `vscode`), use `--transport cli`, or pass `--allow-self-control` only when targeting an isolated second window. |
 | VS Code shows "Screen Reader Optimized" banner | Electron requires `AXEnhancedUserInterface = true` to expose the DOM AX tree | Add `"editor.accessibilitySupport": "off"` to VS Code `settings.json`. `desktop-ax-driver` fully supports Monaco paste readback verification under this setting. |
 | `exit_code: 2` (`wait_timeout`) | Target is still streaming or waiting on an unrecognized custom UI dialog | Run `read --session "<session>"` or `status --session "<session>"` to inspect current state, then `click` or `cancel`. |
+
+---
+
+## 8. Driver Identity, Spec-Driven Adapters & L2 Escape Hatch
+
+- **One-Time Permission:** The driver is its own app (`AgentControllerDriver.app`, id `com.agibuild.agent-controller-driver`), ad-hoc signed with an **identifier-only designated requirement** so rebuilds and skill updates preserve Accessibility + Input Monitoring grants (**grant once**).
+  - **Trade-off:** any local code signed with that identifier inherits the grant without a prompt. Upgrade path: per-machine self-signed cert requiring `certificate leaf = H"<hash>"` (see `ponytail:` note in `desktop_transport.py`). Never change the identifier casually.
+- **Declarative Adapters (`scripts/adapters/*.json`):** Per-IDE AX selectors live in JSON specs loaded at runtime (`--adapters-dir`), decoupled from the compiled Swift OS engine. Fixing UI drift or adding a new IDE does not require recompiling Swift.
+- **L2 Escape Hatch (`inspect` / `act`):** When L1 fails with `error_class: ui_drift`, run `inspect --target <app> --query <substr>` to dump bounded AX nodes with dot-paths (`0.2.1.4`) and act via `act --path <path> --op press|click|focus-paste` (same 3-point focus guard and clipboard preservation). When `session_reader` returns `error_class: schema_unsupported`, read the returned `store_path` directly.

@@ -2,39 +2,98 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .models import (
+    DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    DEFAULT_DESKTOP_TIMEOUT_SEC,
     DESKTOP_ALIASES,
     DESKTOP_TARGETS,
     EXIT_ERROR,
+    EXIT_TIMEOUT,
     cache_dir,
     parse_json_stream,
     scripts_dir,
 )
 
+_HEARTBEAT_SEC = 15  # silence longer than this on a long driver call looks like a hang
+_AX_PATH_RE = re.compile(r"^0(\.\d+){0,95}$")
+
+
+def adapters_dir() -> Path:
+    return scripts_dir() / "adapters"
+
+
+def load_adapter_keys() -> tuple[set[str], dict[str, str]]:
+    """Read available adapter keys & aliases from scripts/adapters/*.json (falls back to built-in constants)."""
+    keys: set[str] = set(DESKTOP_TARGETS)
+    aliases: dict[str, str] = dict(DESKTOP_ALIASES)
+    adir = adapters_dir()
+    if adir.is_dir():
+        for f in sorted(adir.glob("*.json")):
+            try:
+                spec = json.loads(f.read_text(encoding="utf-8"))
+                k = str(spec.get("key") or "").strip().lower()
+                if k:
+                    keys.add(k)
+                    for a in spec.get("aliases") or []:
+                        al = str(a).strip().lower()
+                        if al:
+                            aliases[al] = k
+            except (OSError, json.JSONDecodeError):
+                continue
+    return keys, aliases
+
 
 def normalize_desktop_target(target: str) -> str:
     low = target.lower()
-    mapped = DESKTOP_ALIASES.get(low, low)
-    if mapped not in DESKTOP_TARGETS:
-        raise ValueError(f"Unsupported desktop target '{target}'. Supported Tier 1 desktop apps: cursor, vscode (alias: copilot).")
+    keys, aliases = load_adapter_keys()
+    mapped = aliases.get(low, low)
+    if mapped not in keys:
+        raise ValueError(f"Unsupported desktop target '{target}'. Loaded desktop adapters: {', '.join(sorted(keys))}.")
     return mapped
+
+
+def validate_ax_path(path: str) -> bool:
+    return bool(_AX_PATH_RE.match(path))
 
 
 def swift_source_path() -> Path:
     return scripts_dir() / "desktop-ax-driver.swift"
 
 
+_DRIVER_ID = "com.agibuild.agent-controller-driver"
+# ponytail: an identifier-only designated requirement keeps the user's macOS grant (Accessibility / Input Monitoring)
+# valid across every rebuild and skill update -> grant once. Ceiling: any local code signed with this identifier
+# inherits the grant. Upgrade path: sign with a per-machine self-signed cert and require `certificate leaf = H"<hash>"`.
+_STABLE_REQUIREMENT = f'designated => identifier "{_DRIVER_ID}"'
+
+
+def _has_stable_requirement(app: Path) -> bool:
+    out = subprocess.run(["codesign", "-d", "-r-", str(app)], capture_output=True, text=True, check=False)
+    return _DRIVER_ID in (out.stdout + out.stderr) and "cdhash" not in (out.stdout + out.stderr)
+
+
+def driver_app_path() -> Path:
+    """The driver ships as its own .app so macOS TCC grants (Accessibility, Input Monitoring) attach to a
+    stable identity instead of whatever detached helper (e.g. an agent daemon) happens to run the controller."""
+    return cache_dir() / "AgentControllerDriver.app"
+
+
 def driver_binary_path() -> Path:
-    return cache_dir() / "bin" / "desktop-ax-driver"
+    return driver_app_path() / "Contents" / "MacOS" / "desktop-ax-driver"
 
 
 def find_swiftc() -> str | None:
@@ -72,6 +131,13 @@ def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, 
 
     bin_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = bin_path.with_suffix(".tmp")
+    if bin_path.is_file() and not _has_stable_requirement(driver_app_path()):  # legacy cdhash-bound build: grants are void once
+        print(
+            "NOTICE: desktop driver re-signed with a stable identity; macOS needs Accessibility/Input Monitoring granted "
+            "ONE more time (never again after that). If the next call reports a missing permission, run "
+            "'python3 scripts/agent_controller.py grant-accessibility'.",
+            file=sys.stderr,
+        )
     print(f"Compiling desktop-ax-driver -> {bin_path}", file=sys.stderr)
     proc = subprocess.run(
         [swiftc, "-O", str(src), "-o", str(tmp_out)],
@@ -87,6 +153,23 @@ def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, 
 
     os.chmod(tmp_out, 0o755)
     tmp_out.replace(bin_path)
+    app = driver_app_path()
+    with (app / "Contents" / "Info.plist").open("wb") as fh:
+        plistlib.dump(
+            {
+                "CFBundleIdentifier": _DRIVER_ID,
+                "CFBundleName": "AgentControllerDriver",
+                "CFBundleExecutable": bin_path.name,
+                "CFBundlePackageType": "APPL",
+                "LSUIElement": True,
+            },
+            fh,
+        )
+    sign = subprocess.run(
+        ["codesign", "--force", "--sign", "-", f"-r={_STABLE_REQUIREMENT}", str(app)], capture_output=True, text=True, check=False
+    )
+    if sign.returncode != 0:
+        return None, f"codesign failed: {sign.stderr.strip()}"
     return bin_path, None
 
 
@@ -133,32 +216,63 @@ def invoke_driver(driver_args: list[str], *, timeout: int = 45) -> tuple[int, di
         return EXIT_ERROR, {"ok": False, "error": err or "Desktop driver unavailable"}
 
     args = list(driver_args)
+    if "--adapters-dir" not in args:
+        args += ["--adapters-dir", str(adapters_dir())]
     if "--compact" not in args:
         args.append("--compact")
 
-    proc = subprocess.run(
-        [str(bin_path)] + args,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    if proc.stderr.strip():
-        print(proc.stderr.strip(), file=sys.stderr)
+    # Launch via LaunchServices so the .app (not the caller's process tree) is the TCC client.
+    # `open -W` drops the exit code, so the driver mirrors it into AC_RC_FILE.
+    # The unique --run-id (ignored by the driver) lets us kill exactly our own instance on timeout.
+    run_id = uuid.uuid4().hex[:8]
+    with tempfile.TemporaryDirectory(prefix="agent_ctrl_drv_") as tmp:
+        out, err_f, rc_f = (Path(tmp) / n for n in ("out", "err", "rc"))
+        for f in (out, err_f):
+            f.touch()
+        proc = subprocess.Popen(
+            ["open", "-W", "-n", "-a", str(driver_app_path()), "--stdout", str(out), "--stderr", str(err_f),
+             "--env", f"AC_RC_FILE={rc_f}", "--args", *args, "--run-id", run_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        t0 = time.monotonic()
+        seen, next_beat = 0, t0 + _HEARTBEAT_SEC
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now - t0 > timeout:
+                # `open -W` does not stop the app it launched; kill our instance explicitly.
+                subprocess.run(["pkill", "-f", "--", f"run-id {run_id}"], check=False)
+                proc.wait()
+                return EXIT_TIMEOUT, {"ok": False, "error": f"desktop driver '{args[0]}' did not finish within {timeout}s; instance killed."}
+            text = err_f.read_text(errors="replace")  # stream driver stderr as it is produced
+            if len(text) > seen:
+                print(text[seen:], end="", file=sys.stderr, flush=True)
+                seen = len(text)
+            if now >= next_beat:
+                print(f"[driver] '{args[0]}' still running ({int(now - t0)}s / max {timeout}s)", file=sys.stderr, flush=True)
+                next_beat = now + _HEARTBEAT_SEC
+            time.sleep(0.5)
+        text = err_f.read_text(errors="replace")
+        if len(text) > seen:
+            print(text[seen:], end="", file=sys.stderr, flush=True)
+        stdout, stderr = out.read_text(errors="replace"), text.strip()
+        launch_err = (proc.stderr.read() or "").strip()
+        rc = int(rc_f.read_text()) if rc_f.is_file() else EXIT_ERROR
 
-    objs = parse_json_stream(proc.stdout)
+    objs = parse_json_stream(stdout)
     if objs:
-        return proc.returncode, objs[-1]
-    return proc.returncode, {
-        "ok": proc.returncode == 0,
-        "error": proc.stderr.strip() or f"desktop-ax-driver exited with {proc.returncode}",
-        "raw_output": proc.stdout.strip()[:1000],
+        return rc, objs[-1]
+    return rc, {
+        "ok": rc == 0,
+        "error": launch_err or stderr or f"desktop-ax-driver exited with {rc} without a result (crashed or failed to launch)",
+        "raw_output": stdout.strip()[:1000],
     }
 
 
-def desktop_discover(*, target: str | None = None) -> tuple[int, dict[str, Any]]:
-    args = ["discover"]
+def desktop_discover(*, target: str | None = None, prompt_permissions: bool = False) -> tuple[int, dict[str, Any]]:
+    args = ["discover"] + (["--prompt-permissions"] if prompt_permissions else [])
     if target:
         args += ["--app", normalize_desktop_target(target)]
     return invoke_driver(args, timeout=30)
@@ -201,7 +315,9 @@ def desktop_send(
     prompt: str,
     window: str | None = None,
     verify: str | None = None,
-    wait_sec: int = 180,
+    wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
+    stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    watch_file: str | None = None,
     restore_focus: bool = True,
     allow_focus_fallback: bool = True,
 ) -> tuple[int, dict[str, Any]]:
@@ -209,11 +325,16 @@ def desktop_send(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt)
-        args = ["send", "--app", normalize_desktop_target(target), "--file", tmp_file, "--wait", str(wait_sec)]
+        args = [
+            "send", "--app", normalize_desktop_target(target), "--file", tmp_file,
+            "--wait", str(wait_sec), "--stall-timeout", str(stall_timeout_sec),
+        ]
         if window:
             args += ["--window", window]
         if verify:
             args += ["--verify", verify]
+        if watch_file:
+            args += ["--watch-file", watch_file]
         if not restore_focus:
             args.append("--no-restore-focus")
         if not allow_focus_fallback:
@@ -230,18 +351,47 @@ def desktop_click(
     action_id: str | None = None,
     label: str | None = None,
     wait_sec: int = 0,
+    stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    watch_file: str | None = None,
     restore_focus: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    args = ["click", "--app", normalize_desktop_target(target), "--wait", str(wait_sec)]
+    args = [
+        "click", "--app", normalize_desktop_target(target),
+        "--wait", str(wait_sec), "--stall-timeout", str(stall_timeout_sec),
+    ]
     if window:
         args += ["--window", window]
     if action_id:
         args += ["--action-id", action_id]
     if label:
         args += ["--label", label]
+    if watch_file:
+        args += ["--watch-file", watch_file]
     if not restore_focus:
         args.append("--no-restore-focus")
     return invoke_driver(args, timeout=max(wait_sec + 30, 45))
+
+
+def desktop_chats(*, target: str, window: str | None = None) -> tuple[int, dict[str, Any]]:
+    args = ["chats", "--app", normalize_desktop_target(target)]
+    if window:
+        args += ["--window", window]
+    return invoke_driver(args, timeout=30)
+
+
+def desktop_open_chat(
+    *,
+    target: str,
+    title: str,
+    window: str | None = None,
+    restore_focus: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    args = ["open-chat", "--app", normalize_desktop_target(target), "--title", title]
+    if window:
+        args += ["--window", window]
+    if not restore_focus:
+        args.append("--no-restore-focus")
+    return invoke_driver(args, timeout=45)
 
 
 def desktop_cancel(*, target: str, window: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -255,13 +405,20 @@ def desktop_wait(
     *,
     target: str,
     window: str | None = None,
-    wait_sec: int = 180,
+    wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
+    stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    watch_file: str | None = None,
     restore_focus: bool = True,
     baseline: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    args = ["wait", "--app", normalize_desktop_target(target), "--wait", str(wait_sec)]
+    args = [
+        "wait", "--app", normalize_desktop_target(target),
+        "--wait", str(wait_sec), "--stall-timeout", str(stall_timeout_sec),
+    ]
     if window:
         args += ["--window", window]
+    if watch_file:
+        args += ["--watch-file", watch_file]
     if not restore_focus:
         args.append("--no-restore-focus")
     if baseline:
@@ -271,6 +428,65 @@ def desktop_wait(
             "--baseline-tail", str(baseline.get("tailSignature", "")),
         ]
     return invoke_driver(args, timeout=max(wait_sec + 30, 60))
+
+
+def desktop_inspect(
+    *,
+    target: str,
+    window: str | None = None,
+    query: str | None = None,
+    max_depth: int = 56,
+    max_nodes: int = 400,
+) -> tuple[int, dict[str, Any]]:
+    args = [
+        "inspect", "--app", normalize_desktop_target(target),
+        "--max-depth", str(max_depth), "--max-nodes", str(max_nodes),
+    ]
+    if window:
+        args += ["--window", window]
+    if query:
+        args += ["--query", query]
+    return invoke_driver(args, timeout=30)
+
+
+def desktop_act(
+    *,
+    target: str,
+    path: str,
+    op: str,
+    window: str | None = None,
+    text: str | None = None,
+    replace: bool = False,
+    restore_focus: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    if not validate_ax_path(path):
+        return EXIT_ERROR, {
+            "ok": False,
+            "errorClass": "config",
+            "error": f"Invalid --path '{path}': expected dot-separated indices starting with 0 (e.g. '0.2.1.4').",
+        }
+    if op not in ("press", "click", "focus-paste"):
+        return EXIT_ERROR, {"ok": False, "errorClass": "config", "error": f"Unsupported --op '{op}'."}
+    tmp_file: str | None = None
+    try:
+        args = ["act", "--app", normalize_desktop_target(target), "--path", path, "--op", op]
+        if window:
+            args += ["--window", window]
+        if op == "focus-paste":
+            if not text:
+                return EXIT_ERROR, {"ok": False, "errorClass": "config", "error": "act --op focus-paste requires --prompt/--text."}
+            fd, tmp_file = tempfile.mkstemp(prefix="agent_ctrl_act_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            args += ["--file", tmp_file]
+            if replace:
+                args.append("--replace")
+        if not restore_focus:
+            args.append("--no-restore-focus")
+        return invoke_driver(args, timeout=30)
+    finally:
+        if tmp_file:
+            Path(tmp_file).unlink(missing_ok=True)
 
 
 def desktop_window_op(

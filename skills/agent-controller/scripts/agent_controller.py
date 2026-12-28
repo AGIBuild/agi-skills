@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,6 +34,7 @@ from controller import cli_fallback, desktop_transport, matrix_verify, session_r
 from controller.models import (
     ALL_CLI_TARGETS,
     DEFAULT_CLI_TIMEOUT_SEC,
+    DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
     DEFAULT_DESKTOP_TIMEOUT_SEC,
     DEFAULT_MAX_REPLY_CHARS,
     DEFAULT_MAX_TURNS,
@@ -47,6 +49,17 @@ from controller.models import (
     emit_json,
     prune_empty,
 )
+
+
+def _driver_error_class(res: dict[str, Any] | None, *, default: str | None = None) -> str | None:
+    if isinstance(res, dict):
+        ec = res.get("errorClass") or res.get("error_class")
+        if ec:
+            return str(ec)
+        err = str(res.get("error") or "")
+        if "AXIsProcessTrusted=false" in err or "CGPreflightPostEventAccess=false" in err:
+            return "permission"
+    return default
 
 
 def _is_pretty(args: argparse.Namespace) -> bool:
@@ -121,12 +134,14 @@ def cmd_discover(args: argparse.Namespace) -> int:
     desktop_apps: list[dict[str, Any]] = []
     desktop_err: dict[str, Any] = {}
     ax_trusted: bool | None = None
+    post_trusted: bool | None = None
     ax_hint: str | None = None
     if platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover(target=args.target)
         if rc == 0 and res.get("ok"):
             if "accessibilityTrusted" in res:
                 ax_trusted = bool(res["accessibilityTrusted"])
+            post_trusted = res.get("postEventTrusted")
             if res.get("hint"):
                 ax_hint = str(res["hint"])
             for app in res.get("apps", []):
@@ -144,8 +159,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
         "caller": desktop_transport.detect_caller_desktop_host(),
         "apps": desktop_apps,
     }
-    if ax_trusted is False:
-        payload["accessibilityTrusted"] = False
+    if ax_trusted is False or post_trusted is False:
+        if ax_trusted is False:
+            payload["accessibilityTrusted"] = False
+        if post_trusted is False:
+            payload["postEventTrusted"] = False
         if ax_hint:
             payload["hint"] = ax_hint
     if desktop_err:
@@ -157,6 +175,73 @@ def cmd_discover(args: argparse.Namespace) -> int:
         }
     emit_json(prune_empty(payload, keep_keys=("ok", "apps")), pretty=pretty)
     return EXIT_OK
+
+
+def cmd_chats(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    rc, res = desktop_transport.desktop_chats(target=args.target, window=args.window)
+    if rc != 0 or not res.get("ok"):
+        return emit_error(str(res.get("error") or "Failed to list chats."), hint=res.get("hint"), code=rc or EXIT_ERROR, pretty=pretty)
+    emit_json(
+        prune_empty(
+            {
+                "ok": True,
+                "window": res.get("window"),
+                "current": res.get("currentChat"),
+                "chats": [("* " if c.get("selected") else "") + c["title"] for c in res.get("chats", [])],
+            },
+            keep_keys=("ok", "chats"),
+        ),
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
+# discover flag -> (Settings pane name, deep link). Order matters: Accessibility first.
+_PERMISSION_PANES = {
+    "accessibilityTrusted": ("Accessibility", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+    "postEventTrusted": ("Input Monitoring", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"),
+}
+
+
+def cmd_grant_accessibility(args: argparse.Namespace) -> int:
+    """Guide the user through macOS Accessibility consent: open the pane, then poll until granted."""
+    pretty = _is_pretty(args)
+    if platform.system() != "Darwin":
+        return emit_error("Accessibility permission only applies to macOS.", hint="Use --transport cli.", pretty=pretty)
+
+    def first_missing(prompt: bool = False) -> str | None:
+        _, res = desktop_transport.desktop_discover(prompt_permissions=prompt)
+        return next((k for k in _PERMISSION_PANES if res.get(k) is False or not res.get("ok")), None)
+
+    missing = first_missing(prompt=True)
+    if missing is None:
+        emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
+        return EXIT_OK
+
+    # The driver runs as its own .app (see desktop_transport.driver_app_path), so that is the app to grant.
+    exe = str(desktop_transport.driver_app_path())
+    how = f"switch ON 'AgentControllerDriver' (if absent: click '+', press Cmd+Shift+G, paste this path, add it):\n  {exe}"
+    deadline = time.monotonic() + args.wait
+    announced = None
+    while missing is not None and time.monotonic() < deadline:
+        if missing != announced:
+            pane, url = _PERMISSION_PANES[missing]
+            print(f"ACTION REQUIRED: in System Settings -> Privacy & Security -> {pane}, {how}\nWaiting up to {args.wait}s...", file=sys.stderr)
+            subprocess.run(["open", url], check=False)
+            announced = missing
+        time.sleep(2)
+        missing = first_missing()
+    if missing is None:
+        emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
+        return EXIT_OK
+    pane = _PERMISSION_PANES[missing][0]
+    return emit_error(
+        f"{pane} permission still not granted after {args.wait}s.",
+        hint=f"Grant {pane} to '{exe}', then re-run 'grant-accessibility' — or use --transport cli.",
+        code=EXIT_TIMEOUT,
+        pretty=pretty,
+    )
 
 
 def _reconcile_with_store(rec: dict[str, Any], res: dict[str, Any], rc: int) -> tuple[int, str, str, list[dict[str, Any]], str]:
@@ -234,10 +319,13 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
     if transport == "desktop":
         timeout_arg = getattr(args, "timeout", None)
         wait_sec = timeout_arg if timeout_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+        stall_arg = getattr(args, "stall_timeout", None)
+        stall_sec = stall_arg if stall_arg is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
         send_started_at = time.time()
 
         # Snapshot pre-turn native store baseline (when already bound) for freshness & subagent delta detection
         existing_sid = rec.get("target_session_id")
+        watch_path = session_reader.native_store_path(rec["target"], existing_sid)
         before_store_turns: int | None = None
         before_subagent_ids: set[str] = set()
         if existing_sid:
@@ -251,13 +339,15 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
                 before_store_turns = int(pre_snap.get("turn_count") or 0)
                 before_subagent_ids = {str(s.get("id")) for s in (pre_snap.get("subagents") or []) if s.get("id")}
 
-        # Step 1+2: Send via Desktop AX and track DOM turn-completion signals purely inside the Swift tool (0 LLM tokens)
+        # Step 1+2: Send via Desktop AX and track DOM + disk activity purely inside the Swift tool (0 LLM tokens)
         rc, res = desktop_transport.desktop_send(
             target=rec["target"],
             prompt=prompt,
             window=rec.get("window"),
             verify=getattr(args, "verify", None),
             wait_sec=wait_sec,
+            stall_timeout_sec=stall_sec,
+            watch_file=str(watch_path) if watch_path else None,
             restore_focus=bool(rec.get("restore_focus", True)),
             allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
         )
@@ -324,10 +414,12 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             print(bounded)
             return rc
 
+        store_file = session_reader.native_store_path(rec["target"], native_sid)
         out: dict[str, Any] = {
             "ok": bool(res.get("ok")) and not turn_error,
             "session": rec["session"],
             "target_session_id": native_sid,
+            "store_path": str(store_file) if store_file else None,
             "turn": next_turn,
             "send_method": res.get("sendMethod"),
             "reply_source": reply_source if wait_sec > 0 else None,
@@ -351,6 +443,12 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             out["reply_file"] = reply_file
         if rc != EXIT_OK:
             out["exit_code"] = rc
+            if res.get("stalled"):
+                out["stalled"] = True
+                out["idle_sec"] = res.get("idleSec")
+            ec = "target_error" if turn_error else _driver_error_class(res)
+            if ec:
+                out["error_class"] = ec
         if turn_error:
             out["error"] = f"Target turn failed: {turn_error}"
         elif res.get("error"):
@@ -469,7 +567,35 @@ def cmd_start(args: argparse.Namespace) -> int:
                 extra={"caller_host": caller_host, "target": desktop_target},
             )
 
-        if args.new_chat:
+        if args.new_chat and (args.chat_title or args.session_id):
+            return emit_error("--new-chat cannot be combined with --chat-title/--session-id.", pretty=pretty)
+
+        # Attach to an EXISTING conversation: by native --session-id (title looked up in the store) or by --chat-title.
+        chat_title = args.chat_title
+        if args.session_id and not chat_title:
+            meta = session_reader.read_native_session(target=desktop_target, session_id=args.session_id, turns_limit=1)
+            if not meta.get("ok"):
+                return emit_error(
+                    f"Native session '{args.session_id}' not found for {desktop_target}.",
+                    hint="Run 'sessions' to list valid native session ids.",
+                    pretty=pretty,
+                )
+            chat_title = str(meta.get("title") or "").strip() or None
+            if not chat_title:
+                return emit_error(
+                    f"Native session '{args.session_id}' has no title to locate in the UI.",
+                    hint="Open that chat manually or pass --chat-title '<sidebar title>'.",
+                    pretty=pretty,
+                )
+
+        if chat_title:
+            rc, snap = desktop_transport.desktop_open_chat(
+                target=desktop_target,
+                title=chat_title,
+                window=args.window,
+                restore_focus=not args.no_restore_focus,
+            )
+        elif args.new_chat:
             rc, snap = desktop_transport.desktop_new_chat(
                 target=desktop_target,
                 window=args.window,
@@ -485,6 +611,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 hint=snap.get("hint"),
                 code=rc if rc != 0 else EXIT_ERROR,
                 pretty=pretty,
+                extra={k: snap[k] for k in ("candidates", "available") if k in snap},
             )
 
         if not snap.get("hasChatPanel") or not snap.get("hasPrompt"):
@@ -711,6 +838,7 @@ def cmd_read(args: argparse.Namespace) -> int:
                     "target": native.get("target"),
                     "session_id": native_sid,
                     "source": native.get("source"),
+                    "store_path": native.get("store_path"),
                     "title": native.get("title"),
                     "model": native.get("model"),
                     "busy": True if native.get("busy") else None,
@@ -728,8 +856,15 @@ def cmd_read(args: argparse.Namespace) -> int:
                     out["reply_file"] = reply_file
                 emit_json(prune_empty(out, keep_keys=("ok", "session_id", "turns")), pretty=pretty)
                 return EXIT_OK
-            if source_pref == "store":
-                return emit_error(str(native.get("error") or "Session not found in native store."), hint=native.get("hint"), pretty=pretty)
+            if native.get("error_class") == "schema_unsupported" or source_pref == "store":
+                extra = {"store_path": native["store_path"]} if native.get("store_path") else None
+                return emit_error(
+                    str(native.get("error") or "Session not found in native store."),
+                    hint=native.get("hint"),
+                    error_class=native.get("error_class") or "target_error",
+                    extra=extra,
+                    pretty=pretty,
+                )
         elif source_pref == "store":
             return emit_error(
                 "No native target session_id bound to this session yet.",
@@ -918,6 +1053,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
         return emit_error("wait is only applicable to desktop sessions.", pretty=pretty)
 
     wait_sec = args.timeout if args.timeout is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+    stall_sec = args.stall_timeout if args.stall_timeout is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+    watch_path = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
     pending = rec.get("pending") or {}
     res: dict[str, Any] = {}
     rc, reply, reply_source, subagents_spawned, turn_error = EXIT_OK, "", "dom", [], ""
@@ -939,6 +1076,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
             target=rec["target"],
             window=rec.get("window"),
             wait_sec=wait_sec,
+            stall_timeout_sec=stall_sec,
+            watch_file=str(watch_path) if watch_path else None,
             restore_focus=bool(rec.get("restore_focus", True)),
             baseline=pending.get("baseline"),
         )
@@ -959,10 +1098,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
         print(bounded)
         return rc
 
+    store_file = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
     out: dict[str, Any] = {
         "ok": rc in (EXIT_OK, EXIT_WAITING_FOR_ACTION),
         "session": rec["session"],
         "target_session_id": rec.get("target_session_id"),
+        "store_path": str(store_file) if store_file else None,
         "reply_source": reply_source,
         "reply": bounded,
     }
@@ -979,6 +1120,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
         out["reply_file"] = reply_file
     if rc != EXIT_OK:
         out["exit_code"] = rc
+        if res.get("stalled"):
+            out["stalled"] = True
+            out["idle_sec"] = res.get("idleSec")
+        ec = "target_error" if turn_error else _driver_error_class(res)
+        if ec:
+            out["error_class"] = ec
     if turn_error or res.get("error"):
         out["error"] = f"Target turn failed: {turn_error}" if turn_error else res["error"]
     if res.get("hint"):
@@ -993,16 +1140,20 @@ def cmd_click(args: argparse.Namespace) -> int:
     if rec is None:
         return err_code
     if rec["transport"] != "desktop":
-        return emit_error("click is only supported for desktop sessions.", pretty=pretty)
+        return emit_error("click is only supported for desktop sessions.", error_class="config", pretty=pretty)
     if not args.action_id and not args.label:
-        return emit_error("click requires --action-id <id> or --label <substring>.", pretty=pretty)
+        return emit_error("click requires --action-id <id> or --label <substring>.", error_class="config", pretty=pretty)
 
+    stall_sec = args.stall_timeout if args.stall_timeout is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+    watch_path = session_reader.native_store_path(rec["target"], rec.get("target_session_id"))
     rc, res = desktop_transport.desktop_click(
         target=rec["target"],
         window=rec.get("window"),
         action_id=args.action_id,
         label=args.label,
         wait_sec=args.wait,
+        stall_timeout_sec=stall_sec,
+        watch_file=str(watch_path) if watch_path else None,
         restore_focus=bool(rec.get("restore_focus", True)),
     )
     out: dict[str, Any] = {
@@ -1099,6 +1250,63 @@ def cmd_list(args: argparse.Namespace) -> int:
 def cmd_gc(args: argparse.Namespace) -> int:
     res = session_store.gc_sessions(max_age_hours=args.max_age_hours)
     emit_json(res, pretty=_is_pretty(args))
+    return EXIT_OK
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """L2 escape hatch: dump bounded AX tree nodes with stable dot-paths (for UI drift diagnosis / recovery)."""
+    pretty = _is_pretty(args)
+    try:
+        rc, res = desktop_transport.desktop_inspect(
+            target=args.target,
+            window=args.window,
+            query=args.query,
+            max_depth=args.max_depth,
+            max_nodes=args.max_nodes,
+        )
+    except ValueError as exc:
+        return emit_error(str(exc), error_class="config", pretty=pretty)
+    if rc != EXIT_OK or not res.get("ok"):
+        return emit_error(
+            str(res.get("error") or "inspect failed"),
+            hint=res.get("hint"),
+            error_class=_driver_error_class(res, default="target_error"),
+            code=rc or EXIT_ERROR,
+            pretty=pretty,
+        )
+    emit_json(res, pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_act(args: argparse.Namespace) -> int:
+    """L2 escape hatch: execute an atomic press, click, or focus-guarded paste on an inspected AX node path."""
+    pretty = _is_pretty(args)
+    text: str | None = None
+    if args.op == "focus-paste":
+        text, err = _read_prompt(args)
+        if err or not text:
+            return emit_error(err or "focus-paste requires --prompt or --prompt-file.", error_class="config", pretty=pretty)
+    try:
+        rc, res = desktop_transport.desktop_act(
+            target=args.target,
+            path=args.path,
+            op=args.op,
+            window=args.window,
+            text=text,
+            replace=bool(args.replace),
+            restore_focus=not bool(args.no_restore_focus),
+        )
+    except ValueError as exc:
+        return emit_error(str(exc), error_class="config", pretty=pretty)
+    if rc != EXIT_OK or not res.get("ok"):
+        return emit_error(
+            str(res.get("error") or "act failed"),
+            hint=res.get("hint"),
+            error_class=_driver_error_class(res, default="target_error"),
+            code=rc or EXIT_ERROR,
+            pretty=pretty,
+        )
+    emit_json(res, pretty=pretty)
     return EXIT_OK
 
 
@@ -1335,7 +1543,37 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             else:
                 os.environ["CURSOR_PROJECTS_DIR"] = old_cur_proj
 
-    # 10. Optional live macOS desktop engine check
+    # 10. Spec-driven adapters, AX path validation, and schema_unsupported error taxonomy
+    keys, aliases = desktop_transport.load_adapter_keys()
+    check("declarative_adapter_specs_loaded", "cursor" in keys and "vscode" in keys and aliases.get("copilot") == "vscode", f"keys={sorted(keys)}")
+    check(
+        "ax_path_validation",
+        desktop_transport.validate_ax_path("0.2.1.4")
+        and desktop_transport.validate_ax_path("0")
+        and not desktop_transport.validate_ax_path("1.2")
+        and not desktop_transport.validate_ax_path("../etc")
+        and not desktop_transport.validate_ax_path("0.-1"),
+    )
+    old_cop_bad = os.environ.get("COPILOT_SESSION_STATE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_bad_store_") as td:
+        os.environ["COPILOT_SESSION_STATE_DIR"] = td
+        try:
+            bad_sid = "99999999-9999-9999-9999-999999999999"
+            sdir = Path(td) / bad_sid
+            sdir.mkdir(parents=True)
+            (sdir / "events.jsonl").write_text("NOT_JSON_SCHEMA_V2\n{broken\n", encoding="utf-8")
+            bad_res = session_reader.read_native_session(target="copilot", session_id=bad_sid)
+            check(
+                "schema_unsupported_explicit",
+                not bad_res.get("ok") and bad_res.get("error_class") == "schema_unsupported" and bool(bad_res.get("store_path")),
+            )
+        finally:
+            if old_cop_bad is None:
+                os.environ.pop("COPILOT_SESSION_STATE_DIR", None)
+            else:
+                os.environ["COPILOT_SESSION_STATE_DIR"] = old_cop_bad
+
+    # 11. Optional live macOS desktop engine check
     if args.live and platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover()
         apps = res.get("apps", []) if isinstance(res, dict) else []
@@ -1361,17 +1599,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compact", action="store_true", help="Force compact single-line JSON (default).")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_disc = sub.add_parser("discover", help="Inspect running Cursor / VS Code Desktop windows (add --include-cli for CLI fallback probe).")
-    p_disc.add_argument("--target", choices=("cursor", "vscode", "copilot"), help="Filter desktop discovery to one app.")
+    p_disc = sub.add_parser("discover", help="Inspect running Desktop windows (add --include-cli for CLI fallback probe).")
+    p_disc.add_argument("--target", help="Filter desktop discovery to one adapter key or alias (e.g. cursor, vscode, copilot).")
     p_disc.add_argument("--include-cli", action="store_true", help="Also probe headless CLI binaries (omitted by default to minimize tokens).")
     p_disc.set_defaults(func=cmd_discover)
+
+    p_grant = sub.add_parser("grant-accessibility", help="Open macOS Accessibility & Input Monitoring settings and wait until AgentControllerDriver.app is granted (one-time).")
+    p_grant.add_argument("--wait", type=int, default=120, help="Seconds to wait for the user to grant permission (default: 120).")
+    p_grant.set_defaults(func=cmd_grant_accessibility)
+
+    p_chats = sub.add_parser("chats", help="List existing chats visible in a desktop app's sidebar (use a title with 'start --chat-title').")
+    p_chats.add_argument("--target", required=True, help="Desktop adapter key or alias (e.g. cursor, vscode, copilot).")
+    p_chats.add_argument("--window", help="Window title substring or 0-based index.")
+    p_chats.set_defaults(func=cmd_chats)
 
     p_start = sub.add_parser("start", help="Create a persistent controller session (defaults to --transport desktop; optional --prompt sends Turn 1 immediately).")
     p_start.add_argument("--target", required=True, choices=("cursor", "vscode", "copilot", "claude", "codex"), help="Target desktop app (cursor, vscode/copilot) or CLI target.")
     p_start.add_argument("--transport", default="desktop", choices=("desktop", "cli"), help="Transport mode (default: desktop).")
     p_start.add_argument("--window", help="Desktop window title substring or 0-based index.")
-    p_start.add_argument("--session-id", help="Bind an existing native target session_id (Copilot sdkSessionId / Cursor session_id).")
+    p_start.add_argument("--session-id", help="Attach to an existing native target session_id (Copilot sdkSessionId / Cursor session_id); desktop transport opens that chat in the window by its stored title.")
     p_start.add_argument("--new-chat", action="store_true", help="Desktop: click New Chat / New Session before attaching.")
+    p_start.add_argument("--chat-title", help="Desktop: open the EXISTING sidebar chat whose title matches (exact, else unique substring) before attaching. See 'chats'.")
     p_start.add_argument("--workspace-name", help="Desktop (Cursor): workspace name for 'New Agent in <workspace>' when used with --new-chat.")
     p_start.add_argument("--no-restore-focus", action="store_true", help="Desktop: do not restore caller frontmost app/window state after focus-fallback send.")
     p_start.add_argument("--no-focus-fallback", action="store_true", help="Desktop: fail instead of activating window if pure background AX send does not sync.")
@@ -1389,7 +1637,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--prompt", help="Optional Turn 1 prompt (or '-' for stdin) to start & send in a single tool call.")
     p_start.add_argument("--prompt-file", help="Optional Turn 1 prompt file path.")
     p_start.add_argument("--verify", help="Optional custom substring verified before submitting Turn 1.")
-    p_start.add_argument("--timeout", type=int, help="Optional Turn 1 timeout in seconds.")
+    p_start.add_argument("--timeout", type=int, help=f"Optional Turn 1 hard timeout in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC} desktop / {DEFAULT_CLI_TIMEOUT_SEC} cli).")
+    p_start.add_argument("--stall-timeout", type=int, help=f"Desktop: abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
     p_start.add_argument("--output-file", help="Optional Turn 1 full reply file path.")
     p_start.add_argument("--reply-only", action="store_true", help="With --prompt, output raw reply text only on exit 0.")
     p_start.set_defaults(func=cmd_start)
@@ -1399,16 +1648,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--prompt", help="Prompt text, or '-' to read UTF-8 text from stdin.")
     p_send.add_argument("--prompt-file", help="Path to UTF-8 text file containing the prompt.")
     p_send.add_argument("--verify", help="Desktop: custom substring verified in prompt input before submitting.")
-    p_send.add_argument("--timeout", type=int, help="Per-turn timeout in seconds (default: 180 desktop / 240 cli; 0=fire without wait on desktop).")
+    p_send.add_argument("--timeout", type=int, help=f"Hard wait ceiling in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC} desktop / {DEFAULT_CLI_TIMEOUT_SEC} cli; 0=fire without wait on desktop).")
+    p_send.add_argument("--stall-timeout", type=int, help=f"Desktop: abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
     p_send.add_argument("--max-reply-chars", type=int, help="Override session stdout reply cap for this turn.")
     p_send.add_argument("--output-file", help="Write full untruncated reply to this path (stdout remains bounded).")
     p_send.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0 (zero JSON wrapper overhead).")
     p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
     p_send.set_defaults(func=cmd_send)
 
-    p_wait = sub.add_parser("wait", help="Wait for an in-flight desktop turn using pure tool-level DOM signals (0 LLM tokens), then read authoritative result from native session store.")
+    p_wait = sub.add_parser("wait", help="Wait for an in-flight desktop turn using tool-level DOM + disk activity signals (0 LLM tokens), then read authoritative result from native session store.")
     p_wait.add_argument("--session", required=True, help="Desktop session handle.")
-    p_wait.add_argument("--timeout", type=int, help=f"Wait timeout in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC}).")
+    p_wait.add_argument("--timeout", type=int, help=f"Hard wait ceiling in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC}).")
+    p_wait.add_argument("--stall-timeout", type=int, help=f"Abort if no DOM or disk activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
     p_wait.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
     p_wait.add_argument("--output-file", help="Write full untruncated reply to file.")
     p_wait.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0.")
@@ -1452,8 +1703,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_click.add_argument("--session", required=True, help="Desktop session handle.")
     p_click.add_argument("--action-id", help="Exact action id from pendingActions (e.g. act-1).")
     p_click.add_argument("--label", help="Case-insensitive button label substring.")
-    p_click.add_argument("--wait", type=int, default=0, help="Seconds to wait for completion after clicking (default: 0).")
+    p_click.add_argument("--wait", type=int, default=0, help="Hard wait ceiling in seconds after clicking (default: 0).")
+    p_click.add_argument("--stall-timeout", type=int, help=f"Abort wait if no activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}).")
     p_click.set_defaults(func=cmd_click)
+
+    p_insp = sub.add_parser("inspect", help="L2 escape hatch: dump bounded AX tree nodes with dot-paths (for ui_drift diagnosis).")
+    p_insp.add_argument("--target", required=True, help="Desktop adapter key or alias (e.g. cursor, vscode, copilot).")
+    p_insp.add_argument("--window", help="Window title substring or 0-based index.")
+    p_insp.add_argument("--query", help="Case-insensitive filter against role, desc, title, value, or CSS classes.")
+    p_insp.add_argument("--max-depth", type=int, default=56, help="Max AX tree depth (default: 56, max: 96).")
+    p_insp.add_argument("--max-nodes", type=int, default=400, help="Max matching nodes returned (default: 400, max: 2000).")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_act = sub.add_parser("act", help="L2 escape hatch: execute press, click, or focus-paste on an inspected AX dot-path.")
+    p_act.add_argument("--target", required=True, help="Desktop adapter key or alias.")
+    p_act.add_argument("--window", help="Window title substring or 0-based index.")
+    p_act.add_argument("--path", required=True, help="Dot-separated AX path from 'inspect' (e.g. '0.2.1.4').")
+    p_act.add_argument("--op", required=True, choices=("press", "click", "focus-paste"), help="Atomic operation.")
+    p_act.add_argument("--prompt", help="Text for focus-paste (or '-' for stdin).")
+    p_act.add_argument("--prompt-file", help="UTF-8 file for focus-paste.")
+    p_act.add_argument("--replace", action="store_true", help="With focus-paste, send Cmd+A before Cmd+V.")
+    p_act.add_argument("--no-restore-focus", action="store_true", help="Leave focus on target window after action.")
+    p_act.set_defaults(func=cmd_act)
 
     p_cancel = sub.add_parser("cancel", help="Cancel an in-flight desktop generation via its Stop/Cancel button.")
     p_cancel.add_argument("--session", required=True, help="Desktop session handle.")

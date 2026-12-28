@@ -317,15 +317,27 @@ def parse_copilot_events(
         if content:
             sub["turns"].append({"role": "user", "text": content})
 
+    non_empty_lines = 0
+    parsed_events = 0
+    malformed_lines = 0
     with ev_path.open("r", encoding="utf-8", errors="ignore") as fh:
         for raw_line in fh:
             line = raw_line.strip()
-            if not line or not line.startswith("{"):
+            if not line:
+                continue
+            non_empty_lines += 1
+            if not line.startswith("{"):
+                malformed_lines += 1
                 continue
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
+                malformed_lines += 1
                 continue
+            if not isinstance(ev, dict):
+                malformed_lines += 1
+                continue
+            parsed_events += 1
 
             etype = str(ev.get("type") or "")
             data = ev.get("data")
@@ -578,11 +590,21 @@ def parse_copilot_events(
             latest_reply = t["text"]
             break
 
+    if non_empty_lines > 0 and parsed_events == 0 and malformed_lines > 0:
+        return {
+            "ok": False,
+            "error_class": "schema_unsupported",
+            "error": f"Copilot events file contains {malformed_lines} unreadable line(s) and 0 valid JSON events.",
+            "hint": "Inspect store_path directly or pass --source ui.",
+            "store_path": str(ev_path),
+        }
+
     return {
         "ok": True,
         "target": "copilot",
         "session_id": session_id,
         "source": "store:copilot-events-jsonl",
+        "store_path": str(ev_path),
         "title": ah_meta.get("title") or ws_meta.get("summary") or "",
         "workspace": ws_meta.get("cwd") or "",
         "model": model_seen or "",
@@ -853,6 +875,7 @@ def _read_cursor_session(
                 "target": "cursor",
                 "session_id": session_id,
                 "source": "store:cursor-transcript-jsonl",
+                "store_path": str(main_jsonl),
                 "turn_count": len(turns),
                 "latest_reply": latest_reply,
                 "turns": selected,
@@ -908,6 +931,7 @@ def _read_cursor_session(
                     "target": "cursor",
                     "session_id": sid,
                     "source": "store:cursor-molten-sqlite",
+                    "store_path": str(db),
                     "title": title or "",
                     "workspace": workspace or "",
                     "updated_at": _iso_from_ms(updated_at),
@@ -925,7 +949,13 @@ def _read_cursor_session(
                 return out
             con.close()
         except sqlite3.Error as exc:
-            return {"ok": False, "error": f"Failed reading Cursor Molten SQLite index: {exc}"}
+            return {
+                "ok": False,
+                "error_class": "schema_unsupported",
+                "error": f"Failed reading Cursor Molten SQLite index: {exc}",
+                "hint": "Cursor's local SQLite schema may have changed; inspect store_path directly or pass --source ui.",
+                "store_path": str(db),
+            }
 
     return {
         "ok": False,
@@ -1088,6 +1118,25 @@ def _is_turn_fresh(
     return False
 
 
+def native_store_path(target: str, session_id: str | None) -> Path | None:
+    """Return the live on-disk file backing a native session (used for watch-file activity & direct inspection)."""
+    if not session_id:
+        return None
+    norm = normalize_store_target(target)
+    if norm == "copilot":
+        return _copilot_events_path(session_id)
+    if norm == "cursor":
+        tdir = _find_cursor_transcript_dir(session_id)
+        if tdir is not None:
+            jf = tdir / f"{session_id}.jsonl"
+            if jf.is_file():
+                return jf
+        db = cursor_molten_index_db()
+        if db.is_file():
+            return db
+    return None
+
+
 def fetch_fresh_turn_from_store(
     *,
     target: str,
@@ -1114,6 +1163,13 @@ def fetch_fresh_turn_from_store(
             turns_limit=0,
             include_subagents=True,
         )
+        if snap.get("error_class") == "schema_unsupported":
+            return {
+                "fresh": False,
+                "error_class": "schema_unsupported",
+                "error": str(snap.get("error") or ""),
+                "store_path": snap.get("store_path"),
+            }
         if _is_turn_fresh(snap, prompt_needle=prompt_needle, before_store_turns=before_store_turns):
             new_subs: list[dict[str, Any]] = []
             for s in snap.get("subagents") or []:
@@ -1135,6 +1191,7 @@ def fetch_fresh_turn_from_store(
                 "reply": str(tail.get("text") or "") if tail.get("role") == "assistant" else "",
                 "error": str(snap.get("last_error") or ""),
                 "source": str(snap.get("source") or "store"),
+                "store_path": snap.get("store_path"),
                 "turn_count": int(snap.get("turn_count") or 0),
                 "subagents_spawned": new_subs,
             }

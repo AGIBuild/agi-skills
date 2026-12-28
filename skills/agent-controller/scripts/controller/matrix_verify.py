@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import platform
 import subprocess
+import sys
 import time
 import uuid
 from typing import Any
@@ -21,6 +22,11 @@ from typing import Any
 from . import desktop_transport
 
 ALL_SCENARIOS = ("top", "behind", "minimized", "occluded")
+
+
+def _log(msg: str) -> None:
+    """Progress heartbeat on stderr so a slow run is distinguishable from a dead one."""
+    print(f"[matrix] {msg}", file=sys.stderr, flush=True)
 
 
 def _pb_read() -> str | None:
@@ -83,6 +89,7 @@ def run_desktop_matrix(
     saved_clipboard = _pb_read()
 
     results: list[dict[str, Any]] = []
+    _log(f"{norm_target}: {len(selected)} scenarios ({', '.join(selected)}), worst case ~{len(selected) * timeout_sec}s")
     try:
         if new_chat:
             desktop_transport.desktop_new_chat(target=norm_target, window=window, restore_focus=True)
@@ -134,6 +141,12 @@ def run_desktop_matrix(
             else:  # occluded
                 arranged_ok = (not observed_max) and (not observed_min) and (0.05 <= observed_occ < 0.90)
 
+            _log(f"{scen}: arranged_ok={arranged_ok} state={observed_state} occlusion={observed_occ}")
+            if not arranged_ok:  # fail fast: do not burn the full send timeout on a mis-arranged window
+                results.append({"scenario": scen, "passed": False, "arranged_ok": False, "state_before": observed_state, "occlusion": observed_occ, "error": "window could not be arranged into this scenario"})
+                _log(f"{scen}: FAIL (not arranged)")
+                continue
+
             t0 = time.monotonic()
             prompt = f"Reply with ONLY this exact token and nothing else: {token}"
             rc_s, send_res = desktop_transport.desktop_send(
@@ -173,6 +186,7 @@ def run_desktop_matrix(
             if not passed:
                 entry["error"] = send_res.get("error") or f"reply_preview={reply_text[:120]}"
             results.append(entry)
+            _log(f"{scen}: {'PASS' if passed else 'FAIL'} in {elapsed_ms / 1000:.1f}s")
     finally:
         # Always restore both windows and user clipboard to exact original state
         if orig_t_frame:

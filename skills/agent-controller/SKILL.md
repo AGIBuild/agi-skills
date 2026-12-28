@@ -12,13 +12,14 @@ Drive **Cursor Desktop** (`cursor`) and **VS Code / GitHub Copilot Desktop** (`v
 
 ## Ownership & Architecture Boundaries
 
-- **Tool-Only DOM Completion Trigger → Native `session_id` Data Plane (0 LLM Tokens for Polling):**
-  - **Write & Completion Detection (`start`, `send`, `wait`, `click`, `cancel`):** Default to `--transport desktop`. The compiled Swift engine (`scripts/desktop-ax-driver.swift`) tracks lightweight Accessibility DOM state (`busy`, `promptReady`, `completionAnchors`, trailing fingerprint, and interactive cards) purely in tool code—never using LLM reasoning or shell loops to judge whether a turn finished—and handles **on-top**, **behind**, **minimized**, and **partially occluded** windows automatically. Pass `--transport cli` only on non-macOS hosts, headless CI, or when macOS Accessibility is unavailable.
-  - **Authoritative Read, History & Subagents (`send`/`wait` post-read, `sessions`, `read`, `subagents`):** Immediately after DOM signals the target is idle and ready for the next turn, `agent_controller.py` resolves the real native `target_session_id` (`sdkSessionId` / `conversation_id`) and reads the authoritative turn + newly spawned subagent metadata directly from disk (`~/.copilot/session-state/<id>/events.jsonl`, Cursor `molten-search-index.sqlite` / `agent-transcripts/<id>/subagents/`).
-- **Zero Ad-Hoc Scripts:** Never write AppleScript, SQLite snippets, or polling loops. Everything—window recovery, DOM readiness tracking, session-ID binding, subagent parsing, circuit breakers (`--max-turns`, default `25`), bounded stdout (`--max-reply-chars`), and JSONL ledgering—is encapsulated in `scripts/`.
-- **Minimum-Token Output by Default:** Compact single-line sparse JSON on `stdout`, diagnostics on `stderr`. Use `start --prompt ...` to bind and send Turn 1 in one call, and `--reply-only` on `send`/`wait`/`read`/`subagents` for zero JSON wrapper tokens.
-- **Never Auto-Approve Desktop Actions Without User Intent:** On approval (`Allow`/`Run`) or question cards, `send`/`wait` exits early with code `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
+- **Two-Tier Control Surface (Deterministic Fast-Path + Inspectable Escape Hatch):**
+  - **L1 Fast-Path (`start`, `send`, `wait`, `click`, `cancel`, `chats`):** Default `--transport desktop`. The Swift OS engine (`scripts/desktop-ax-driver.swift`) evaluates declarative per-app specs (`scripts/adapters/*.json`), tracks DOM + native disk file activity purely in tool code (0 LLM tokens for polling), and handles **top**, **behind**, **minimized**, and **occluded** windows. Pass `--transport cli` only on non-macOS hosts, headless CI, or when desktop permission is unavailable.
+  - **Authoritative Native Store (`read`, `sessions`, `subagents`, post-turn reconcile):** Reads turns and parallel subagent trees directly from disk (`store_path`: Copilot `events.jsonl`, Cursor `agent-transcripts/` / Molten SQLite).
+  - **L2 Escape Hatch (`inspect`, `act`, `store_path`):** If an IDE update causes `error_class: ui_drift` or `schema_unsupported`, never guess or loop—run `inspect --target <app> --query <substr>` to see live AX nodes with dot-paths, use `act` or update `scripts/adapters/<app>.json`, or read `store_path` directly.
+- **Stall-Based Liveness & Async Dispatch:** `send`/`wait` stay alive while DOM or `store_path` changes (hard cap default `1800`s) and abort with exit `2` (`error_class: stalled`) only after `--stall-timeout` (default `120`s) of zero progress. Pass `--timeout 0` on `send` for non-blocking dispatch, then `wait`.
+- **Never Auto-Approve Cards Without User Intent:** Approval/question cards exit `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
 - **No Self-Control Loops:** `start` blocks targeting your own host IDE unless `--allow-self-control` is justified.
+- **Minimum-Token Output:** Compact single-line JSON on `stdout`, `--reply-only` for zero wrapper tokens, `--max-reply-chars` bounded output, `--max-turns` circuit breaker (default `25`).
 
 ## Standard Workflow
 
@@ -41,6 +42,17 @@ python3 scripts/agent_controller.py start \
 
 Store `session` (and returned native `target_session_id`). Omit `--prompt` to bind only.
 
+**Attach to an already-open instance/chat instead of creating one** (`start` never launches the app, it drives running windows):
+
+```bash
+python3 scripts/agent_controller.py chats --target copilot                          # list sidebar chats ("* " = current)
+python3 scripts/agent_controller.py start --target copilot --chat-title "PM agent"  # open that existing chat, then bind
+python3 scripts/agent_controller.py start --target cursor --session-id "<uuid>"     # open the chat stored under that native id
+python3 scripts/agent_controller.py start --target copilot                          # bind the chat currently shown
+```
+
+`--chat-title` matches exactly, else a unique substring; ambiguous or missing titles fail with `candidates`/`available`. Only sidebar rows currently rendered can be opened (expand/scroll the list first). A busy chat refuses `send` until `wait`/`cancel`.
+
 ### 3. Drive Multi-Turn Control & Inspect Full History / Subagents
 
 ```bash
@@ -56,12 +68,24 @@ python3 scripts/agent_controller.py subagents --target copilot --session-id "<uu
 python3 scripts/agent_controller.py subagents --target copilot --session-id "<uuid>" --agent-id "<toolCallId_or_name>" --include-tools
 ```
 
-Act strictly on deterministic exit codes:
-- **`0`**: Turn finished & authoritative reply returned (`reply_source`, `target_session_id`, plus `subagents_spawned` if any ran).
-- **`4`**: Paused on interactive card (`waiting_for_action: true`, inspect `pendingActions`; call `click --session "<session>" --action-id "<id>" --wait 120` only when authorized).
-- **`2`**: Per-turn timeout (`wait --session "<session>"` to resume tool-only DOM waiting, `read` to inspect, or `cancel` to abort).
+Act strictly on deterministic exit codes and `error_class`:
+- **`0`**: Turn finished & authoritative reply returned (`reply_source`, `target_session_id`, `store_path`, `subagents_spawned`).
+- **`4`**: Paused on interactive card (`waiting_for_action: true`, `pendingActions`; call `click` only when authorized).
+- **`2`**: Stalled (`error_class: stalled`, no activity for `--stall-timeout`s) or hard `--timeout` reached—resume with `wait`, inspect with `read`/`inspect`, or `cancel`.
 - **`3`**: `max_turns` circuit breaker tripped—stop and report to the user.
-- **`1`**: Config, TCC permission (`AXIsProcessTrusted=false`), target error, or the target turn itself failed (`error: "Target turn failed: ..."`, e.g. model API timeout)—read `error` + `hint` before retrying.
+- **`1`**: Branch on `error_class`:
+  - `permission` → follow **Accessibility Consent** below (never silently switch transport).
+  - `ui_drift` → run `inspect --target <app> --query <substr>` (and `act` / patch `scripts/adapters/<app>.json`); do not blindly retry L1.
+  - `schema_unsupported` → read `store_path` directly or pass `--source ui`.
+  - `busy` / `ambiguous` / `target_error` / `config` → read `error` + `hint`.
+
+### Accessibility Consent (`error_class: permission`, `AXIsProcessTrusted=false`, or `CGPreflightPostEventAccess=false`)
+
+Accessibility (read UI) and Input Monitoring (send the paste keystroke) are granted to `AgentControllerDriver.app` (stable identity: grant **once**, survives rebuilds/updates), and only the user can approve them. Guide them:
+
+1. Tell the user in one line that desktop control needs Accessibility + Input Monitoring for `AgentControllerDriver.app`.
+2. Run `python3 scripts/agent_controller.py grant-accessibility --wait 120`. It opens System Settings, prints which app to switch ON, and blocks until granted (exit `0`) or times out (exit `2`).
+3. Exit `0` → retry the original command. Exit `2` → ask the user (`AskQuestion`): retry after re-adding `AgentControllerDriver.app` in Settings, or use `--transport cli` for this task. Use CLI only with their consent.
 
 ### 4. Close Cleanly (`stop` / `gc`)
 

@@ -1,0 +1,161 @@
+{
+  "key": "vscode",
+  "aliases": ["copilot", "code"],
+  "displayName": "VS Code (GitHub Copilot)",
+  "app": {
+    "bundleIds": ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"],
+    "pathContains": ["Visual Studio Code.app"],
+    "pathExcludes": ["Helper", "Plugin"]
+  },
+  "chatRoot": {
+    "selector": { "classAny": ["interactive-session", "chat-view-widget"] },
+    "skip": {
+      "classAny": [
+        "session-list-inset-row",
+        "session-list-section-row",
+        "explorer-folders-view",
+        "outline-tree"
+      ]
+    },
+    "maxDepth": 48,
+    "maxNodes": 12000
+  },
+  "chatTitle": {
+    "scope": "window",
+    "selector": { "classAny": ["chat-composite-bar"], "nonEmptyDesc": true },
+    "skip": {
+      "classAny": [
+        "session-list-inset-row",
+        "session-list-section-row",
+        "explorer-folders-view",
+        "outline-tree"
+      ]
+    },
+    "source": "desc",
+    "maxDepth": 36,
+    "maxNodes": 3000
+  },
+  "transcript": {
+    "selector": {
+      "anyOf": [
+        { "classAny": ["interactive-list"] },
+        { "role": "AXList", "desc": "Chat" }
+      ]
+    },
+    "maxDepth": 15,
+    "maxNodes": 2000
+  },
+  "prompt": {
+    "selector": {
+      "role": "AXTextArea",
+      "anyOf": [
+        { "classAny": ["native-edit-context"] },
+        { "descPrefix": "Chat Input" }
+      ]
+    },
+    "skipTranscript": true,
+    "maxDepth": 28,
+    "maxNodes": 4000
+  },
+  "metaStrategy": "vscode_prompt_and_toolbar",
+  "stopButton": {
+    "scope": "chat",
+    "selector": {
+      "role": "AXButton",
+      "anyOf": [
+        { "classAny": ["codicon-stop-circle", "codicon-debug-stop"] },
+        { "descContains": "Cancel (" }
+      ]
+    },
+    "fallbackLabel": "Cancel",
+    "maxDepth": 28,
+    "maxNodes": 4000
+  },
+  "sendButton": {
+    "scope": "chat",
+    "selector": {
+      "role": "AXButton",
+      "anyOf": [
+        { "classAny": ["codicon-arrow-up-compact", "codicon-send"] },
+        { "descPrefix": "Send " },
+        { "desc": "Send" },
+        { "descContains": "Send (" }
+      ]
+    },
+    "maxDepth": 28,
+    "maxNodes": 4000
+  },
+  "activeProgress": {
+    "selector": { "classAny": ["chat-working-progress-active", "chat-terminal-running-spinner"] },
+    "maxDepth": 28,
+    "maxNodes": 4000
+  },
+  "turns": {
+    "rowSelector": {
+      "classAll": ["monaco-list-row"],
+      "classAny": ["request", "response"]
+    },
+    "userSelector": { "classAll": ["request"] },
+    "assistantSelector": { "classAll": ["monaco-list-row", "response"] },
+    "stickySelector": { "classAny": ["monaco-tree-sticky-row"] },
+    "assistantPartsSelector": { "classAny": ["chat-markdown-part"] },
+    "skipSubtree": {
+      "classAny": [
+        "chat-thinking-tool-wrapper",
+        "chat-tool-invocation-part",
+        "chat-used-context",
+        "chat-confirmation-widget",
+        "progress-container"
+      ]
+    },
+    "fallbackRowDesc": true,
+    "completionAnchors": {
+      "mode": "last_row_has",
+      "selector": { "classAny": ["chat-footer-toolbar", "monaco-toolbar"] }
+    },
+    "busyTailMarkers": [],
+    "pendingActionSkip": {
+      "classAny": ["chat-confirmation-widget-title", "collapsed"]
+    },
+    "pendingActionButton": {
+      "role": "AXButton",
+      "enabled": true,
+      "not": { "classAny": ["chat-confirmation-widget-title"] }
+    }
+  },
+  "chats": {
+    "rowSelector": {
+      "role": "AXRow",
+      "classAny": ["session-list-inset-row"],
+      "nonEmptyDesc": true
+    },
+    "maxDepth": 48,
+    "maxNodes": 12000,
+    "chromeExclude": [],
+    "excludeDescPrefixes": ["Show "],
+    "titleCutBefore": [", updated ", ", chat"],
+    "selectedClass": "selected",
+    "pressable": false
+  },
+  "newChat": {
+    "buttonSelector": {
+      "not": { "descContains": "Send to New Chat" },
+      "anyOf": [
+        {
+          "role": "AXButton",
+          "anyOf": [
+            { "descPrefix": "New Chat" },
+            { "descPrefix": "New Session" },
+            { "title": "New Chat" }
+          ]
+        },
+        {
+          "classAny": ["session-list-shortcut-row"],
+          "descContains": "New Session"
+        }
+      ]
+    },
+    "maxDepth": 35,
+    "maxNodes": 4500
+  }
+}

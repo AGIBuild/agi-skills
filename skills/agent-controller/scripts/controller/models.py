@@ -18,7 +18,8 @@ EXIT_WAITING_FOR_ACTION = 4
 
 DEFAULT_MAX_TURNS = 25
 DEFAULT_MAX_REPLY_CHARS = 16000
-DEFAULT_DESKTOP_TIMEOUT_SEC = 180
+DEFAULT_DESKTOP_TIMEOUT_SEC = 1800
+DEFAULT_DESKTOP_STALL_TIMEOUT_SEC = 120
 DEFAULT_CLI_TIMEOUT_SEC = 240
 
 DESKTOP_TARGETS = ("cursor", "vscode")
@@ -71,15 +72,15 @@ def emit_error(
     error: str,
     *,
     hint: str | None = None,
+    error_class: str | None = None,
     code: int = EXIT_ERROR,
     pretty: bool = False,
     compact: bool | None = None,
     extra: dict[str, Any] | None = None,
 ) -> int:
-    print(f"ERROR: {error}", file=sys.stderr)
-    if hint:
-        print(f"HINT: {hint}", file=sys.stderr)
     obj: dict[str, Any] = {"ok": False, "error": error}
+    if error_class:
+        obj["error_class"] = error_class
     if hint:
         obj["hint"] = hint
     if extra:
