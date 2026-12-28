@@ -205,40 +205,75 @@ _PERMISSION_PANES = {
 
 
 def cmd_grant_accessibility(args: argparse.Namespace) -> int:
-    """Guide the user through macOS Accessibility consent: open the pane, then poll until granted."""
+    """Build the driver if needed, guide one-time macOS Accessibility + Input Monitoring consent, and poll until granted."""
     pretty = _is_pretty(args)
     if platform.system() != "Darwin":
-        return emit_error("Accessibility permission only applies to macOS.", hint="Use --transport cli.", pretty=pretty)
+        return emit_error("Accessibility permission only applies to macOS.", hint="Use --transport cli.", error_class="config", pretty=pretty)
 
-    def first_missing(prompt: bool = False) -> str | None:
+    # Pre-build explicitly so missing Xcode CLT / compile errors fail fast instead of opening System Settings.
+    _, build_err = desktop_transport.ensure_desktop_driver()
+    if build_err:
+        return emit_error(build_err, error_class="config", pretty=pretty)
+
+    def check_missing(prompt: bool = False) -> tuple[str | None, dict[str, Any] | None]:
         _, res = desktop_transport.desktop_discover(prompt_permissions=prompt)
-        return next((k for k in _PERMISSION_PANES if res.get(k) is False or not res.get("ok")), None)
+        if not res.get("ok"):
+            return None, res
+        return next((k for k in _PERMISSION_PANES if res.get(k) is False), None), None
 
-    missing = first_missing(prompt=True)
+    missing, err_res = check_missing(prompt=True)
+    if err_res is not None:
+        return emit_error(
+            str(err_res.get("error") or "Desktop driver probe failed."),
+            hint=err_res.get("hint"),
+            error_class=_driver_error_class(err_res, default="target_error"),
+            pretty=pretty,
+        )
     if missing is None:
         emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
         return EXIT_OK
 
-    # The driver runs as its own .app (see desktop_transport.driver_app_path), so that is the app to grant.
+    # Reveal AgentControllerDriver.app in Finder behind System Settings so if macOS did not auto-list it,
+    # the user can drag-and-drop it into the list in one motion (no typing or Cmd+Shift+G needed).
     exe = str(desktop_transport.driver_app_path())
-    how = f"switch ON 'AgentControllerDriver' (if absent: click '+', press Cmd+Shift+G, paste this path, add it):\n  {exe}"
+    subprocess.run(["open", "-R", exe], check=False)
+
+    pane_keys = list(_PERMISSION_PANES.keys())
     deadline = time.monotonic() + args.wait
-    announced = None
+    announced: str | None = None
     while missing is not None and time.monotonic() < deadline:
         if missing != announced:
+            if announced is not None:
+                print(f"Granted: {_PERMISSION_PANES[announced][0]}!", file=sys.stderr, flush=True)
             pane, url = _PERMISSION_PANES[missing]
-            print(f"ACTION REQUIRED: in System Settings -> Privacy & Security -> {pane}, {how}\nWaiting up to {args.wait}s...", file=sys.stderr)
+            step = pane_keys.index(missing) + 1
+            print(
+                f"[{step}/{len(pane_keys)}] ACTION REQUIRED (one-time): in System Settings -> Privacy & Security -> {pane}, "
+                f"switch ON 'AgentControllerDriver' (if not listed yet, drag 'AgentControllerDriver.app' from the open Finder window into the list; path: {exe}).\n"
+                f"Waiting up to {int(max(1, deadline - time.monotonic()))}s...",
+                file=sys.stderr,
+                flush=True,
+            )
             subprocess.run(["open", url], check=False)
             announced = missing
         time.sleep(2)
-        missing = first_missing()
+        missing, err_res = check_missing()
+        if err_res is not None:
+            return emit_error(
+                str(err_res.get("error") or "Desktop driver probe failed."),
+                hint=err_res.get("hint"),
+                error_class=_driver_error_class(err_res, default="target_error"),
+                pretty=pretty,
+            )
     if missing is None:
+        print("All required permissions granted (one-time; survives future skill updates).", file=sys.stderr, flush=True)
         emit_json({"ok": True, "accessibilityTrusted": True, "postEventTrusted": True}, pretty=pretty)
         return EXIT_OK
     pane = _PERMISSION_PANES[missing][0]
     return emit_error(
         f"{pane} permission still not granted after {args.wait}s.",
-        hint=f"Grant {pane} to '{exe}', then re-run 'grant-accessibility' — or use --transport cli.",
+        hint=f"Grant {pane} to '{exe}' (drag it from Finder into System Settings -> Privacy & Security -> {pane}), then re-run 'grant-accessibility' — or use --transport cli.",
+        error_class="permission",
         code=EXIT_TIMEOUT,
         pretty=pretty,
     )
@@ -1543,7 +1578,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             else:
                 os.environ["CURSOR_PROJECTS_DIR"] = old_cur_proj
 
-    # 10. Spec-driven adapters, AX path validation, and schema_unsupported error taxonomy
+    # 10. Spec-driven adapters, AX path validation, SHA-256 rebuild gate, and schema_unsupported error taxonomy
     keys, aliases = desktop_transport.load_adapter_keys()
     check("declarative_adapter_specs_loaded", "cursor" in keys and "vscode" in keys and aliases.get("copilot") == "vscode", f"keys={sorted(keys)}")
     check(
@@ -1554,6 +1589,15 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         and not desktop_transport.validate_ax_path("../etc")
         and not desktop_transport.validate_ax_path("0.-1"),
     )
+    with tempfile.TemporaryDirectory(prefix="ac_hash_gate_") as td:
+        fake_bin = Path(td) / "bin"
+        fake_bin.write_bytes(b"bin")
+        fake_hash = Path(td) / "driver.sha256"
+        fake_hash.write_text("old_hash\n", encoding="utf-8")
+        check(
+            "sha256_rebuild_ignores_preserved_mtime",
+            desktop_transport._driver_needs_build("new_hash", fake_bin, fake_hash, Path(td)),
+        )
     old_cop_bad = os.environ.get("COPILOT_SESSION_STATE_DIR")
     with tempfile.TemporaryDirectory(prefix="ac_bad_store_") as td:
         os.environ["COPILOT_SESSION_STATE_DIR"] = td

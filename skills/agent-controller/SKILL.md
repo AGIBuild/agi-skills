@@ -83,8 +83,8 @@ Act strictly on deterministic exit codes and `error_class`:
 
 Accessibility (read UI) and Input Monitoring (send the paste keystroke) are granted to `AgentControllerDriver.app` (stable identity: grant **once**, survives rebuilds/updates), and only the user can approve them. Guide them:
 
-1. Tell the user in one line that desktop control needs Accessibility + Input Monitoring for `AgentControllerDriver.app`.
-2. Run `python3 scripts/agent_controller.py grant-accessibility --wait 120`. It opens System Settings, prints which app to switch ON, and blocks until granted (exit `0`) or times out (exit `2`).
+1. Tell the user in one line that desktop control needs one-time Accessibility + Input Monitoring for `AgentControllerDriver.app`.
+2. Run `python3 scripts/agent_controller.py grant-accessibility --wait 120`. It builds the driver if needed, reveals `AgentControllerDriver.app` in Finder (for 1-step drag-and-drop if macOS doesn't auto-list it), opens both Settings panes in sequence, and exits `0` once granted or `2` on timeout.
 3. Exit `0` → retry the original command. Exit `2` → ask the user (`AskQuestion`): retry after re-adding `AgentControllerDriver.app` in Settings, or use `--transport cli` for this task. Use CLI only with their consent.
 
 ### 4. Close Cleanly (`stop` / `gc`)
