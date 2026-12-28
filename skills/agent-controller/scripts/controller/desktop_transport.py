@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -96,14 +97,47 @@ def driver_binary_path() -> Path:
     return driver_app_path() / "Contents" / "MacOS" / "desktop-ax-driver"
 
 
+def driver_hash_path() -> Path:
+    """Stored outside the signed .app bundle so writing the stamp never invalidates codesign."""
+    return cache_dir() / "driver.sha256"
+
+
+def _has_xcode_clt() -> bool:
+    """Check whether Xcode or Command Line Tools are installed without triggering macOS's GUI install popup."""
+    proc = subprocess.run(["xcode-select", "-p"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    dev_dir = proc.stdout.strip()
+    return proc.returncode == 0 and bool(dev_dir) and Path(dev_dir).is_dir()
+
+
 def find_swiftc() -> str | None:
+    candidates: list[str] = []
     found = shutil.which("swiftc")
     if found:
-        return found
-    for candidate in ("/usr/bin/swiftc", "/opt/homebrew/bin/swiftc"):
-        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return candidate
+        candidates.append(found)
+    for c in ("/opt/homebrew/bin/swiftc", "/usr/bin/swiftc"):
+        if c not in candidates:
+            candidates.append(c)
+    for candidate in candidates:
+        p = Path(candidate)
+        if not (p.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        # /usr/bin/swiftc is always present on macOS as an xcrun shim even when Xcode CLT is missing.
+        if str(p.resolve()) == "/usr/bin/swiftc" and not _has_xcode_clt():
+            continue
+        return candidate
     return None
+
+
+def _driver_needs_build(src_hash: str, bin_path: Path, hash_path: Path, app_path: Path, *, force_rebuild: bool = False) -> bool:
+    if force_rebuild or not bin_path.is_file():
+        return True
+    try:
+        stored = hash_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        stored = ""
+    if stored != src_hash:
+        return True
+    return not _has_stable_requirement(app_path)
 
 
 def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, str | None]:
@@ -115,23 +149,23 @@ def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, 
         return None, f"Missing Swift desktop engine source at {src}"
 
     bin_path = driver_binary_path()
-    needs_build = force_rebuild or not bin_path.is_file()
-    if not needs_build:
-        try:
-            needs_build = src.stat().st_mtime > bin_path.stat().st_mtime
-        except OSError:
-            needs_build = True
+    hash_path = driver_hash_path()
+    app = driver_app_path()
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
 
-    if not needs_build:
+    if not _driver_needs_build(src_hash, bin_path, hash_path, app, force_rebuild=force_rebuild):
         return bin_path, None
 
     swiftc = find_swiftc()
     if not swiftc:
-        return None, "swiftc not found; install Xcode Command Line Tools (xcode-select --install)."
+        return None, (
+            "Xcode Command Line Tools (swiftc) not installed. "
+            "Run 'xcode-select --install' once (takes ~2 min), then retry—or pass --transport cli."
+        )
 
     bin_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = bin_path.with_suffix(".tmp")
-    if bin_path.is_file() and not _has_stable_requirement(driver_app_path()):  # legacy cdhash-bound build: grants are void once
+    if bin_path.is_file() and not _has_stable_requirement(app):  # legacy cdhash-bound build: grants are void once
         print(
             "NOTICE: desktop driver re-signed with a stable identity; macOS needs Accessibility/Input Monitoring granted "
             "ONE more time (never again after that). If the next call reports a missing permission, run "
@@ -153,7 +187,6 @@ def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, 
 
     os.chmod(tmp_out, 0o755)
     tmp_out.replace(bin_path)
-    app = driver_app_path()
     with (app / "Contents" / "Info.plist").open("wb") as fh:
         plistlib.dump(
             {
@@ -170,6 +203,7 @@ def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, 
     )
     if sign.returncode != 0:
         return None, f"codesign failed: {sign.stderr.strip()}"
+    hash_path.write_text(src_hash + "\n", encoding="utf-8")
     return bin_path, None
 
 
@@ -213,7 +247,7 @@ def detect_caller_desktop_host() -> str | None:
 def invoke_driver(driver_args: list[str], *, timeout: int = 45) -> tuple[int, dict[str, Any]]:
     bin_path, err = ensure_desktop_driver()
     if err or bin_path is None:
-        return EXIT_ERROR, {"ok": False, "error": err or "Desktop driver unavailable"}
+        return EXIT_ERROR, {"ok": False, "errorClass": "config", "error": err or "Desktop driver unavailable"}
 
     args = list(driver_args)
     if "--adapters-dir" not in args:
