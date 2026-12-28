@@ -39,6 +39,7 @@ from controller.models import (
     EXIT_CIRCUIT_BREAKER,
     EXIT_ERROR,
     EXIT_OK,
+    EXIT_TIMEOUT,
     EXIT_WAITING_FOR_ACTION,
     PERMISSIONS,
     bound_reply_output,
@@ -158,6 +159,59 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _reconcile_with_store(rec: dict[str, Any], res: dict[str, Any], rc: int) -> tuple[int, str, str, list[dict[str, Any]], str]:
+    """After the DOM trigger, make the native session store authoritative.
+
+    Returns (exit_code, reply, reply_source, subagents_spawned, turn_error). Uses rec["pending"],
+    the pre-send context saved by 'send' so that 'wait'/'click' apply the same freshness gate.
+    """
+    pending = rec.get("pending") or {}
+    reply = str(res.get("latestReply") or "")
+    needle = pending.get("needle")
+
+    def resolve() -> str | None:
+        return session_reader.resolve_native_session_id(
+            target=rec["target"], prompt_needle=needle, since_ts=pending.get("since"), chat_title=res.get("chatTitle")
+        )
+
+    native_sid = rec.get("target_session_id")
+    if not native_sid:
+        native_sid = resolve()
+        if native_sid:
+            rec["target_session_id"] = native_sid
+    if rc not in (EXIT_OK, EXIT_TIMEOUT):
+        return rc, reply, "dom", [], ""
+
+    fetched: dict[str, Any] = {}
+    if native_sid:
+        fetched = session_reader.fetch_fresh_turn_from_store(
+            target=rec["target"],
+            session_id=native_sid,
+            prompt_needle=needle,
+            before_store_turns=pending.get("before_turns"),
+            before_subagent_ids=set(pending.get("before_subagents") or []),
+        )
+    if not fetched.get("fresh") and needle:
+        # The bound id may be wrong (pre-bound by title, or the chat was switched in the UI)
+        other = resolve()
+        if other and other != native_sid:
+            rec["target_session_id"] = other
+            fetched = session_reader.fetch_fresh_turn_from_store(target=rec["target"], session_id=other, prompt_needle=needle)
+
+    if not fetched.get("fresh"):
+        return rc, reply, "dom_pending_store", [], ""
+    error = str(fetched.get("error") or "")
+    if rc == EXIT_TIMEOUT and not error:
+        return rc, reply, "dom", [], ""
+    return (
+        EXIT_ERROR if error else rc,
+        str(fetched.get("reply") or ("" if error else reply)),
+        str(fetched.get("source") or "store"),
+        list(fetched.get("subagents_spawned") or []),
+        error,
+    )
+
+
 def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) -> int:
     pretty = _is_pretty(args)
     reply_only = bool(getattr(args, "reply_only", False))
@@ -181,6 +235,23 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
         timeout_arg = getattr(args, "timeout", None)
         wait_sec = timeout_arg if timeout_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
         send_started_at = time.time()
+
+        # Snapshot pre-turn native store baseline (when already bound) for freshness & subagent delta detection
+        existing_sid = rec.get("target_session_id")
+        before_store_turns: int | None = None
+        before_subagent_ids: set[str] = set()
+        if existing_sid:
+            pre_snap = session_reader.read_native_session(
+                target=rec["target"],
+                session_id=existing_sid,
+                turns_limit=1,
+                include_subagents=True,
+            )
+            if pre_snap.get("ok"):
+                before_store_turns = int(pre_snap.get("turn_count") or 0)
+                before_subagent_ids = {str(s.get("id")) for s in (pre_snap.get("subagents") or []) if s.get("id")}
+
+        # Step 1+2: Send via Desktop AX and track DOM turn-completion signals purely inside the Swift tool (0 LLM tokens)
         rc, res = desktop_transport.desktop_send(
             target=rec["target"],
             prompt=prompt,
@@ -191,29 +262,32 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             allow_focus_fallback=bool(rec.get("allow_focus_fallback", True)),
         )
 
-        # Auto-bind native target_session_id (Copilot sdkSessionId / Cursor conversation_id) on disk
-        native_sid = rec.get("target_session_id")
-        if not native_sid and res.get("sent"):
-            native_sid = session_reader.resolve_native_session_id(
-                target=rec["target"],
-                prompt_needle=prompt[:80],
-                since_ts=send_started_at,
-                chat_title=res.get("chatTitle"),
-            )
-            if native_sid:
-                rec["target_session_id"] = native_sid
-
-        raw_reply = str(res.get("latestReply") or "")
-        reply_source = "ui"
-        # Prefer zero-lag native store reply when available (eliminates virtual-scroll clipping & UI DOM artifacts)
-        if native_sid and rc == EXIT_OK and session_reader.normalize_store_target(rec["target"]) == "copilot":
-            native_snap = session_reader.read_native_session(target="copilot", session_id=native_sid, turns_limit=2)
-            if native_snap.get("ok") and native_snap.get("latest_reply"):
-                raw_reply = str(native_snap["latest_reply"])
-                reply_source = "store"
+        # Step 3: Bind native target_session_id and read the authoritative reply + subagent delta from native store
+        native_sid = existing_sid
+        reply = str(res.get("latestReply") or "")
+        reply_source = "dom"
+        subagents_spawned: list[dict[str, Any]] = []
+        turn_error = ""
+        if res.get("sent"):
+            rec["pending"] = {
+                "needle": prompt[:80],
+                "since": send_started_at,
+                "before_turns": before_store_turns,
+                "before_subagents": sorted(before_subagent_ids),
+                "baseline": res.get("baseline"),
+            }
+            if wait_sec > 0:
+                rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+                if rc in (EXIT_OK, EXIT_ERROR):
+                    rec.pop("pending", None)
+            elif not native_sid:
+                rec["target_session_id"] = session_reader.resolve_native_session_id(
+                    target=rec["target"], prompt_needle=prompt[:80], since_ts=send_started_at
+                )
+            native_sid = rec.get("target_session_id")
 
         bounded, truncated, reply_file = bound_reply_output(
-            raw_reply,
+            reply,
             tag=f"desktop-{rec['target']}",
             max_reply_chars=max_chars,
             output_file=output_file,
@@ -233,11 +307,12 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
                 "target": rec["target"],
                 "target_session_id": native_sid,
                 "turn": next_turn,
-                "ok": bool(res.get("ok")),
+                "ok": bool(res.get("ok")) and not turn_error,
                 "exit_code": rc,
                 "waiting_for_action": bool(res.get("waitingForAction", False)),
                 "send_method": res.get("sendMethod"),
                 "reply_source": reply_source,
+                "subagents_spawned": len(subagents_spawned),
                 "window_state_before": res.get("windowStateBefore"),
                 "window_state_after": res.get("windowStateAfter"),
                 "prompt_preview": prompt[:200],
@@ -250,15 +325,16 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             return rc
 
         out: dict[str, Any] = {
-            "ok": bool(res.get("ok")),
+            "ok": bool(res.get("ok")) and not turn_error,
             "session": rec["session"],
             "target_session_id": native_sid,
             "turn": next_turn,
             "send_method": res.get("sendMethod"),
+            "reply_source": reply_source if wait_sec > 0 else None,
             "reply": bounded,
         }
-        if reply_source == "store":
-            out["reply_source"] = "store"
+        if subagents_spawned:
+            out["subagents_spawned"] = subagents_spawned
         if res.get("windowStateBefore") and res.get("windowStateBefore") != "foreground_top":
             out["state"] = res["windowStateBefore"]
         if res.get("waitingForAction"):
@@ -275,7 +351,9 @@ def _execute_send(rec: dict[str, Any], prompt: str, args: argparse.Namespace) ->
             out["reply_file"] = reply_file
         if rc != EXIT_OK:
             out["exit_code"] = rc
-        if res.get("error"):
+        if turn_error:
+            out["error"] = f"Target turn failed: {turn_error}"
+        elif res.get("error"):
             out["error"] = res["error"]
         if res.get("hint"):
             out["hint"] = res["hint"]
@@ -636,6 +714,7 @@ def cmd_read(args: argparse.Namespace) -> int:
                     "title": native.get("title"),
                     "model": native.get("model"),
                     "busy": True if native.get("busy") else None,
+                    "error": native.get("last_error"),
                     "total_turns": native.get("turn_count"),
                     "turns": _bound_turns(native.get("turns", []), max_chars),
                 }
@@ -828,6 +907,86 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Wait for an in-flight desktop turn via pure tool-level DOM tracking (0 LLM tokens),
+    then immediately read the authoritative reply + subagents from the native session store."""
+    pretty = _is_pretty(args)
+    rec, err_code = _require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    if rec["transport"] != "desktop":
+        return emit_error("wait is only applicable to desktop sessions.", pretty=pretty)
+
+    wait_sec = args.timeout if args.timeout is not None else DEFAULT_DESKTOP_TIMEOUT_SEC
+    pending = rec.get("pending") or {}
+    res: dict[str, Any] = {}
+    rc, reply, reply_source, subagents_spawned, turn_error = EXIT_OK, "", "dom", [], ""
+
+    # A turn that already failed on disk needs no DOM wait
+    if pending and rec.get("target_session_id"):
+        early = session_reader.fetch_fresh_turn_from_store(
+            target=rec["target"],
+            session_id=rec["target_session_id"],
+            prompt_needle=pending.get("needle"),
+            before_store_turns=pending.get("before_turns"),
+            sync_wait_sec=0.0,
+        )
+        if early.get("fresh") and early.get("error"):
+            rc, reply, reply_source, turn_error = EXIT_ERROR, str(early.get("reply") or ""), str(early.get("source")), str(early["error"])
+
+    if not turn_error:
+        rc, res = desktop_transport.desktop_wait(
+            target=rec["target"],
+            window=rec.get("window"),
+            wait_sec=wait_sec,
+            restore_focus=bool(rec.get("restore_focus", True)),
+            baseline=pending.get("baseline"),
+        )
+        rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+
+    if rc in (EXIT_OK, EXIT_ERROR):
+        rec.pop("pending", None)
+    session_store.save_session(rec)
+
+    max_chars = args.max_reply_chars if args.max_reply_chars is not None else int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
+    bounded, truncated, reply_file = bound_reply_output(
+        reply,
+        tag=f"wait-{rec['target']}",
+        max_reply_chars=max_chars,
+        output_file=args.output_file,
+    )
+    if args.reply_only and rc == EXIT_OK:
+        print(bounded)
+        return rc
+
+    out: dict[str, Any] = {
+        "ok": rc in (EXIT_OK, EXIT_WAITING_FOR_ACTION),
+        "session": rec["session"],
+        "target_session_id": rec.get("target_session_id"),
+        "reply_source": reply_source,
+        "reply": bounded,
+    }
+    if res.get("alreadyIdle"):
+        out["already_idle"] = True
+    if subagents_spawned:
+        out["subagents_spawned"] = subagents_spawned
+    if res.get("waitingForAction"):
+        out["waiting_for_action"] = True
+        out["pendingActions"] = res.get("pendingActions", [])
+    if truncated:
+        out["truncated"] = True
+    if reply_file:
+        out["reply_file"] = reply_file
+    if rc != EXIT_OK:
+        out["exit_code"] = rc
+    if turn_error or res.get("error"):
+        out["error"] = f"Target turn failed: {turn_error}" if turn_error else res["error"]
+    if res.get("hint"):
+        out["hint"] = res["hint"]
+    emit_json(prune_empty(out, keep_keys=("ok", "session", "reply")), pretty=pretty)
+    return rc
+
+
 def cmd_click(args: argparse.Namespace) -> int:
     pretty = _is_pretty(args)
     rec, err_code = _require_session(args.session, pretty=pretty)
@@ -851,25 +1010,37 @@ def cmd_click(args: argparse.Namespace) -> int:
         "session": rec["session"],
         "clicked": res.get("clicked"),
     }
+    turn_error = ""
     if "latestReply" in res:
+        rc, reply, reply_source, subagents_spawned, turn_error = _reconcile_with_store(rec, res, rc)
+        if rc in (EXIT_OK, EXIT_ERROR):
+            rec.pop("pending", None)
+        session_store.save_session(rec)
         max_chars = int(rec.get("max_reply_chars") or DEFAULT_MAX_REPLY_CHARS)
         bounded, truncated, reply_file = bound_reply_output(
-            str(res.get("latestReply") or ""),
+            reply,
             tag=f"click-{rec['target']}",
             max_reply_chars=max_chars,
             output_file=None,
         )
         out["reply"] = bounded
+        out["reply_source"] = reply_source
+        if subagents_spawned:
+            out["subagents_spawned"] = subagents_spawned
         if truncated:
             out["truncated"] = True
         if reply_file:
             out["reply_file"] = reply_file
+    out["target_session_id"] = rec.get("target_session_id")
     if res.get("waitingForAction"):
         out["waiting_for_action"] = True
         out["pendingActions"] = res.get("pendingActions", [])
     if rc != EXIT_OK:
         out["exit_code"] = rc
-    if res.get("error"):
+    if turn_error:
+        out["ok"] = False
+        out["error"] = f"Target turn failed: {turn_error}"
+    elif res.get("error"):
         out["error"] = res["error"]
     if res.get("hint"):
         out["hint"] = res["hint"]
@@ -1048,7 +1219,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             sdir = Path(td) / sid
             sdir.mkdir(parents=True)
             events = [
-                {"id": "e1", "type": "user.message", "data": {"messageId": "m-main", "content": "Audit X and Y"}},
+                {"id": "e1", "type": "user.message", "data": {"messageId": "m-main", "content": "Audit X and Y", "parentAgentTaskId": "main-task-uuid-0"}},
                 {"id": "e2", "parentId": "e1", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_A", "toolName": "task", "arguments": {"name": "sec-A", "agent_type": "security-review", "prompt": "Scan X"}}},
                 {"id": "e3", "parentId": "e2", "type": "tool.execution_start", "data": {"toolCallId": "call_sub_B", "toolName": "task", "arguments": {"name": "perf-B", "agent_type": "explore", "prompt": "Profile Y"}}},
                 {"id": "e4", "type": "subagent.started", "data": {"toolCallId": "call_sub_A", "agentName": "security-review", "agentDisplayName": "sec-A", "model": "gpt-6-luna", "interactionId": "int-shared"}},
@@ -1082,6 +1253,50 @@ def cmd_self_test(args: argparse.Namespace) -> int:
                 and [t["tool"] for t in parsed_b["subagents"][0]["tools"]] == ["bash"]
             )
             check("native_copilot_store_and_parallel_subagents", bool(sub_ok))
+            # Freshness gate: rejects stale turn when before_store_turns equals current count and prompt mismatches, accepts fresh prompt+subagent delta
+            stale = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Unflushed Turn 2", before_store_turns=2, sync_wait_sec=0.0
+            )
+            fresh = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Audit X and Y", before_store_turns=0, before_subagent_ids={"call_sub_A"}, sync_wait_sec=0.0
+            )
+            check(
+                "store_freshness_gate_and_subagent_delta",
+                (not stale.get("fresh"))
+                and fresh.get("fresh")
+                and fresh.get("reply") == "Main summary done."
+                and [s["id"] for s in fresh.get("subagents_spawned", [])] == ["call_sub_B"],
+            )
+            repeated = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=sid, prompt_needle="Audit X and Y", before_store_turns=2, sync_wait_sec=0.0
+            )
+            check("repeated_prompt_is_not_stale_match", not repeated.get("fresh"))
+
+            prompt = 'Say "hi"\nthen stop'
+            target_sid, caller_sid = "22222222-target", "33333333-caller"
+            rows = {
+                target_sid: [
+                    {"type": "user.message", "timestamp": "2026-01-01T00:00:00Z", "data": {"content": prompt}},
+                    {"type": "session.error", "data": {"message": "ETIMEDOUT"}},
+                ],
+                caller_sid: [
+                    {"type": "tool.execution_start", "data": {"toolName": "bash", "arguments": {"command": prompt}}},
+                ],
+            }
+            for name, evs in rows.items():
+                (Path(td) / name).mkdir()
+                (Path(td) / name / "events.jsonl").write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+            check(
+                "resolve_escaped_prompt_skips_caller_session",
+                session_reader.resolve_native_session_id(target="copilot", prompt_needle=prompt) == target_sid,
+            )
+            failed = session_reader.fetch_fresh_turn_from_store(
+                target="copilot", session_id=target_sid, prompt_needle=prompt, sync_wait_sec=0.0
+            )
+            check("errored_turn_surfaces_error", failed.get("fresh") and failed.get("error") == "ETIMEDOUT" and failed.get("reply") == "")
+            rec = {"target": "vscode", "target_session_id": target_sid, "pending": {"needle": prompt}}
+            outcome = _reconcile_with_store(rec, {"latestReply": "placeholder"}, EXIT_TIMEOUT)
+            check("dom_timeout_on_failed_turn_reports_error", outcome[0] == EXIT_ERROR and outcome[4] == "ETIMEDOUT" and outcome[1] == "")
         finally:
             if old_cop_dir is None:
                 os.environ.pop("COPILOT_SESSION_STATE_DIR", None)
@@ -1190,6 +1405,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0 (zero JSON wrapper overhead).")
     p_send.add_argument("--dry-run", action="store_true", help="CLI fallback: print resolved argv without executing.")
     p_send.set_defaults(func=cmd_send)
+
+    p_wait = sub.add_parser("wait", help="Wait for an in-flight desktop turn using pure tool-level DOM signals (0 LLM tokens), then read authoritative result from native session store.")
+    p_wait.add_argument("--session", required=True, help="Desktop session handle.")
+    p_wait.add_argument("--timeout", type=int, help=f"Wait timeout in seconds (default: {DEFAULT_DESKTOP_TIMEOUT_SEC}).")
+    p_wait.add_argument("--max-reply-chars", type=int, help="Override stdout cap.")
+    p_wait.add_argument("--output-file", help="Write full untruncated reply to file.")
+    p_wait.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0.")
+    p_wait.set_defaults(func=cmd_wait)
 
     p_read = sub.add_parser("read", help="Read structured conversation history by native session_id (native store first, UI fallback).")
     p_read.add_argument("--session", help="Controller session handle (from 'start').")

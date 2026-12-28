@@ -201,23 +201,36 @@ def resolve_copilot_session_id(
         return None
 
     candidates.sort(key=lambda pair: pair[0], reverse=True)
-    needle = (prompt_needle or "").strip()
-    if len(needle) > 80:
-        needle = needle[:80]
+    needle = (prompt_needle or "").strip()[:80]
 
     if needle:
+        # events.jsonl stores content JSON-escaped, and the caller's own session also contains the
+        # prompt (as tool-call arguments), so only a user.message that starts with it counts.
+        escaped = json.dumps(needle, ensure_ascii=False)[1:-1].encode("utf-8")
+        best: tuple[str, str] | None = None
         for _, ev_path in candidates[:12]:
             try:
-                # Read tail up to 256KB for fast zero-copy matching even on huge sessions
-                size = ev_path.stat().st_size
                 with ev_path.open("rb") as fh:
-                    if size > 262144:
-                        fh.seek(size - 262144)
-                    tail = fh.read().decode("utf-8", errors="ignore")
-                if needle in tail:
-                    return ev_path.parent.name
+                    for raw in fh:
+                        if escaped not in raw or b"user.message" not in raw:
+                            continue
+                        try:
+                            ev = json.loads(raw)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if ev.get("type") != "user.message":
+                            continue
+                        if not str((ev.get("data") or {}).get("content") or "").strip().startswith(needle):
+                            continue
+                        stamp = str(ev.get("timestamp") or "")
+                        if since_ts and stamp and stamp < (_iso_from_sec(since_ts - 5.0) or "")[:19]:
+                            continue
+                        if best is None or stamp > best[0]:
+                            best = (stamp, ev_path.parent.name)
             except OSError:
                 continue
+        # Never guess an unrelated session when the prompt is not on disk yet
+        return best[1] if best else None
 
     if chat_title:
         meta = _copilot_agent_host_metadata()
@@ -228,6 +241,7 @@ def resolve_copilot_session_id(
             t = str(m.get("title") or "").lower()
             if low_title and t and (low_title in t or t in low_title):
                 return sid
+        return None
 
     return candidates[0][1].parent.name if candidates else None
 
@@ -273,6 +287,7 @@ def parse_copilot_events(
 
     tool_calls_by_id: dict[str, dict[str, Any]] = {}
     turn_in_progress = False
+    last_error = ""
     model_seen: str | None = ah_meta.get("model")
 
     def _ensure_sub(tcid: str, ts: Any = None) -> dict[str, Any]:
@@ -324,6 +339,10 @@ def parse_copilot_events(
 
             if etype == "session.model_change" and data.get("newModel"):
                 model_seen = str(data["newModel"])
+
+            if etype == "session.error":
+                last_error = str(data.get("message") or data.get("errorType") or "session error")
+                continue
 
             if etype == "tool.execution_start":
                 tcid = str(data.get("toolCallId") or "")
@@ -421,19 +440,30 @@ def parse_copilot_events(
 
             if etype == "assistant.turn_start":
                 ptc = str(data.get("parentToolCallId") or "")
+                # Walk up parentId chain (up to 6 hops) to classify any pending user.message with parentAgentTaskId
+                matched_evid = None
+                cur = parent_id
+                for _ in range(6):
+                    if not cur:
+                        break
+                    if cur in pending_sub_user_by_evid:
+                        matched_evid = cur
+                        break
+                    cur = ev_parent.get(cur, "")
+
                 if ptc:
-                    # Walk up parentId chain (up to 6 hops) to bind the subagent's initiating user.message 1:1
-                    cur = parent_id
-                    for _ in range(6):
-                        if not cur:
-                            break
-                        if cur in pending_sub_user_by_evid:
-                            uev = pending_sub_user_by_evid.pop(cur)
-                            _bind_sub_user_ev(uev, ptc)
-                            break
-                        cur = ev_parent.get(cur, "")
+                    if matched_evid is not None:
+                        uev = pending_sub_user_by_evid.pop(matched_evid)
+                        _bind_sub_user_ev(uev, ptc)
                 else:
                     turn_in_progress = True
+                    # Main VS Code Editor Chat user.messages also carry parentAgentTaskId, but their turn_start has NO parentToolCallId
+                    if matched_evid is not None:
+                        uev = pending_sub_user_by_evid.pop(matched_evid)
+                        c = str(uev.get("content") or "")
+                        if c:
+                            main_turns.append({"role": "user", "text": c})
+                            last_error = ""
                 continue
 
             if etype == "assistant.turn_end":
@@ -448,9 +478,8 @@ def parse_copilot_events(
                     continue
                 parent_task_id = str(data.get("parentAgentTaskId") or "")
                 mid = str(data.get("messageId") or "")
-                if parent_task_id:
+                if parent_task_id and subagents:
                     if parent_task_id in subagents:
-                        # Direct match when parentAgentTaskId equals launching toolCallId
                         _bind_sub_user_ev({"messageId": mid, "content": content}, parent_task_id)
                     elif ev_id:
                         pending_sub_user_by_evid[ev_id] = {
@@ -464,6 +493,7 @@ def parse_copilot_events(
                         )
                 else:
                     main_turns.append({"role": "user", "text": content})
+                    last_error = ""
                 continue
 
             if etype == "assistant.message":
@@ -489,14 +519,18 @@ def parse_copilot_events(
                     main_turns.append({"role": "assistant", "text": content})
                 continue
 
-    # Match any remaining unlinked subagent user messages by exact prompt prefix (fallback if no parentId chain)
+    # Resolve any remaining deferred user messages: bind to matching subagent prompt if one exists, otherwise keep as main turn
     for _, uev in list(pending_sub_user_by_evid.items()):
         c = str(uev.get("content") or "")
+        bound_sub = False
         for sid_key in subagent_order:
             sp = subagents[sid_key].get("prompt") or ""
             if sp and (c == sp or c.startswith(sp[:80]) or sp.startswith(c[:80])):
                 _bind_sub_user_ev(uev, sid_key)
+                bound_sub = True
                 break
+        if not bound_sub and c:
+            main_turns.append({"role": "user", "text": c})
 
     # Build clean subagent summaries / details
     subagent_list: list[dict[str, Any]] = []
@@ -553,6 +587,7 @@ def parse_copilot_events(
         "workspace": ws_meta.get("cwd") or "",
         "model": model_seen or "",
         "busy": turn_in_progress,
+        "last_error": last_error,
         "turn_count": len(main_turns),
         "latest_reply": latest_reply,
         "turns": selected_turns,
@@ -632,12 +667,13 @@ def resolve_cursor_session_id(
     since_ts: float | None = None,
     chat_title: str | None = None,
 ) -> str | None:
-    """Resolve native Cursor conversation_id / session_id (0ms via molten.log + read-cursors.json, fallback to SQLite)."""
-    # 1. Instant 0ms match from molten-search-index.sqlite if already flushed
+    """Resolve native Cursor conversation_id / session_id (SQLite, then molten.log + read-cursors.json).
+
+    The log/read-cursor guesses require since_ts (a just-submitted turn); without it they could
+    bind whichever conversation happened to be active last.
+    """
     db = cursor_molten_index_db()
-    needle = (prompt_needle or "").strip()
-    if len(needle) > 80:
-        needle = needle[:80]
+    needle = (prompt_needle or "").strip()[:80]
     if needle and db.is_file():
         try:
             con = _connect_ro(db)
@@ -647,11 +683,11 @@ def resolve_cursor_session_id(
                 FROM bodies b
                 JOIN messages m ON m.id = b.rowid
                 JOIN sessions s ON s.id = m.session
-                WHERE b.body LIKE ?
+                WHERE b.body LIKE ? AND m.idx = 0 AND s.updated_at >= ?
                 ORDER BY s.updated_at DESC
                 LIMIT 1
                 """,
-                (f"%{needle}%",),
+                (f"{needle}%", int((since_ts - 5.0) * 1000) if since_ts else 0),
             ).fetchone()
             con.close()
             if row and row[0]:
@@ -659,29 +695,39 @@ def resolve_cursor_session_id(
         except sqlite3.Error:
             pass
 
-    # 2. Instant 0ms conversation_id from molten/logs/molten.log (agent.turn.outcome / agent.turn.start)
+    # 2. molten/logs/molten.log: latest conversation_id written since this turn was submitted
     mlog = cursor_molten_dir() / "logs" / "molten.log"
-    if mlog.is_file():
+    if since_ts and mlog.is_file():
         try:
             size = mlog.stat().st_size
             with mlog.open("rb") as fh:
                 if size > 131072:
                     fh.seek(size - 131072)
                 tail = fh.read().decode("utf-8", errors="ignore")
-            matches = re.findall(r'"conversation_id"\s*:\s*"([0-9a-f-]{36})"', tail)
-            if matches:
-                return matches[-1]
+            for line in reversed(tail.splitlines()):
+                m_sid = re.search(r'"conversation_id"\s*:\s*"([0-9a-f-]{36})"', line)
+                if not m_sid:
+                    continue
+                m_ts = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)", line)
+                if m_ts:
+                    try:
+                        ev_epoch = datetime.datetime.fromisoformat(m_ts.group(1).replace("Z", "+00:00")).timestamp()
+                        if ev_epoch < since_ts - 3.0:
+                            continue
+                    except ValueError:
+                        pass
+                return m_sid.group(1)
         except OSError:
             pass
 
     # 3. Fallback: latest active entry in molten/read-cursors.json
     rc_path = cursor_molten_dir() / "read-cursors.json"
-    if rc_path.is_file():
+    if since_ts and rc_path.is_file():
         try:
             data = json.loads(rc_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(data, dict) and data:
                 best_sid, best_ms = max(data.items(), key=lambda kv: float(kv[1] or 0))
-                if not since_ts or (float(best_ms) / 1000.0 >= since_ts - 30.0):
+                if float(best_ms) / 1000.0 >= since_ts - 3.0:
                     return str(best_sid)
         except (OSError, json.JSONDecodeError, ValueError):
             pass
@@ -1011,3 +1057,88 @@ def resolve_native_session_id(
     if norm == "cursor":
         return resolve_cursor_session_id(prompt_needle=prompt_needle, since_ts=since_ts, chat_title=chat_title)
     return None
+
+
+def _is_turn_fresh(
+    snap: dict[str, Any],
+    *,
+    prompt_needle: str | None,
+    before_store_turns: int | None,
+) -> bool:
+    """Guarantee we never return a stale prior turn from disk while the current turn is still flushing."""
+    if not snap.get("ok"):
+        return False
+    turns = snap.get("turns") or []
+    if not turns:
+        return False
+    errored = bool(snap.get("last_error"))
+    if not errored and (turns[-1].get("role") != "assistant" or not str(turns[-1].get("text") or "").strip()):
+        return False
+
+    # A known baseline is authoritative: prompts like "continue" repeat, so text matching is not enough
+    if before_store_turns is not None:
+        return int(snap.get("turn_count") or len(turns)) > before_store_turns
+
+    needle = (prompt_needle or "").strip()[:60]
+    if not needle:
+        return True
+    for turn in reversed(turns):
+        if turn.get("role") == "user":
+            return needle in str(turn.get("text") or "")
+    return False
+
+
+def fetch_fresh_turn_from_store(
+    *,
+    target: str,
+    session_id: str,
+    prompt_needle: str | None = None,
+    before_store_turns: int | None = None,
+    before_subagent_ids: set[str] | None = None,
+    sync_wait_sec: float | None = None,
+) -> dict[str, Any]:
+    """After DOM detects turn completion, immediately read the authoritative reply & subagent delta by session_id.
+
+    Polls lightly up to `sync_wait_sec` (default 0.6s Copilot / 2.0s Cursor) to avoid long waits while
+    enforcing the freshness gate so stale prior turns are never returned.
+    """
+    norm = normalize_store_target(target)
+    budget = sync_wait_sec if sync_wait_sec is not None else (0.6 if norm == "copilot" else 2.0)
+    deadline = time.monotonic() + max(0.0, budget)
+    prev_subs = before_subagent_ids or set()
+
+    while True:
+        snap = read_native_session(
+            target=norm,
+            session_id=session_id,
+            turns_limit=0,
+            include_subagents=True,
+        )
+        if _is_turn_fresh(snap, prompt_needle=prompt_needle, before_store_turns=before_store_turns):
+            new_subs: list[dict[str, Any]] = []
+            for s in snap.get("subagents") or []:
+                sid = str(s.get("id") or "")
+                if sid and sid not in prev_subs:
+                    item: dict[str, Any] = {
+                        "id": sid,
+                        "name": s.get("name") or s.get("agent_type"),
+                        "status": s.get("status"),
+                    }
+                    if s.get("agent_type") and s.get("agent_type") != item["name"]:
+                        item["agent_type"] = s["agent_type"]
+                    if s.get("tool_calls"):
+                        item["tool_calls"] = s["tool_calls"]
+                    new_subs.append(item)
+            tail = (snap.get("turns") or [{}])[-1]
+            return {
+                "fresh": True,
+                "reply": str(tail.get("text") or "") if tail.get("role") == "assistant" else "",
+                "error": str(snap.get("last_error") or ""),
+                "source": str(snap.get("source") or "store"),
+                "turn_count": int(snap.get("turn_count") or 0),
+                "subagents_spawned": new_subs,
+            }
+
+        if time.monotonic() >= deadline:
+            return {"fresh": False}
+        time.sleep(0.25)

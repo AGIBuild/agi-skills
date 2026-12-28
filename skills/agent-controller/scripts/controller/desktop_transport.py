@@ -251,6 +251,28 @@ def desktop_cancel(*, target: str, window: str | None = None) -> tuple[int, dict
     return invoke_driver(args, timeout=20)
 
 
+def desktop_wait(
+    *,
+    target: str,
+    window: str | None = None,
+    wait_sec: int = 180,
+    restore_focus: bool = True,
+    baseline: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    args = ["wait", "--app", normalize_desktop_target(target), "--wait", str(wait_sec)]
+    if window:
+        args += ["--window", window]
+    if not restore_focus:
+        args.append("--no-restore-focus")
+    if baseline:
+        args += [
+            "--baseline-count", str(baseline.get("assistantCount", 0)),
+            "--baseline-anchors", str(baseline.get("completionAnchors", 0)),
+            "--baseline-tail", str(baseline.get("tailSignature", "")),
+        ]
+    return invoke_driver(args, timeout=max(wait_sec + 30, 60))
+
+
 def desktop_window_op(
     *,
     target: str,

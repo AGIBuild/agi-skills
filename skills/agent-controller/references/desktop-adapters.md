@@ -24,7 +24,11 @@
 
 ## 2. Native Session & Subagent Data Plane (`session_id` / `agent_id`)
 
-`scripts/controller/session_reader.py` opens every target's local persistence store strictly **read-only** (`mode=ro`) so `read`, `sessions`, and `subagents` work without scraping UI windows or hitting virtualized scroll limits:
+`scripts/controller/session_reader.py` opens every target's local persistence store strictly **read-only** (`mode=ro`) so `send`, `wait`, `click --wait`, `read`, `sessions`, and `subagents` read authoritative data without scraping UI history:
+
+1. **Tool-Only DOM Completion Trigger (0 LLM Tokens):** During `send` / `wait` / `click --wait`, `desktop-ax-driver.swift` polls a lightweight `inspectTurnSignal` (`busy`, `promptReady`, `completionAnchors`, trailing assistant text, approval cards → `exit 4`). A turn ends only when the prompt is ready **and** either `busy → idle` was observed or real reply text appeared; an empty response row is not enough, because VS Code adds it before the Stop button shows (often tens of seconds after submit in a new window). The state must then hold for `1.1s` (`0.55s` with a completion anchor). `send` saves a pre-send baseline so a later `wait` cannot mistake "not started yet" for "finished".
+2. **Immediate Native Store Read with Freshness Gate:** `agent_controller.py` then resolves `target_session_id` (only from a `user.message` that starts with the prompt) and calls `fetch_fresh_turn_from_store(...)` (grace: `0.6s` Copilot / `2.0s` Cursor). When the pre-send turn count is known it must have increased, so repeated prompts such as "continue" never return the previous reply. A failed target turn (`session.error`, e.g. model API `ETIMEDOUT`) exits `1` with the error instead of returning placeholder text.
+3. **Cursor Desktop limitation:** its search index lags ~10–15s, so `send`/`wait` normally return the DOM text with `reply_source: "dom_pending_store"` (rendered Markdown may be flattened). Use `read --source store` shortly afterwards when exact text matters.
 
 | Target | Native Stores | Native ID Resolution | Subagent Visibility | Flush Latency |
 | --- | --- | --- | --- | --- |
@@ -85,7 +89,7 @@ python3 scripts/agent_controller.py --pretty verify-matrix \
   --other-window "<non-active-window>"
 ```
 
-The harness uses native Swift `window-op` (zero AppleScript) to arrange each geometry on single- or multi-monitor macOS desktops, asserts exact `windowState` / `occlusionRatio` / `maximized` / reply token / clipboard preservation, and restores both windows to their original bounds and minimized state in a `finally` block.
+The harness uses native Swift `window-op` (zero AppleScript) to arrange each geometry on single- or multi-monitor macOS desktops, asserts exact `windowState` / `occlusionRatio` / `maximized` / reply token / clipboard preservation, and restores both windows to their original bounds and minimized state in a `finally` block. Electron ignores resize writes while `AXEnhancedUserInterface` is on, so `window-op` pauses it during geometry changes and waits for the DOM tree to rebuild.
 
 ---
 

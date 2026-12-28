@@ -51,6 +51,7 @@ Usage:
   desktop-ax-driver read      --app cursor|vscode [--window <sub|idx>] [--turns <N>] [--compact]
   desktop-ax-driver new-chat  --app cursor|vscode [--window <sub|idx>] [--workspace-name <name>] [--compact]
   desktop-ax-driver send      --app cursor|vscode --file <path> [--window <sub|idx>] [--verify <str>] [--wait <sec>] [--no-restore-focus] [--no-focus-fallback] [--compact]
+  desktop-ax-driver wait      --app cursor|vscode [--window <sub|idx>] [--wait <sec>] [--no-restore-focus] [--compact]
   desktop-ax-driver click     --app cursor|vscode (--action-id <id> | --label <sub >) [--window <sub|idx>] [--wait <sec>] [--no-restore-focus] [--compact]
   desktop-ax-driver cancel    --app cursor|vscode [--window <sub|idx>] [--compact]
   desktop-ax-driver window-op --app cursor|vscode --op <inspect|raise|minimize|unminimize|set-frame|cover-with> [--window <sub|idx>] [--frame x,y,w,h] [--other-app cursor|vscode] [--other-window <sub>] [--mode full|partial] [--compact]
@@ -141,6 +142,29 @@ func axFullRect(for screen: NSScreen) -> CGRect {
 }
 
 func setWindowFrame(_ win: AXUIElement, rect: CGRect) {
+    // Electron ignores AXSize/AXPosition writes while AXEnhancedUserInterface is on, so pause it
+    var pid: pid_t = 0
+    AXUIElementGetPid(win, &pid)
+    let appEl = AXUIElementCreateApplication(pid)
+    let wasEnhanced = axBool(appEl, "AXEnhancedUserInterface")
+    func hasTextInput() -> Bool {
+        return findFirst(win, maxDepth: 50, maxNodes: 12000, match: { axRole($0) == "AXTextArea" }) != nil
+    }
+    let hadTextInput = wasEnhanced && hasTextInput()
+    if wasEnhanced {
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, false as CFBoolean)
+    }
+    defer {
+        if wasEnhanced {
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, true as CFBoolean)
+            // Chromium rebuilds the DOM tree asynchronously (observed 1-4s)
+            let deadline = Date().addingTimeInterval(6.0)
+            while hadTextInput && Date() < deadline && !hasTextInput() {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+        }
+    }
+
     let cur = axWindowFrame(win)
     let curScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(cur) })
     let dstScreen = NSScreen.screens.first(where: { axFullRect(for: $0).intersects(rect) })
@@ -638,6 +662,29 @@ struct WindowSnapshot {
     }
 }
 
+struct TurnSignal {
+    let busy: Bool
+    let promptReady: Bool
+    let assistantCount: Int
+    let completionAnchors: Int
+    let tailSignature: String
+    let pendingActions: [PendingAction]
+
+    var blockingKeys: Set<String> {
+        return Set(pendingActions.filter { $0.category == "approval" || $0.category == "question" }.map { "\($0.category):\($0.label)" })
+    }
+}
+
+func baselineDict(_ sig: TurnSignal) -> [String: Any] {
+    return ["assistantCount": sig.assistantCount, "completionAnchors": sig.completionAnchors, "tailSignature": sig.tailSignature]
+}
+
+// Empty VS Code response rows expose only this accessibility hint as their description
+func stripA11yHint(_ text: String) -> String {
+    return text.replacingOccurrences(of: "Inspect this in the accessible view with Option+F2", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 // MARK: - Adapter Protocol
 
 protocol DesktopAppAdapter {
@@ -645,6 +692,7 @@ protocol DesktopAppAdapter {
     var displayName: String { get }
     func findRunningApp() -> NSRunningApplication?
     func inspectWindow(app: NSRunningApplication, window: AXUIElement, index: Int) -> WindowSnapshot
+    func inspectTurnSignal(window: AXUIElement) -> TurnSignal
     func findNewChatButton(window: AXUIElement, workspaceName: String?) -> AXUIElement?
 }
 
@@ -699,11 +747,15 @@ struct CursorDesktopAdapter: DesktopAppAdapter {
         let headingEl = findFirst(chat, maxDepth: 10, maxNodes: 200) { axRole($0) == "AXHeading" }
         let chatTitle = headingEl.map { axTitle($0).isEmpty ? collectCleanText($0, maxNodes: 20) : axTitle($0) } ?? ""
 
-        let promptEl = findFirst(chat, maxDepth: 35, maxNodes: 6000) { el in
+        let skipTranscript: (AXUIElement) -> Bool = { el in
+            axDesc(el) == "Chat transcript" || axHasClass(el, "mg-transcript-scroller")
+        }
+
+        let promptEl = findFirst(chat, maxDepth: 35, maxNodes: 6000, skip: skipTranscript) { el in
             axRole(el) == "AXTextArea" && (axDesc(el) == "Prompt" || axHasClass(el, "ui-prompt-input-editor__input") || axHasClass(el, "ProseMirror"))
         }
 
-        let promptContainer = findFirst(chat, maxDepth: 30, maxNodes: 5000) { el in
+        let promptContainer = findFirst(chat, maxDepth: 30, maxNodes: 5000, skip: skipTranscript) { el in
             axHasClass(el, "ui-prompt-input")
         }
 
@@ -832,6 +884,89 @@ struct CursorDesktopAdapter: DesktopAppAdapter {
             axRole(el) == "AXButton" && (axTitle(el) == "New Chat" || axDesc(el).localizedCaseInsensitiveContains("New Chat"))
         }
     }
+
+    func inspectTurnSignal(window: AXUIElement) -> TurnSignal {
+        guard let chat = findFirst(window, maxDepth: 28, maxNodes: 2500, match: {
+            axRole($0) == "AXGroup" && axDesc($0) == "Chat"
+        }) else {
+            return TurnSignal(busy: false, promptReady: false, assistantCount: 0, completionAnchors: 0, tailSignature: "", pendingActions: [])
+        }
+
+        let skipTranscript: (AXUIElement) -> Bool = { el in
+            axDesc(el) == "Chat transcript" || axHasClass(el, "mg-transcript-scroller")
+        }
+        let promptEl = findFirst(chat, maxDepth: 35, maxNodes: 4500, skip: skipTranscript) { el in
+            axRole(el) == "AXTextArea" && (axDesc(el) == "Prompt" || axHasClass(el, "ui-prompt-input-editor__input") || axHasClass(el, "ProseMirror"))
+        }
+        var stopBtn: AXUIElement? = nil
+        if let pc = findFirst(chat, maxDepth: 30, maxNodes: 3500, skip: skipTranscript, match: { axHasClass($0, "ui-prompt-input") }) {
+            stopBtn = findFirst(pc, maxDepth: 14, maxNodes: 500) { el in
+                let r = axRole(el)
+                if r != "AXButton" { return false }
+                let combined = "\(axDesc(el).lowercased()) \(axTitle(el).lowercased())"
+                return combined.contains("stop") || combined.contains("cancel generation") || combined.contains("abort")
+            }
+        }
+
+        var busy = (stopBtn != nil)
+        var assistantCount = 0
+        var completionAnchors = 0
+        var tailSig = ""
+        var actions: [PendingAction] = []
+
+        if let scroller = findFirst(chat, maxDepth: 24, maxNodes: 2500, match: {
+            axDesc($0) == "Chat transcript" || axHasClass($0, "mg-transcript-scroller")
+        }) {
+            // Only extract text from the SINGLE trailing assistant node (skips historical turn text walks)
+            let asstNodes = findAll(scroller, maxDepth: 18, maxNodes: 5000) { el in
+                axRole(el) == "AXGroup" && (axDesc(el) == "Agent" || axHasClass(el, "agent-transcript-row-markdown"))
+            }
+            assistantCount = asstNodes.count
+            if let lastAsst = asstNodes.last {
+                let rawTail = collectCleanText(lastAsst, skipSubtree: { sub in
+                    let sd = axDesc(sub)
+                    return sd == "Code Block Actions" || axHasClass(sub, "agent-transcript-turn-actions")
+                }, maxNodes: 800)
+                tailSig = rawTail.isEmpty ? "" : "\(rawTail.count):\(String(rawTail.suffix(240)))"
+            }
+
+            completionAnchors = findAll(scroller, maxDepth: 18, maxNodes: 4000) { el in
+                (axRole(el) == "AXButton" && axTitle(el).hasPrefix("Worked for ")) ||
+                axHasClass(el, "agent-transcript-turn-actions")
+            }.count
+
+            if !busy {
+                let busyMarkers = ["Thinking", "Planning next moves", "Exploring", "Editing", "Working", "Generating"]
+                let tailText = findAll(scroller, maxDepth: 22, maxNodes: 3500) { axRole($0) == "AXStaticText" }.suffix(8)
+                for st in tailText {
+                    let v = axValueStr(st).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if busyMarkers.contains(where: { v == $0 || v.hasPrefix($0 + " ") || v.hasPrefix($0 + "...") }) {
+                        busy = true
+                        break
+                    }
+                }
+            }
+
+            let candButtons = findAll(scroller, maxDepth: 22, maxNodes: 4500, skip: { sub in
+                let sd = axDesc(sub)
+                return sd == "Code Block Actions" || axHasClass(sub, "agent-transcript-turn-actions") || axHasClass(sub, "ui-collapsible-header")
+            }) { axRole($0) == "AXButton" && axEnabled($0) }
+            var idxCounter = 0
+            for b in candButtons {
+                let label = axTitle(b).isEmpty ? axDesc(b) : axTitle(b)
+                if let cat = actionCategory(label: label) {
+                    idxCounter += 1
+                    actions.append(PendingAction(id: "act-\(idxCounter)", label: label, category: cat, element: b))
+                }
+            }
+        }
+        if let sb = stopBtn {
+            let label = axTitle(sb).isEmpty ? (axDesc(sb).isEmpty ? "Stop" : axDesc(sb)) : axTitle(sb)
+            actions.append(PendingAction(id: "stop", label: label, category: "stop", element: sb))
+        }
+        let promptReady = (promptEl != nil) && !busy
+        return TurnSignal(busy: busy, promptReady: promptReady, assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig, pendingActions: actions)
+    }
 }
 
 // MARK: - VS Code / GitHub Copilot Desktop Adapter
@@ -876,11 +1011,14 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
         let wTitle = axTitle(window).isEmpty ? "(untitled)" : axTitle(window)
 
         let skipSidebar: (AXUIElement) -> Bool = { el in
-            axHasClass(el, "session-list-inset-row") || axHasClass(el, "session-list-section-row")
+            axHasClass(el, "session-list-inset-row") ||
+            axHasClass(el, "session-list-section-row") ||
+            axHasClass(el, "explorer-folders-view") ||
+            axHasClass(el, "outline-tree")
         }
 
         // Locate interactive chat container (works for both Agents window and Editor Chat panel)
-        let chatSession = findFirst(window, maxDepth: 48, maxNodes: 6000, skip: skipSidebar) { el in
+        let chatSession = findFirst(window, maxDepth: 48, maxNodes: 12000, skip: skipSidebar) { el in
             axHasClass(el, "interactive-session") || axHasClass(el, "chat-view-widget")
         }
 
@@ -899,13 +1037,17 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
         }
         let chatTitle = headerBar.map { axDesc($0) } ?? wTitle
 
-        let promptEl = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
+        let skipList: (AXUIElement) -> Bool = { el in
+            axHasClass(el, "interactive-list")
+        }
+
+        let promptEl = findFirst(sessionEl, maxDepth: 28, maxNodes: 4000, skip: skipList) { el in
             axRole(el) == "AXTextArea" && (axHasClass(el, "native-edit-context") || axDesc(el).hasPrefix("Chat Input"))
         }
 
         var meta: (mode: String, model: String) = promptEl.map { parsePromptMeta(axDesc($0)) } ?? (mode: "", model: "")
         if meta.mode.isEmpty || meta.model.isEmpty {
-            if let toolbarRoot = findFirst(sessionEl, maxDepth: 16, maxNodes: 2500, match: { axHasClass($0, "chat-input-toolbars") }) {
+            if let toolbarRoot = findFirst(sessionEl, maxDepth: 20, maxNodes: 2500, skip: skipList, match: { axHasClass($0, "chat-input-toolbars") }) {
                 let popups = findAll(toolbarRoot, maxDepth: 10, maxNodes: 400) { axRole($0) == "AXPopUpButton" }
                 for p in popups {
                     let d = axDesc(p).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -918,7 +1060,7 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
             }
         }
 
-        let stopBtn = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
+        let stopBtn = findFirst(sessionEl, maxDepth: 28, maxNodes: 4000, skip: skipList) { el in
             axRole(el) == "AXButton" && (
                 axHasClass(el, "codicon-stop-circle") ||
                 axHasClass(el, "codicon-debug-stop") ||
@@ -926,14 +1068,14 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
             )
         }
 
-        let sendBtn = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
+        let sendBtn = findFirst(sessionEl, maxDepth: 28, maxNodes: 4000, skip: skipList) { el in
             if axRole(el) != "AXButton" { return false }
             if axHasClass(el, "codicon-arrow-up-compact") || axHasClass(el, "codicon-send") { return true }
             let d = axDesc(el)
             return d.hasPrefix("Send ") || d == "Send" || d.localizedCaseInsensitiveContains("Send (")
         }
 
-        let activeProgress = findFirst(sessionEl, maxDepth: 25, maxNodes: 4000) { el in
+        let activeProgress = findFirst(sessionEl, maxDepth: 28, maxNodes: 4000) { el in
             axHasClass(el, "chat-working-progress-active") || axHasClass(el, "chat-terminal-running-spinner")
         }
         let busy = (stopBtn != nil) || (activeProgress != nil)
@@ -974,7 +1116,7 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
                     let chunks = mdParts.map { collectCleanText($0, maxNodes: 1500) }.filter { !$0.isEmpty }
                     text = chunks.joined(separator: "\n\n")
                     if text.isEmpty {
-                        text = axDesc(row).trimmingCharacters(in: .whitespacesAndNewlines)
+                        text = stripA11yHint(axDesc(row))
                     }
                 }
                 if !text.isEmpty {
@@ -1034,6 +1176,85 @@ struct VSCodeCopilotAdapter: DesktopAppAdapter {
             }
             return axHasClass(el, "session-list-shortcut-row") && d.localizedCaseInsensitiveContains("New Session")
         }
+    }
+
+    func inspectTurnSignal(window: AXUIElement) -> TurnSignal {
+        let skipSidebar: (AXUIElement) -> Bool = { el in
+            axHasClass(el, "session-list-inset-row") ||
+            axHasClass(el, "session-list-section-row") ||
+            axHasClass(el, "explorer-folders-view") ||
+            axHasClass(el, "outline-tree")
+        }
+        guard let sessionEl = findFirst(window, maxDepth: 48, maxNodes: 12000, skip: skipSidebar, match: {
+            axHasClass($0, "interactive-session") || axHasClass($0, "chat-view-widget")
+        }) else {
+            return TurnSignal(busy: false, promptReady: false, assistantCount: 0, completionAnchors: 0, tailSignature: "", pendingActions: [])
+        }
+
+        let skipList: (AXUIElement) -> Bool = { el in
+            axHasClass(el, "interactive-list")
+        }
+        let promptEl = findFirst(sessionEl, maxDepth: 28, maxNodes: 3500, skip: skipList) { el in
+            axRole(el) == "AXTextArea" && (axHasClass(el, "native-edit-context") || axDesc(el).hasPrefix("Chat Input"))
+        }
+        let stopBtn = findFirst(sessionEl, maxDepth: 28, maxNodes: 3500, skip: skipList) { el in
+            axRole(el) == "AXButton" && (
+                axHasClass(el, "codicon-stop-circle") ||
+                axHasClass(el, "codicon-debug-stop") ||
+                axDesc(el).localizedCaseInsensitiveContains("Cancel (")
+            )
+        }
+        let activeProgress = findFirst(sessionEl, maxDepth: 28, maxNodes: 4000) { el in
+            axHasClass(el, "chat-working-progress-active") || axHasClass(el, "chat-terminal-running-spinner")
+        }
+        let busy = (stopBtn != nil) || (activeProgress != nil)
+
+        var assistantCount = 0
+        var completionAnchors = 0
+        var tailSig = ""
+        var actions: [PendingAction] = []
+
+        if let listEl = findFirst(sessionEl, maxDepth: 15, maxNodes: 1800, match: {
+            axHasClass($0, "interactive-list") || (axRole($0) == "AXList" && axDesc($0) == "Chat")
+        }) {
+            let responseRows = findAll(listEl, maxDepth: 12, maxNodes: 4000) { el in
+                axHasClass(el, "monaco-list-row") && axHasClass(el, "response")
+            }
+            assistantCount = responseRows.count
+            if let lastRow = responseRows.last {
+                let mdParts = findAll(lastRow, maxDepth: 14, maxNodes: 1800, skip: { sub in
+                    axHasClass(sub, "chat-thinking-tool-wrapper") ||
+                    axHasClass(sub, "chat-tool-invocation-part") ||
+                    axHasClass(sub, "chat-used-context") ||
+                    axHasClass(sub, "chat-confirmation-widget") ||
+                    axHasClass(sub, "progress-container")
+                }) { axHasClass($0, "chat-markdown-part") }
+                let rawTail = mdParts.map { collectCleanText($0, maxNodes: 700) }.filter { !$0.isEmpty }.joined(separator: "\n")
+                let fallbackTail = rawTail.isEmpty ? stripA11yHint(axDesc(lastRow)) : rawTail
+                tailSig = fallbackTail.isEmpty ? "" : "\(fallbackTail.count):\(String(fallbackTail.suffix(240)))"
+                // VS Code renders feedback/copy toolbar once a response completes
+                let hasFooterBar = findFirst(lastRow, maxDepth: 12, maxNodes: 600, match: { axHasClass($0, "chat-footer-toolbar") || axHasClass($0, "monaco-toolbar") }) != nil
+                completionAnchors = hasFooterBar ? assistantCount : 0
+            }
+
+            let candButtons = findAll(listEl, maxDepth: 22, maxNodes: 4000, skip: { sub in
+                axHasClass(sub, "chat-confirmation-widget-title") || axHasClass(sub, "collapsed")
+            }) { axRole($0) == "AXButton" && axEnabled($0) && !axHasClass($0, "chat-confirmation-widget-title") }
+            var idxCounter = 0
+            for b in candButtons {
+                let label = axTitle(b).isEmpty ? axDesc(b) : axTitle(b)
+                if let cat = actionCategory(label: label) {
+                    idxCounter += 1
+                    actions.append(PendingAction(id: "act-\(idxCounter)", label: label, category: cat, element: b))
+                }
+            }
+        }
+        if let sb = stopBtn {
+            let label = axDesc(sb).isEmpty ? "Cancel" : axDesc(sb)
+            actions.append(PendingAction(id: "stop", label: label, category: "stop", element: sb))
+        }
+        let promptReady = (promptEl != nil) && !busy
+        return TurnSignal(busy: busy, promptReady: promptReady, assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig, pendingActions: actions)
     }
 }
 
@@ -1100,103 +1321,101 @@ func resolveAppAndWindow(appKey: String, windowFilter: String?) -> (DesktopAppAd
     fail("Could not inspect any window for \(adapter.displayName)")
 }
 
-// MARK: - Adaptive Wait Loop
+// MARK: - Adaptive Wait Loop (Lightweight Tool-Only DOM Completion Tracker)
 
 func waitForTurnCompletion(
     adapter: DesktopAppAdapter,
     app: NSRunningApplication,
     window: AXUIElement,
     windowIndex: Int,
-    beforeReply: String,
-    beforeAssistantCount: Int,
-    beforeAnchors: Int,
-    beforeBlockingIds: Set<String>,
+    beforeSignal: TurnSignal,
+    requireChange: Bool = true,
     restoreCtx: WindowRestoreContext? = nil,
     restoreFocus: Bool = true,
     waitSec: Int
 ) -> (completed: Bool, waitingForAction: Bool, snapshot: WindowSnapshot) {
     let startTime = Date()
     let deadline = startTime.addingTimeInterval(TimeInterval(waitSec))
-    var interval: TimeInterval = 0.25
-    var sawBusyOrChange = false
+    var interval: TimeInterval = 0.20
+    var sawBusy = !requireChange
     var stableSince: Date? = nil
-    var lastCandidateReply = beforeReply
-    var lastSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+    var lastTailSig = beforeSignal.tailSignature
     var lastFlushTime = startTime
+    let beforeBlockingIds = beforeSignal.blockingKeys
 
-    func hasNewContentIn(_ snap: WindowSnapshot) -> Bool {
-        let r = snap.latestReply
-        return (r != beforeReply && !r.isEmpty) ||
-               (snap.assistantCount > beforeAssistantCount) ||
-               (snap.completionAnchors > beforeAnchors)
+    func hasReplyIn(_ sig: TurnSignal) -> Bool {
+        if !requireChange { return true }
+        return !sig.tailSignature.isEmpty &&
+               (sig.tailSignature != beforeSignal.tailSignature || sig.assistantCount > beforeSignal.assistantCount)
     }
 
-    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+    // An empty response row is not an end signal: VS Code adds it before the Stop button appears.
+    // Require real reply text, or a busy -> idle transition (covers errored/empty turns).
+    func turnEnded(_ sig: TurnSignal) -> Bool {
+        return !sig.busy && sig.promptReady && (sawBusy || hasReplyIn(sig))
+    }
+
+    func settleThreshold(for sig: TurnSignal) -> TimeInterval {
+        // Explicit completion anchor (e.g. "Worked for ..." / action toolbar) + ready prompt -> fast settle
+        return (sig.completionAnchors > beforeSignal.completionAnchors && sig.promptReady) ? 0.55 : 1.10
+    }
+
+    RunLoop.current.run(until: Date().addingTimeInterval(requireChange ? 0.35 : 0.15))
 
     while Date() < deadline {
-        var snap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
-        lastSnap = snap
+        var sig = adapter.inspectTurnSignal(window: window)
 
         // Early exit if a NEW approval/question card appeared
-        let currentBlocking = Set(snap.blockingActions.map { "\($0.category):\($0.label)" })
-        if !currentBlocking.subtracting(beforeBlockingIds).isEmpty && !snap.busy {
-            return (false, true, snap)
+        let newBlocking = sig.blockingKeys.subtracting(beforeBlockingIds)
+        if !newBlocking.isEmpty && !sig.busy {
+            return (false, true, adapter.inspectWindow(app: app, window: window, index: windowIndex))
         }
 
-        var currentReply = snap.latestReply
-        var hasNew = hasNewContentIn(snap)
-
-        if snap.busy || hasNew {
-            sawBusyOrChange = true
-        }
+        if sig.busy { sawBusy = true }
 
         // Chromium/Electron suspends AX DOM repaints when 100% occluded or minimized.
-        // Periodically perform a brief visibility flush so completed replies surface promptly, then restore window stack.
+        // Periodically perform a brief visibility flush so DOM completion surfaces promptly, then restore window stack.
         let now = Date()
-        if now.timeIntervalSince(lastFlushTime) >= 3.5 && (!hasNew || snap.busy) {
+        if now.timeIntervalSince(lastFlushTime) >= 3.0 && (!hasReplyIn(sig) || sig.busy) {
             let geom = inspectWindowGeometry(app: app, window: window)
             if geom.minimized || geom.occlusionRatio >= 0.90 {
                 lastFlushTime = now
                 let wasMinNow = geom.minimized
                 if wasMinNow {
                     AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, false as CFBoolean)
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.40))
                 } else {
                     _ = activateWindowAndVerifyFrontmost(app: app, window: window, timeout: 0.8)
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.30))
                 }
-                let flushed = adapter.inspectWindow(app: app, window: window, index: windowIndex)
-                snap = flushed
-                lastSnap = flushed
-                currentReply = flushed.latestReply
-                hasNew = hasNewContentIn(flushed)
-                if flushed.busy || hasNew { sawBusyOrChange = true }
+                let flushed = adapter.inspectTurnSignal(window: window)
+                sig = flushed
+                if flushed.busy { sawBusy = true }
 
-                let flushedBlocking = Set(flushed.blockingActions.map { "\($0.category):\($0.label)" })
-                if !flushedBlocking.subtracting(beforeBlockingIds).isEmpty && !flushed.busy {
+                if !flushed.blockingKeys.subtracting(beforeBlockingIds).isEmpty && !flushed.busy {
+                    let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
                     if restoreFocus {
-                        restoreCtx?.restoreFocusNow()
                         if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
+                        restoreCtx?.restoreFocusNow()
                     }
-                    return (false, true, flushed)
+                    return (false, true, finalSnap)
                 }
 
-                if sawBusyOrChange && !flushed.busy && hasNew {
-                    // Brief stability confirmation while visible so Chromium paints final token
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.7))
-                    let settled = adapter.inspectWindow(app: app, window: window, index: windowIndex)
-                    if !settled.busy && settled.latestReply == currentReply && !currentReply.isEmpty {
+                if turnEnded(flushed) {
+                    RunLoop.current.run(until: Date().addingTimeInterval(settleThreshold(for: flushed)))
+                    let settled = adapter.inspectTurnSignal(window: window)
+                    if !settled.busy && settled.promptReady && settled.tailSignature == flushed.tailSignature {
+                        let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
                         if restoreFocus {
                             if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
                             restoreCtx?.restoreFocusNow()
                         }
-                        return (true, false, settled)
+                        return (true, false, finalSnap)
                     }
-                    lastCandidateReply = settled.latestReply
+                    lastTailSig = settled.tailSignature
                     stableSince = Date()
                 }
 
-                // Restore covering window / minimized state while LLM continues generating
                 if restoreFocus {
                     if wasMinNow {
                         AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean)
@@ -1206,37 +1425,37 @@ func waitForTurnCompletion(
             }
         }
 
-        if sawBusyOrChange && !snap.busy && hasNew {
-            if currentReply == lastCandidateReply {
+        if turnEnded(sig) {
+            if sig.tailSignature == lastTailSig {
                 if let since = stableSince {
-                    if Date().timeIntervalSince(since) >= 1.5 {
-                        return (true, false, snap)
+                    if Date().timeIntervalSince(since) >= settleThreshold(for: sig) {
+                        return (true, false, adapter.inspectWindow(app: app, window: window, index: windowIndex))
                     }
                 } else {
                     stableSince = Date()
                 }
             } else {
-                lastCandidateReply = currentReply
+                lastTailSig = sig.tailSignature
                 stableSince = Date()
             }
         } else {
             stableSince = nil
-            lastCandidateReply = currentReply
+            lastTailSig = sig.tailSignature
         }
 
-        // Also check blocking action even if busy flag lingers during approval prompt
-        if !currentBlocking.subtracting(beforeBlockingIds).isEmpty {
-            if let since = stableSince, Date().timeIntervalSince(since) >= 1.0 {
-                return (false, true, snap)
+        if !newBlocking.isEmpty {
+            if let since = stableSince, Date().timeIntervalSince(since) >= 0.85 {
+                return (false, true, adapter.inspectWindow(app: app, window: window, index: windowIndex))
             }
             if stableSince == nil { stableSince = Date() }
         }
 
         RunLoop.current.run(until: Date().addingTimeInterval(interval))
-        interval = min(interval * 1.35, 1.0)
+        interval = min(interval * 1.35, 0.90)
     }
 
-    return (false, !lastSnap.blockingActions.isEmpty, lastSnap)
+    let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
+    return (false, !finalSnap.blockingActions.isEmpty, finalSnap)
 }
 
 // MARK: - Subcommands
@@ -1421,10 +1640,7 @@ case "click":
         fail("Matching action button not found", hint: avail.isEmpty ? "No pending actions visible." : "Available: \(avail)")
     }
 
-    let beforeReply = snap.latestReply
-    let beforeCount = snap.assistantCount
-    let beforeAnchors = snap.completionAnchors
-    let beforeBlocking = Set(snap.blockingActions.map { "\($0.category):\($0.label)" })
+    let beforeSignal = adapter.inspectTurnSignal(window: win)
 
     var okPress = (AXUIElementPerformAction(act.element, kAXPressAction as CFString) == .success)
     var neededActivate = false
@@ -1450,8 +1666,7 @@ case "click":
 
     let (completed, waiting, afterSnap) = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
-        beforeReply: beforeReply, beforeAssistantCount: beforeCount, beforeAnchors: beforeAnchors,
-        beforeBlockingIds: beforeBlocking, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
+        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
     )
     if neededActivate && restoreFocus {
         restoreCtx.restoreMinimizedAndHidden()
@@ -1508,10 +1723,7 @@ case "send":
         fail("\(snap.appName) is currently busy generating a response", hint: "Wait for completion or run 'cancel' first.", extra: ["busy": true, "window": snap.windowTitle])
     }
 
-    let beforeReply = snap.latestReply
-    let beforeCount = snap.assistantCount
-    let beforeAnchors = snap.completionAnchors
-    let beforeBlocking = Set(snap.blockingActions.map { "\($0.category):\($0.label)" })
+    let beforeSignal = adapter.inspectTurnSignal(window: win)
 
     var sendMethod = "ax_background"
     var submitted = false
@@ -1636,26 +1848,87 @@ case "send":
             "windowStateBefore": geomBefore.state,
             "windowStateAfter": geomAfter.state,
             "sent": submitted,
-            "waited": false
+            "waited": false,
+            "baseline": baselineDict(beforeSignal)
         ])
         exit(submitted ? 0 : 1)
     }
 
     let (completed, waiting, afterSnap) = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
-        beforeReply: beforeReply, beforeAssistantCount: beforeCount, beforeAnchors: beforeAnchors,
-        beforeBlockingIds: beforeBlocking, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
+        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
     )
     if restoreCtx.wasMinimized && restoreFocus && !axBool(win, kAXMinimizedAttribute) {
         restoreCtx.restoreMinimizedAndHidden()
         restoreCtx.restoreFocusNow()
     }
     let geomAfter = inspectWindowGeometry(app: app, window: win)
-    var out = snapshotSummaryDict(afterSnap, geometry: geomAfter, maxTurns: 4)
+    var out = snapshotSummaryDict(afterSnap, geometry: geomAfter, maxTurns: 2)
     out["sendMethod"] = sendMethod
     out["windowStateBefore"] = geomBefore.state
     out["windowStateAfter"] = geomAfter.state
     out["sent"] = true
+    out["baseline"] = baselineDict(beforeSignal)
+    out["completed"] = completed
+    out["waitingForAction"] = waiting
+    if waiting {
+        out["ok"] = true
+        emitJson(out)
+        exit(4)
+    }
+    if completed {
+        out["ok"] = true
+        emitJson(out)
+        exit(0)
+    }
+    fputs("WARN: wait timeout (\(waitSec)s) reached before completion.\n", stderr)
+    out["ok"] = false
+    out["error"] = "wait_timeout"
+    emitJson(out)
+    exit(2)
+
+case "wait":
+    guard let appKey = argVal("--app") else { fail("wait requires --app cursor|vscode") }
+    let waitSec = Int(argVal("--wait") ?? "180") ?? 180
+    let restoreFocus = !hasFlag("--no-restore-focus")
+    let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let sig0 = adapter.inspectTurnSignal(window: win)
+    // With a pre-send baseline, an idle DOM may just mean the response has not started yet
+    let baseline: TurnSignal? = argVal("--baseline-count").flatMap { Int($0) }.map { count in
+        TurnSignal(busy: false, promptReady: true, assistantCount: count,
+                   completionAnchors: Int(argVal("--baseline-anchors") ?? "0") ?? 0,
+                   tailSignature: argVal("--baseline-tail") ?? "", pendingActions: [])
+    }
+    if baseline == nil && !sig0.busy && sig0.promptReady && sig0.blockingKeys.isEmpty {
+        let geom = inspectWindowGeometry(app: app, window: win)
+        var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
+        out["ok"] = true
+        out["completed"] = true
+        out["alreadyIdle"] = true
+        out["waitingForAction"] = false
+        emitJson(out)
+        exit(0)
+    }
+    if !sig0.blockingKeys.isEmpty && !sig0.busy {
+        let geom = inspectWindowGeometry(app: app, window: win)
+        var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
+        out["ok"] = true
+        out["completed"] = false
+        out["waitingForAction"] = true
+        emitJson(out)
+        exit(4)
+    }
+    let (completed, waiting, afterSnap) = waitForTurnCompletion(
+        adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
+        beforeSignal: baseline ?? sig0, requireChange: baseline != nil, restoreCtx: restoreCtx, restoreFocus: restoreFocus, waitSec: waitSec
+    )
+    if restoreCtx.wasMinimized && restoreFocus && !axBool(win, kAXMinimizedAttribute) {
+        restoreCtx.restoreMinimizedAndHidden()
+        restoreCtx.restoreFocusNow()
+    }
+    let geomAfter = inspectWindowGeometry(app: app, window: win)
+    var out = snapshotSummaryDict(afterSnap, geometry: geomAfter, maxTurns: 2)
     out["completed"] = completed
     out["waitingForAction"] = waiting
     if waiting {

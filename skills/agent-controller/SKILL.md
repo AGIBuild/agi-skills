@@ -12,12 +12,12 @@ Drive **Cursor Desktop** (`cursor`) and **VS Code / GitHub Copilot Desktop** (`v
 
 ## Ownership & Architecture Boundaries
 
-- **Control Plane vs Native Data Plane:**
-  - **Write / UI Actions (`start`, `send`, `click`, `cancel`):** Default to `--transport desktop` (compiled Swift AX engine handling **on-top**, **behind**, **minimized**, and **partially occluded** windows automatically). Pass `--transport cli` only on non-macOS hosts, headless CI, or when macOS Accessibility is unavailable.
-  - **Read / History / Subagents (`sessions`, `read`, `subagents`):** Read directly from each target's **native local session store by `session_id` / `agent_id`** (`~/.copilot/session-state/<sdkSessionId>/events.jsonl` + `agent-host.db`; Cursor `molten-search-index.sqlite` + `agent-transcripts/<id>/subagents/`). `start`/`send` auto-bind `target_session_id` so full history, tool traces, and **subagent inner conversations** are read without UI DOM scraping or virtual-scroll truncation (UI AX is used only as fallback if `--source ui` or while an async index catches up).
-- **Zero Ad-Hoc Scripts:** Never write AppleScript, SQLite snippets, or polling loops. Everything—window recovery, session-ID binding, subagent parsing, circuit breakers (`--max-turns`, default `25`), bounded stdout (`--max-reply-chars`), and JSONL ledgering—is encapsulated in `scripts/`.
-- **Minimum-Token Output by Default:** Compact single-line sparse JSON on `stdout`, diagnostics on `stderr`. Use `start --prompt ...` to bind and send Turn 1 in one call, and `--reply-only` on `send`/`read`/`subagents` for zero JSON wrapper tokens.
-- **Never Auto-Approve Desktop Actions Without User Intent:** On approval (`Allow`/`Run`) or question cards, `send` exits early with code `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
+- **Tool-Only DOM Completion Trigger → Native `session_id` Data Plane (0 LLM Tokens for Polling):**
+  - **Write & Completion Detection (`start`, `send`, `wait`, `click`, `cancel`):** Default to `--transport desktop`. The compiled Swift engine (`scripts/desktop-ax-driver.swift`) tracks lightweight Accessibility DOM state (`busy`, `promptReady`, `completionAnchors`, trailing fingerprint, and interactive cards) purely in tool code—never using LLM reasoning or shell loops to judge whether a turn finished—and handles **on-top**, **behind**, **minimized**, and **partially occluded** windows automatically. Pass `--transport cli` only on non-macOS hosts, headless CI, or when macOS Accessibility is unavailable.
+  - **Authoritative Read, History & Subagents (`send`/`wait` post-read, `sessions`, `read`, `subagents`):** Immediately after DOM signals the target is idle and ready for the next turn, `agent_controller.py` resolves the real native `target_session_id` (`sdkSessionId` / `conversation_id`) and reads the authoritative turn + newly spawned subagent metadata directly from disk (`~/.copilot/session-state/<id>/events.jsonl`, Cursor `molten-search-index.sqlite` / `agent-transcripts/<id>/subagents/`).
+- **Zero Ad-Hoc Scripts:** Never write AppleScript, SQLite snippets, or polling loops. Everything—window recovery, DOM readiness tracking, session-ID binding, subagent parsing, circuit breakers (`--max-turns`, default `25`), bounded stdout (`--max-reply-chars`), and JSONL ledgering—is encapsulated in `scripts/`.
+- **Minimum-Token Output by Default:** Compact single-line sparse JSON on `stdout`, diagnostics on `stderr`. Use `start --prompt ...` to bind and send Turn 1 in one call, and `--reply-only` on `send`/`wait`/`read`/`subagents` for zero JSON wrapper tokens.
+- **Never Auto-Approve Desktop Actions Without User Intent:** On approval (`Allow`/`Run`) or question cards, `send`/`wait` exits early with code `4` (`waiting_for_action: true`, `pendingActions`). Inspect and decide—or ask the user—before calling `click`.
 - **No Self-Control Loops:** `start` blocks targeting your own host IDE unless `--allow-self-control` is justified.
 
 ## Standard Workflow
@@ -57,11 +57,11 @@ python3 scripts/agent_controller.py subagents --target copilot --session-id "<uu
 ```
 
 Act strictly on deterministic exit codes:
-- **`0`**: Completed cleanly.
+- **`0`**: Turn finished & authoritative reply returned (`reply_source`, `target_session_id`, plus `subagents_spawned` if any ran).
 - **`4`**: Paused on interactive card (`waiting_for_action: true`, inspect `pendingActions`; call `click --session "<session>" --action-id "<id>" --wait 120` only when authorized).
-- **`2`**: Per-turn timeout (`status` / `read` to inspect or `cancel` to abort).
+- **`2`**: Per-turn timeout (`wait --session "<session>"` to resume tool-only DOM waiting, `read` to inspect, or `cancel` to abort).
 - **`3`**: `max_turns` circuit breaker tripped—stop and report to the user.
-- **`1`**: Config, TCC permission (`AXIsProcessTrusted=false`), or target error (read `error` + `hint`).
+- **`1`**: Config, TCC permission (`AXIsProcessTrusted=false`), target error, or the target turn itself failed (`error: "Target turn failed: ..."`, e.g. model API timeout)—read `error` + `hint` before retrying.
 
 ### 4. Close Cleanly (`stop` / `gc`)
 
