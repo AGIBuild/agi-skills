@@ -276,25 +276,44 @@ def _run_subprocess_bounded(
         return 1, "", f"command failed to launch ({exc.__class__.__name__})"
 
 
+def _find_skill_status_in_obj(obj: Any) -> str | None:
+    if isinstance(obj, dict):
+        if obj.get("name") == SKILL_NAME:
+            st = obj.get("status")
+            if isinstance(st, str) and st.strip():
+                return st.strip().lower()
+        for v in obj.values():
+            found = _find_skill_status_in_obj(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_skill_status_in_obj(item)
+            if found:
+                return found
+    return None
+
+
 def _parse_skills_cli_json_status(stdout: str) -> str | None:
-    """Extract skill status from trailing JSON printed by `skills update/check --json`."""
+    """Extract skill status from JSON printed by `skills update/check --json` (handles nested objects/arrays)."""
     text = (stdout or "").strip()
     if not text:
         return None
-    for marker in ("[", "{"):
-        idx = text.rfind(marker)
-        if idx == -1:
+    decoder = json.JSONDecoder()
+    # Check index 0 and every line start so multi-line prose prefixes before the JSON root are skipped cleanly.
+    starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
+    for pos in starts:
+        while pos < len(text) and text[pos] in " \t\r":
+            pos += 1
+        if pos >= len(text) or text[pos] not in "[{":
             continue
         try:
-            parsed = json.loads(text[idx:])
+            parsed, _ = decoder.raw_decode(text, pos)
         except json.JSONDecodeError:
             continue
-        items = parsed if isinstance(parsed, list) else [parsed]
-        for item in items:
-            if isinstance(item, dict) and item.get("name") == SKILL_NAME:
-                st = item.get("status")
-                if isinstance(st, str) and st.strip():
-                    return st.strip().lower()
+        found = _find_skill_status_in_obj(parsed)
+        if found:
+            return found
     return None
 
 
@@ -405,8 +424,13 @@ def execute_update(
         write_targets = [skill_dir]
 
     unwritable = _unwritable_paths(write_targets)
-    status = resolve_version_status(installed.get("commit"), remote.get("commit"))
-    update_cmd = f"python3 {shlex.quote(str(resolved_script))} update" if mode in ("git", "skills_cli") else INSTALL_COMMAND
+    git_branch = (git_state or {}).get("branch") if mode == "git" else None
+    if mode == "git" and git_branch and git_branch != UPSTREAM_BRANCH:
+        status = "non_main_branch"
+        update_cmd: str | None = None
+    else:
+        status = resolve_version_status(installed.get("commit"), remote.get("commit"))
+        update_cmd = f"python3 {shlex.quote(str(resolved_script))} update" if mode in ("git", "skills_cli") else INSTALL_COMMAND
 
     if check_only:
         return EXIT_OK, _sparse(
@@ -454,19 +478,6 @@ def execute_update(
             }
         )
 
-    active_desktop = (active_sessions_probe or _default_active_desktop_sessions)()
-    if active_desktop and not force:
-        return EXIT_ERROR, _sparse(
-            {
-                "ok": False,
-                "error": f"Refusing to update while {len(active_desktop)} active desktop session(s) exist.",
-                "error_class": "active_session",
-                "retryable": True,
-                "active_sessions": active_desktop,
-                "hint": "Stop or finish active desktop sessions first, or pass --force.",
-            }
-        )
-
     runner = command_runner or (lambda argv, t, env: _run_subprocess_bounded(argv, timeout=t, env=env))
     before_commit = installed.get("commit")
     after_commit = before_commit
@@ -475,6 +486,21 @@ def execute_update(
     skill_dir_confirmed_current = False
 
     need_pull = force or status != "up_to_date"
+    pre_needs_rebuild = rebuild_driver and (force or bool(driver_before.get("needs_rebuild")))
+    if (need_pull or pre_needs_rebuild) and not force:
+        active_desktop = (active_sessions_probe or _default_active_desktop_sessions)()
+        if active_desktop:
+            return EXIT_ERROR, _sparse(
+                {
+                    "ok": False,
+                    "error": f"Refusing to update while {len(active_desktop)} active desktop session(s) exist.",
+                    "error_class": "active_session",
+                    "retryable": True,
+                    "active_sessions": active_desktop,
+                    "hint": "Stop or finish active desktop sessions first, or pass --force.",
+                }
+            )
+
     if need_pull:
         pull_budget = _remaining()
         if pull_budget is None:
@@ -496,11 +522,11 @@ def execute_update(
                     }
                 )
             cur_branch = (git_state or {}).get("branch")
-            if cur_branch and cur_branch != UPSTREAM_BRANCH:
+            if cur_branch != UPSTREAM_BRANCH:
                 return EXIT_ERROR, _sparse(
                     {
                         "ok": False,
-                        "error": f"Git checkout at '{repo_root}' is on branch '{cur_branch}' (expected '{UPSTREAM_BRANCH}').",
+                        "error": f"Git checkout at '{repo_root}' is on branch '{cur_branch or 'unknown'}' (expected '{UPSTREAM_BRANCH}').",
                         "error_class": "config",
                         "requires_human": True,
                         "install_mode": mode,
@@ -560,8 +586,8 @@ def execute_update(
             cli_status = _parse_skills_cli_json_status(out)
             if before_commit and after_commit and after_commit == before_commit:
                 updated = False
-                # skills CLI verified skillFolderHash is unchanged even if repo main moved for another skill.
-                if cli_status in (None, "up_to_date") and not force:
+                # Only treat as confirmed current when skills CLI explicitly reports up_to_date/skipped (never on parse failure).
+                if not force and (cli_status in ("up_to_date", "skipped") or "up to date" in (out or "").lower()):
                     skill_dir_confirmed_current = True
             else:
                 updated = True

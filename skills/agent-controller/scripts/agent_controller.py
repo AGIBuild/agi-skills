@@ -2029,17 +2029,24 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         m_cli = updater.detect_install_mode(cli_skill, cli_lock)
         m_unm = updater.detect_install_mode(unm_script, cli_lock)
 
-        # Fast-skip when up to date must NOT invoke command_runner
+        # Non-main feature branch in check mode reports non_main_branch (not misleading update_available)
+        rep_feat = updater.build_version_report(
+            10, script_path=git_script, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": sha_b, "branch": "feat/x", "dirty": False, "error": None},
+        )
+        # Fast-skip when up to date must succeed idempotently EVEN when an active desktop session exists
         runner_calls: list[list[str]] = []
         rc_skip, res_skip = updater.execute_update(
             script_path=cli_skill, lock_path=cli_lock,
             remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
             driver_probe=lambda: fake_driver,
-            active_sessions_probe=lambda: [],
+            active_sessions_probe=lambda: ["sess-live123"],
             command_runner=lambda argv, _t, _e: (runner_calls.append(argv) or (0, "", "")),
         )
 
-        # Active desktop session guard fails closed (retryable) unless --force
+        # Active desktop session guard fails closed (retryable) when an actual update is needed
         rc_active, res_active = updater.execute_update(
             script_path=cli_skill, lock_path=cli_lock,
             remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
@@ -2047,7 +2054,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             active_sessions_probe=lambda: ["sess-live123"],
         )
 
-        # Git dirty worktree & non-main branch fail closed with requires_human=True
+        # Git dirty worktree, non-main branch, and unknown/None branch all fail closed with requires_human=True
         rc_dirty, res_dirty = updater.execute_update(
             script_path=git_script, lock_path=no_lock,
             remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
@@ -2064,15 +2071,32 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             git_finder=lambda: "/usr/bin/git",
             active_sessions_probe=lambda: [],
         )
+        rc_none_br, res_none_br = updater.execute_update(
+            script_path=git_script, lock_path=no_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": None, "branch": None, "dirty": False, "error": "git status exited with 128"},
+            git_finder=lambda: "/usr/bin/git",
+            active_sessions_probe=lambda: [],
+        )
 
-        # Monorepo anti-loop: repo main moved for another skill; skills CLI reports up_to_date without advancing lock commit
+        # Monorepo anti-loop with nested JSON & prose prefix; malformed output must NOT falsely claim up_to_date
+        nested_json_out = 'Fetching 1 source...\n{"updated": [], "skipped": [{"name": "other", "status": "up_to_date"}, {"name": "agent-controller", "status": "up_to_date"}]}'
         rc_other, res_other = updater.execute_update(
             script_path=cli_skill, lock_path=cli_lock,
             remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
             driver_probe=lambda: fake_driver,
             skills_runner_finder=lambda: ["/usr/local/bin/skills"],
             active_sessions_probe=lambda: [],
-            command_runner=lambda _argv, _t, _e: (0, '[{"name":"agent-controller","status":"up_to_date"}]', ""),
+            command_runner=lambda _argv, _t, _e: (0, nested_json_out, ""),
+        )
+        rc_bad_json, res_bad_json = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda _argv, _t, _e: (0, "unexpected non-json output", ""),
         )
 
         # Real skills CLI update advances commit + --force propagates to driver rebuild + self-test
@@ -2112,10 +2136,16 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             and res_dirty.get("requires_human") is True
             and rc_branch == EXIT_ERROR
             and res_branch.get("requires_human") is True
+            and rc_none_br == EXIT_ERROR
+            and res_none_br.get("requires_human") is True
+            and rep_feat["status"] == "non_main_branch"
+            and "update_command" not in rep_feat
             and rc_other == EXIT_OK
             and res_other["updated"] is False
             and res_other["status"] == "up_to_date"
             and res_other.get("repo_head_ahead_other_skills") is True
+            and rc_bad_json == EXIT_OK
+            and res_bad_json["status"] == "update_available"
             and rc_upd == EXIT_OK
             and res_upd["updated"] is True
             and res_upd["before_commit"] == sha_a
