@@ -1,0 +1,24 @@
+skills/agent-controller/scripts/agent_controller.py
+  s_3061de60e8788a::t_e2661555827972 2057,2064
+  s_3061de60e8788a::t_523acb35858419 2171-2175
+  s_3061de60e8788a::t_ced3d07e44fe34 2101-2122
+skills/agent-controller/scripts/controller/updater.py
+  s_3061de60e8788a::t_8027ef1f7bfd7e 392-393,395
+  s_3061de60e8788a::t_ed315074356c31 491-521,541,573-574,579-582,626
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a9617f195f6e06e1434ee6fdb57cbf483f14d4a1",
+  "prompts": {},
+  "sessions": {
+    "s_3061de60e8788a": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "d4acea12-9768-4736-b90c-2b7326103540",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
