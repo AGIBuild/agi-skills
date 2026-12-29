@@ -294,6 +294,102 @@ class UpdaterAndMatrixStrategyTests(unittest.TestCase):
         active = updater.MonotonicBudget(60)
         self.assertLessEqual(active.remaining(10) or 0, 10)
 
+    def test_fetch_remote_head_prefers_lightweight_http_with_retry_cache_and_stale_context(self) -> None:
+        sha_live = "049290017dd91c4c7b091ce6147671977567e143"
+        with tempfile.TemporaryDirectory(prefix="ac_remote_cache_") as td:
+            cpath = Path(td) / "remote-head.json"
+            http_calls = 0
+            git_calls = 0
+
+            def fake_http(_t: float) -> tuple[str, str | None, bool]:
+                nonlocal http_calls
+                http_calls += 1
+                if http_calls == 1:
+                    return "unreachable", "GitHub API HTTP 503", True
+                return "ok", sha_live, False
+
+            def fake_git(_t: int) -> dict[str, Any]:
+                nonlocal git_calls
+                git_calls += 1
+                return {"status": "unreachable", "branch": "main", "commit": None, "error": "should not run"}
+
+            res1 = updater.fetch_remote_head(
+                20,
+                cache_path=cpath,
+                http_probe=fake_http,
+                git_probe=fake_git,
+                retry_delay_sec=0.0,
+            )
+            self.assertEqual(res1["status"], "checked")
+            self.assertEqual(res1["commit"], sha_live)
+            self.assertFalse(res1.get("cached", False))
+            self.assertEqual(http_calls, 2)
+            self.assertEqual(git_calls, 0)
+
+            # Warm cache hit must not invoke HTTP or git
+            res2 = updater.fetch_remote_head(
+                20,
+                cache_path=cpath,
+                http_probe=lambda _t: (_ for _ in ()).throw(AssertionError("should use cache")),
+                git_probe=lambda _t: (_ for _ in ()).throw(AssertionError("should use cache")),
+            )
+            self.assertEqual(res2["status"], "checked")
+            self.assertEqual(res2["commit"], sha_live)
+            self.assertTrue(res2["cached"])
+            self.assertTrue(res2["cached_at"])
+
+            # Bypassing cache when network times out must degrade honestly with last_known_commit
+            res3 = updater.fetch_remote_head(
+                10,
+                use_cache=False,
+                cache_path=cpath,
+                http_probe=lambda _t: ("timeout", "GitHub API timed out", True),
+                git_probe=lambda _t: {"status": "timeout", "branch": "main", "commit": None, "error": "git ls-remote timed out"},
+                retry_delay_sec=0.0,
+            )
+            self.assertEqual(res3["status"], "timeout")
+            self.assertIsNone(res3["commit"])
+            self.assertEqual(res3["last_known_commit"], sha_live)
+            self.assertTrue(res3["last_checked_at"])
+
+    def test_fetch_remote_head_falls_back_to_git_on_http_rate_limit(self) -> None:
+        sha_git = "1fac46419582223c3ed8d0dc95aa47e7e87bb344"
+        with tempfile.TemporaryDirectory(prefix="ac_remote_fb_") as td:
+            cpath = Path(td) / "remote-head.json"
+            http_calls = 0
+            git_calls = 0
+
+            def fake_http(_t: float) -> tuple[str, str | None, bool]:
+                nonlocal http_calls
+                http_calls += 1
+                return "unreachable", "GitHub API HTTP 403", False
+
+            def fake_git(_t: int) -> dict[str, Any]:
+                nonlocal git_calls
+                git_calls += 1
+                return {"status": "checked", "branch": "main", "commit": sha_git}
+
+            res = updater.fetch_remote_head(
+                20,
+                cache_path=cpath,
+                http_probe=fake_http,
+                git_probe=fake_git,
+                retry_delay_sec=0.0,
+            )
+            self.assertEqual(res["status"], "checked")
+            self.assertEqual(res["commit"], sha_git)
+            self.assertEqual(http_calls, 1)
+            self.assertEqual(git_calls, 1)
+
+    def test_check_version_cli_supports_extended_timeout_and_no_cache(self) -> None:
+        parser = agent_controller.build_parser()
+        args = parser.parse_args(["check-version", "--timeout", "60", "--no-cache"])
+        self.assertEqual(args.timeout, 60)
+        self.assertTrue(args.no_cache)
+        default_args = parser.parse_args(["check-version"])
+        self.assertEqual(default_args.timeout, 20)
+        self.assertFalse(default_args.no_cache)
+
     def test_matrix_scenario_verify_predicates(self) -> None:
         self.assertEqual(tuple(matrix_verify.SCENARIO_REGISTRY.keys()), matrix_verify.ALL_SCENARIOS)
         self.assertTrue(matrix_verify.SCENARIO_REGISTRY["top"].verify_arranged("foreground_top", 0.0, False, False))

@@ -11,15 +11,19 @@ Design invariants:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,12 +37,19 @@ SKILL_NAME = "agent-controller"
 UPSTREAM_REPO = "AGIBuild/agi-skills"
 UPSTREAM_GIT_URL = f"https://github.com/{UPSTREAM_REPO}.git"
 UPSTREAM_BRANCH = "main"
+UPSTREAM_API_SHA_URL = f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/{UPSTREAM_BRANCH}"
 INSTALL_COMMAND = f"npx -y skills add {UPSTREAM_REPO} --skill {SKILL_NAME} -g -y"
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 CHECK_VERSION_MIN_TIMEOUT = 1
-CHECK_VERSION_MAX_TIMEOUT = 30
+CHECK_VERSION_DEFAULT_TIMEOUT = 20
+CHECK_VERSION_MAX_TIMEOUT = 120
 UPDATE_MIN_TIMEOUT = 10
+UPDATE_DEFAULT_TIMEOUT = 180
 UPDATE_MAX_TIMEOUT = 600
+UPDATE_REMOTE_PROBE_CAP_SEC = 45
+REMOTE_CACHE_TTL_SEC = 1800
+REMOTE_CACHE_STALE_MAX_SEC = 7 * 24 * 3600
+REMOTE_RETRY_DELAY_SEC = 0.8
 
 
 def _git_env() -> dict[str, str]:
@@ -153,7 +164,82 @@ def detect_install_mode(
     }
 
 
-def fetch_remote_head(timeout: int) -> dict[str, Any]:
+def _default_remote_cache_path() -> Path:
+    override = os.environ.get("AGENT_CONTROLLER_CACHE_DIR")
+    base = Path(override).expanduser() if override else (Path.home() / ".cache" / "agent-controller")
+    return base / "remote-head.json"
+
+
+def _read_remote_cache(cache_path: Path) -> tuple[str | None, str | None, float | None]:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None, None
+    if not isinstance(data, dict) or data.get("branch") != UPSTREAM_BRANCH:
+        return None, None, None
+    raw_commit = str(data.get("commit") or "").strip().lower()
+    if not _COMMIT_SHA_RE.match(raw_commit):
+        return None, None, None
+    checked_at = data.get("checked_at")
+    if not isinstance(checked_at, str) or not checked_at.strip():
+        return None, None, None
+    try:
+        ts = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+        age_sec = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds()
+    except ValueError:
+        return None, None, None
+    return raw_commit, checked_at, age_sec
+
+
+def _write_remote_cache(cache_path: Path, commit: str) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "repo": UPSTREAM_REPO,
+            "branch": UPSTREAM_BRANCH,
+            "commit": commit,
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        tmp = cache_path.with_name(f"{cache_path.name}.tmp-{os.getpid()}-{int(time.time() * 1000)}")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cache_path)
+    except OSError:
+        # Best-effort cache persistence; never fail version inspection on read-only cache dirs.
+        pass
+
+
+def _probe_remote_head_http(timeout_sec: float) -> tuple[str, str | None, bool]:
+    """Fetch 40-byte commit SHA from GitHub REST API (1 HTTPS round-trip)."""
+    req = urllib.request.Request(
+        UPSTREAM_API_SHA_URL,
+        headers={
+            "Accept": "application/vnd.github.sha",
+            "User-Agent": "agent-controller-updater",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(256).decode("utf-8", errors="replace").strip().lower()
+            if status == 200 and _COMMIT_SHA_RE.match(body):
+                return "ok", body, False
+            return "unreachable", f"GitHub API returned unexpected payload (HTTP {status})", status >= 500
+    except urllib.error.HTTPError as exc:
+        retryable = exc.code >= 500
+        return "unreachable", f"GitHub API HTTP {exc.code}", retryable
+    except (TimeoutError, socket.timeout):
+        return "timeout", f"GitHub API timed out after {int(round(timeout_sec))}s", True
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+            return "timeout", f"GitHub API timed out after {int(round(timeout_sec))}s", True
+        return "unreachable", f"GitHub API unreachable ({reason})", True
+    except OSError as exc:
+        return "unreachable", f"GitHub API failed ({exc.__class__.__name__})", True
+
+
+def _probe_remote_head_git(timeout_sec: int) -> dict[str, Any]:
     git_bin = find_git()
     if not git_bin:
         return {"status": "unavailable", "branch": UPSTREAM_BRANCH, "commit": None, "error": "git binary not available"}
@@ -166,12 +252,12 @@ def fetch_remote_head(timeout: int) -> dict[str, Any]:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=max(1, int(timeout_sec)),
             env=_git_env(),
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return {"status": "timeout", "branch": UPSTREAM_BRANCH, "commit": None, "error": f"git ls-remote timed out after {timeout}s"}
+        return {"status": "timeout", "branch": UPSTREAM_BRANCH, "commit": None, "error": f"git ls-remote timed out after {timeout_sec}s"}
     except OSError as exc:
         return {"status": "unreachable", "branch": UPSTREAM_BRANCH, "commit": None, "error": f"git ls-remote failed ({exc.__class__.__name__})"}
 
@@ -184,6 +270,85 @@ def fetch_remote_head(timeout: int) -> dict[str, Any]:
             return {"status": "checked", "branch": UPSTREAM_BRANCH, "commit": parts[0].lower()}
 
     return {"status": "unreachable", "branch": UPSTREAM_BRANCH, "commit": None, "error": f"branch '{UPSTREAM_BRANCH}' not found on remote"}
+
+
+def fetch_remote_head(
+    timeout: int,
+    *,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
+    cache_ttl_sec: int = REMOTE_CACHE_TTL_SEC,
+    http_probe: Callable[[float], tuple[str, str | None, bool]] | None = None,
+    git_probe: Callable[[int], dict[str, Any]] | None = None,
+    retry_delay_sec: float = REMOTE_RETRY_DELAY_SEC,
+) -> dict[str, Any]:
+    """Resilient remote HEAD lookup: fresh local cache -> 40B HTTPS API (with retry) -> git ls-remote fallback."""
+    resolved_cache = cache_path if cache_path is not None else _default_remote_cache_path()
+    cached_sha, cached_at, cache_age = _read_remote_cache(resolved_cache)
+
+    if use_cache and cached_sha and cached_at and cache_age is not None and 0 <= cache_age <= cache_ttl_sec:
+        return {
+            "status": "checked",
+            "branch": UPSTREAM_BRANCH,
+            "commit": cached_sha,
+            "cached": True,
+            "cached_at": cached_at,
+        }
+
+    stale_meta: dict[str, Any] = {}
+    if cached_sha and cached_at and cache_age is not None and cache_age <= REMOTE_CACHE_STALE_MAX_SEC:
+        stale_meta = {"last_known_commit": cached_sha, "last_checked_at": cached_at}
+
+    budget = MonotonicBudget(max(1, int(timeout)))
+    run_http = http_probe or _probe_remote_head_http
+    run_git = git_probe or _probe_remote_head_git
+
+    last_status = "unreachable"
+    last_error = "remote lookup failed"
+
+    # Phase 1: Lightweight 40-byte HTTPS SHA probe (retry fast transient errors; if timed out and git exists, switch to git fallback)
+    has_git = git_probe is not None or find_git() is not None
+    http_cap = max(1, int(round(max(1, timeout) * (0.6 if has_git else 0.55))))
+    for attempt in range(2):
+        rem = budget.remaining(http_cap if attempt == 0 else None)
+        if rem is None:
+            break
+        status, val, retryable = run_http(rem)
+        if status == "ok" and val and _COMMIT_SHA_RE.match(val):
+            _write_remote_cache(resolved_cache, val)
+            return {"status": "checked", "branch": UPSTREAM_BRANCH, "commit": val}
+        last_status = status
+        last_error = val or last_error
+        if not retryable or attempt == 1:
+            break
+        # If HTTP timed out and git fallback is available with <= 50% budget left, pivot directly to git ls-remote
+        rem_after = budget.remaining()
+        if rem_after is None or rem_after < 2:
+            break
+        if status == "timeout" and has_git and rem_after <= max(2, int(timeout * 0.5)):
+            break
+        if retry_delay_sec > 0:
+            time.sleep(min(retry_delay_sec, max(0.0, rem_after - 1.0)))
+
+    # Phase 2: Fallback to git ls-remote within the remaining monotonic budget
+    git_rem = budget.remaining()
+    if git_rem is not None:
+        git_res = run_git(git_rem)
+        if git_res.get("status") == "checked" and git_res.get("commit"):
+            _write_remote_cache(resolved_cache, git_res["commit"])
+            return git_res
+        if git_res.get("status") != "unavailable":
+            last_status = str(git_res.get("status") or last_status)
+            last_error = str(git_res.get("error") or last_error)
+
+    out: dict[str, Any] = {
+        "status": last_status,
+        "branch": UPSTREAM_BRANCH,
+        "commit": None,
+        "error": last_error,
+    }
+    out.update(stale_meta)
+    return out
 
 
 def read_git_repo_state(repo_root: Path, git_bin: str | None = None, timeout: int = 10) -> dict[str, Any]:
@@ -712,7 +877,8 @@ def execute_update(
     force: bool = False,
     rebuild_driver: bool = True,
     run_self_test: bool = False,
-    timeout: int = 120,
+    timeout: int = UPDATE_DEFAULT_TIMEOUT,
+    use_cache: bool = True,
     script_path: Path | None = None,
     lock_path: Path | None = None,
     remote_fetcher: Callable[[int], dict[str, Any]] | None = None,
@@ -726,8 +892,9 @@ def execute_update(
     active_sessions_probe: Callable[[], list[str]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     budget = MonotonicBudget(timeout)
+    allow_cache = bool(check_only and use_cache)
     deps = UpdateDependencies(
-        remote_fetcher=remote_fetcher or fetch_remote_head,
+        remote_fetcher=remote_fetcher or (lambda t: fetch_remote_head(t, use_cache=allow_cache)),
         driver_probe=driver_probe or desktop_transport.driver_build_status,
         git_probe=git_probe or read_git_repo_state,
         command_runner=command_runner or (lambda argv, t, env: _run_subprocess_bounded(argv, timeout=t, env=env)),
@@ -744,7 +911,8 @@ def execute_update(
     install = detect_install_mode(resolved_script, resolved_lock)
     strategy = INSTALL_STRATEGIES[install["mode"]]
 
-    remote = deps.remote_fetcher(budget.remaining(CHECK_VERSION_MAX_TIMEOUT) or 1)
+    remote_cap = CHECK_VERSION_MAX_TIMEOUT if check_only else UPDATE_REMOTE_PROBE_CAP_SEC
+    remote = deps.remote_fetcher(budget.remaining(remote_cap) or 1)
     driver_before = deps.driver_probe()
     inspection = strategy.inspect(
         script_path=resolved_script,
@@ -918,6 +1086,7 @@ def execute_update(
 def build_version_report(
     timeout: int,
     *,
+    use_cache: bool = True,
     script_path: Path | None = None,
     lock_path: Path | None = None,
     remote_fetcher: Callable[[int], dict[str, Any]] | None = None,
@@ -928,6 +1097,7 @@ def build_version_report(
     _, payload = execute_update(
         check_only=True,
         timeout=timeout,
+        use_cache=use_cache,
         script_path=script_path,
         lock_path=lock_path,
         remote_fetcher=remote_fetcher,
