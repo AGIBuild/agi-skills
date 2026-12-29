@@ -1,0 +1,37 @@
+skills/agent-controller/scripts/controller/updater.py
+  s_3fa825e058e3fc::t_3ac22c9adb4ec0 1030,1036
+  s_3fa825e058e3fc::t_d73b4b8cf8a08e 1262-1263
+  s_3fa825e058e3fc::t_9679fa15289410 804,812-813,826,834-835
+  s_3fa825e058e3fc::t_daf0fb4fd0e08e 1255-1261,1264-1272,1284-1286,1296,1305-1306,1321-1323,1331-1332,1340-1350,1360,1370-1371,1377,1388-1389,1398,1408-1409,1415,1426-1427
+  s_3fa825e058e3fc::t_9049a71195ad3f 888,896-897,909-949,955,957,965-966,969-971,979-981,983-984,992-1029,1031-1035,1037-1182,1188,1190-1197
+  s_3fa825e058e3fc::t_41fd7e14e26951 1183-1187,1189,1198
+  s_3fa825e058e3fc::t_7c2403da2b449b 950-954,956,958-964,967-968,972-978,982,985-991
+  s_3fa825e058e3fc::t_0a5fe22621e2bd 677-688,691,699-700,705,713-714,730-741,745,753-754
+  s_3fa825e058e3fc::t_c49cf413dd2046 42
+  s_3fa825e058e3fc::t_8d98a4656bb397 1199-1200
+skills/agent-controller/tests/test_agent_controller.py
+  s_3fa825e058e3fc::t_2f5e31665ff516 452,455
+  s_3fa825e058e3fc::t_2fc8f930b1c35c 395-451,453-454,456-561
+  s_3fa825e058e3fc::t_99c96cc55fe574 8
+skills/agent-controller/SKILL.md
+  s_3fa825e058e3fc::t_5df1576d76240d 95,99
+  s_3fa825e058e3fc::t_15794b19640db0 37
+  s_3fa825e058e3fc::t_689e83a6508151 40
+  s_3fa825e058e3fc::t_1e490a02a01611 41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "44ebeda9090eafb541a1670e9cf1a70dbd0ce611",
+  "prompts": {},
+  "sessions": {
+    "s_3fa825e058e3fc": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "ecfcec86-156b-4946-8d30-4e26e847a4bf",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
