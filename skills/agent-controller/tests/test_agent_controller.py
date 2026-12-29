@@ -1,0 +1,756 @@
+"""Focused unit & contract tests for the refactored agent-controller architecture (stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import agent_controller
+from controller import cli_fallback, desktop_transport, matrix_verify, session_reader, session_store, updater
+from controller.models import (
+    EXIT_CIRCUIT_BREAKER,
+    EXIT_ERROR,
+    EXIT_OK,
+    BaselineSignal,
+    ChatGuard,
+    PendingTurn,
+    driver_error_class,
+    is_placeholder_chat_title,
+)
+from controller.stores import NativeStoreAdapter, StoreRegistry
+from controller.transports import (
+    DEFAULT_TRANSPORT_REGISTRY,
+    CliSessionTransport,
+    DesktopSessionTransport,
+    DesktopTurnReconciler,
+    TransportRegistry,
+)
+
+
+class ValueObjectTests(unittest.TestCase):
+    def test_chat_guard_flag_mapping_for_send_vs_open_chat(self) -> None:
+        guard = ChatGuard(
+            expected_chat="My Thread",
+            expected_workspace="agi-skills",
+            chat_rank=2,
+            verify_turn="Turn 1 prompt",
+        )
+        self.assertEqual(
+            guard.to_driver_args(for_open_chat=False),
+            [
+                "--expected-chat", "My Thread",
+                "--expected-workspace", "agi-skills",
+                "--chat-rank", "2",
+                "--verify-turn", "Turn 1 prompt",
+            ],
+        )
+        self.assertEqual(
+            guard.to_driver_args(for_open_chat=True),
+            [
+                "--workspace", "agi-skills",
+                "--rank", "2",
+                "--verify-turn", "Turn 1 prompt",
+            ],
+        )
+
+    def test_baseline_and_pending_turn_roundtrip(self) -> None:
+        sig = BaselineSignal.from_dict({"assistantCount": 3, "completionAnchors": 2, "tailSignature": "abc"})
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(
+            sig.to_driver_args(),
+            ["--baseline-count", "3", "--baseline-anchors", "2", "--baseline-tail", "abc"],
+        )
+        self.assertIsNone(BaselineSignal.from_dict(None))
+        self.assertIsNone(BaselineSignal.from_dict({}))
+
+        pt = PendingTurn(needle="hello", since=123.5, before_turns=4, before_subagents=("b", "a"), baseline={"assistantCount": 1})
+        restored = PendingTurn.from_dict(pt.to_dict())
+        self.assertEqual(restored.needle, "hello")
+        self.assertEqual(restored.before_turns, 4)
+        self.assertEqual(restored.before_subagents, ("a", "b"))
+
+    def test_placeholder_title_and_error_class_inference(self) -> None:
+        self.assertTrue(is_placeholder_chat_title("Chat: New Agent"))
+        self.assertTrue(is_placeholder_chat_title("  New Session "))
+        self.assertFalse(is_placeholder_chat_title("SPD-60 Discovery"))
+        self.assertEqual(driver_error_class({"error": "AXIsProcessTrusted=false"}), "permission")
+        self.assertEqual(driver_error_class({"errorClass": "ui_drift"}), "ui_drift")
+        self.assertEqual(driver_error_class({}, default="target_error"), "target_error")
+
+
+class SessionRepositoryTests(unittest.TestCase):
+    def test_isolated_repository_lifecycle_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_repo_") as td:
+            root = Path(td) / "sessions"
+            repo = session_store.SessionRepository(root_provider=lambda: root)
+
+            s_desk = repo.create({"transport": "desktop", "target": "cursor", "max_turns": 5})
+            s_cli = repo.create({"transport": "cli", "target": "copilot", "max_turns": 3})
+            self.assertEqual(repo.active_desktop_session_ids(), [s_desk["session"]])
+
+            ledger_path = str(Path(td) / "audit.jsonl")
+            repo.append_ledger(ledger_path, {"session": s_desk["session"], "turn": 1})
+            lines = Path(ledger_path).read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["turn"], 1)
+
+            s_cli["status"] = "stopped"
+            repo.save(s_cli)
+            self.assertEqual(len(repo.list(include_stopped=False)), 1)
+            self.assertEqual(len(repo.list(include_stopped=True)), 2)
+
+            gc_res = repo.gc(max_age_hours=24, remove_stopped=True)
+            self.assertEqual(gc_res["removed"], [s_cli["session"]])
+            self.assertEqual(gc_res["kept_count"], 1)
+
+
+class StoreRegistryAndCursorChainTests(unittest.TestCase):
+    def test_custom_store_registration_and_unknown_target(self) -> None:
+        class DummyStore(NativeStoreAdapter):
+            key = "dummy"
+            aliases = ("dum",)
+
+            def list_sessions(self, *, limit: int = 10, query: str | None = None) -> list[dict[str, Any]]:
+                return [{"target": "dummy", "session_id": "d1", "updated_at": "2026-12-29T00:00:00+00:00"}]
+
+            def read_session(self, session_id: str, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True, "target": "dummy", "session_id": session_id, "turns": []}
+
+            def resolve_session_id(self, **_kw: Any) -> str | None:
+                return "d1"
+
+            def resolve_locator(self, session_id: str) -> dict[str, Any]:
+                return {"title": "Dummy", "rank": 0}
+
+            def store_path(self, session_id: str) -> Path | None:
+                return None
+
+            def watch_path(self, session_id: str) -> Path | None:
+                return None
+
+        reg = StoreRegistry((DummyStore(),))
+        self.assertEqual(reg.normalize("dum"), "dummy")
+        self.assertEqual(reg.read_session(target="dum", session_id="d1")["session_id"], "d1")
+        self.assertFalse(reg.read_session(target="missing", session_id="x")["ok"])
+
+    def test_cursor_read_chain_falls_back_from_jsonl_to_molten_to_daemon(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_chain_") as td:
+            base = Path(td)
+            molten_dir = base / "molten"
+            grok_dir = base / "grok"
+            cproj_dir = base / "cproj"
+            molten_dir.mkdir()
+            cproj_dir.mkdir()
+
+            sid = "eeeeeeee-1111-2222-3333-444444444444"
+            sdir = grok_dir / "sessions" / sid
+            sdir.mkdir(parents=True)
+            (sdir / "meta.json").write_text(json.dumps({"sessionId": sid, "title": "Early Daemon"}), encoding="utf-8")
+
+            env_patch = {
+                "CURSOR_MOLTEN_DIR": str(molten_dir),
+                "GROK_DAEMON_DIR": str(grok_dir),
+                "CURSOR_PROJECTS_DIR": str(cproj_dir),
+            }
+            with mock.patch.dict("os.environ", env_patch):
+                # 1. Only daemon meta exists -> Tier 3 fallback (store:cursor-daemon-sqlite)
+                r1 = session_reader.read_native_session(target="cursor", session_id=sid)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["source"], "store:cursor-daemon-sqlite")
+
+                # 2. Add Molten SQLite -> Tier 2 takes precedence
+                con = sqlite3.connect(molten_dir / "molten-search-index.sqlite")
+                con.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT, title TEXT, updated_at INTEGER, workspace TEXT)")
+                con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session INTEGER, turn INTEGER, idx INTEGER)")
+                con.execute("CREATE TABLE bodies (rowid INTEGER PRIMARY KEY, body TEXT)")
+                con.execute("INSERT INTO sessions VALUES (1, ?, 'Molten Title', 1700000000000, '/ws')", (sid,))
+                con.execute("INSERT INTO messages VALUES (1, 1, 0, 0), (2, 1, 0, 1)")
+                con.execute("INSERT INTO bodies VALUES (1, 'hello'), (2, 'from molten')")
+                con.commit()
+                con.close()
+                r2 = session_reader.read_native_session(target="cursor", session_id=sid)
+                self.assertEqual(r2["source"], "store:cursor-molten-sqlite")
+                self.assertEqual(r2["latest_reply"], "from molten")
+
+                # 3. Add per-session JSONL -> Tier 1 takes precedence
+                tdir = grok_dir / "projects" / "p" / "agent-transcripts" / sid
+                tdir.mkdir(parents=True)
+                (tdir / f"{sid}.jsonl").write_text(
+                    json.dumps({"role": "user", "message": {"content": "hello"}}) + "\n"
+                    + json.dumps({"role": "assistant", "message": {"content": "from jsonl"}}) + "\n",
+                    encoding="utf-8",
+                )
+                r3 = session_reader.read_native_session(target="cursor", session_id=sid)
+                self.assertEqual(r3["source"], "store:cursor-transcript-jsonl")
+                self.assertEqual(r3["latest_reply"], "from jsonl")
+
+
+class CliStrategyRegistryTests(unittest.TestCase):
+    def test_vscode_alias_maps_to_copilot_and_codex_parses_stream(self) -> None:
+        adapter = cli_fallback.DEFAULT_CLI_REGISTRY.get("vscode")
+        self.assertEqual(adapter.key, "copilot")
+        self.assertEqual(cli_fallback.DEFAULT_CLI_REGISTRY.get("claude").uses_workspace_cwd, True)
+
+        codex = cli_fallback.DEFAULT_CLI_REGISTRY.get("codex")
+        stream = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-99"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Done!"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10}}),
+        ])
+        parsed = codex.parse_output(stream, None)
+        self.assertEqual(parsed["target_session_id"], "th-99")
+        self.assertEqual(parsed["reply"], "Done!")
+        self.assertFalse(parsed["is_error"])
+
+
+class TransportAndReconcilerTests(unittest.TestCase):
+    def test_circuit_breaker_enforced_by_transport_template_method(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_cb_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            cli_t = CliSessionTransport(repo=repo)
+            rec = repo.create({"transport": "cli", "target": "cursor", "workspace": td, "max_turns": 2, "turns_completed": 2})
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_t.send(rec, "should trip", argparse.Namespace(pretty=False, compact=True))
+            self.assertEqual(rc, EXIT_CIRCUIT_BREAKER)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["circuit_breaker"], "max_turns_exceeded")
+
+    def test_cli_transport_rejects_desktop_only_operations(self) -> None:
+        cli_t = DEFAULT_TRANSPORT_REGISTRY.get("cli")
+        rec = {"session": "sess-cli1", "transport": "cli", "target": "copilot"}
+        ns = argparse.Namespace()
+        for fn in (
+            lambda: cli_t.wait(rec, ns, pretty=False),
+            lambda: cli_t.click(rec, ns, pretty=False),
+            lambda: cli_t.cancel(rec, pretty=False),
+            lambda: cli_t.rebind(rec, ns, pretty=False),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fn()
+            self.assertEqual(rc, EXIT_ERROR)
+            self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+    def test_reconciler_preserves_pending_on_session_drifted_and_clears_on_ok(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_rec_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            reconciler = DesktopTurnReconciler(repo=repo)
+
+            rec_drift = {
+                "session": "sess-d1",
+                "target": "cursor",
+                "chat_title": "Original",
+                "pending": {"needle": "prompt 1"},
+            }
+            with mock.patch.object(
+                desktop_transport,
+                "desktop_open_chat",
+                return_value=(EXIT_ERROR, {"ok": False, "error": "missing", "errorClass": "session_drifted"}),
+            ):
+                out_drift = reconciler.finalize_turn(
+                    rec_drift,
+                    {"ok": False, "driftedWhileWaiting": True, "errorClass": "session_drifted"},
+                    EXIT_ERROR,
+                )
+            self.assertEqual(out_drift.exit_code, EXIT_ERROR)
+            self.assertIn("pending", rec_drift)
+
+            rec_ok = {
+                "session": "sess-d2",
+                "target": "cursor",
+                "pending": {"needle": "prompt 2"},
+            }
+            with mock.patch.object(session_reader, "resolve_native_session_id", return_value=None):
+                out_ok = reconciler.finalize_turn(rec_ok, {"ok": True, "latestReply": "Hello"}, EXIT_OK)
+            self.assertEqual(out_ok.exit_code, EXIT_OK)
+            self.assertNotIn("pending", rec_ok)
+
+    def test_transport_registry_unknown_transport_raises(self) -> None:
+        reg = TransportRegistry((DesktopSessionTransport(),))
+        with self.assertRaises(ValueError):
+            reg.get("nonexistent")
+
+
+class UpdaterAndMatrixStrategyTests(unittest.TestCase):
+    def test_monotonic_budget_and_strategy_table(self) -> None:
+        self.assertEqual(set(updater.INSTALL_STRATEGIES.keys()), {"git", "skills_cli", "unmanaged"})
+        expired = updater.MonotonicBudget(0)
+        self.assertIsNone(expired.remaining())
+        active = updater.MonotonicBudget(60)
+        self.assertLessEqual(active.remaining(10) or 0, 10)
+
+    def test_matrix_scenario_verify_predicates(self) -> None:
+        self.assertEqual(tuple(matrix_verify.SCENARIO_REGISTRY.keys()), matrix_verify.ALL_SCENARIOS)
+        self.assertTrue(matrix_verify.SCENARIO_REGISTRY["top"].verify_arranged("foreground_top", 0.0, False, False))
+        self.assertTrue(matrix_verify.SCENARIO_REGISTRY["behind"].verify_arranged("behind_other_windows", 0.95, False, False))
+        self.assertTrue(matrix_verify.SCENARIO_REGISTRY["minimized"].verify_arranged("minimized", 0.0, False, True))
+        self.assertTrue(matrix_verify.SCENARIO_REGISTRY["occluded"].verify_arranged("partially_occluded", 0.45, False, False))
+        self.assertFalse(matrix_verify.SCENARIO_REGISTRY["occluded"].verify_arranged("partially_occluded", 0.45, True, False))
+
+
+class CliEntrypointSmokeTests(unittest.TestCase):
+    def test_main_list_and_self_test_json_contracts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_cli_smoke_") as td:
+            with mock.patch.dict("os.environ", {"AGENT_CONTROLLER_CACHE_DIR": td}):
+                buf_list = io.StringIO()
+                with redirect_stdout(buf_list):
+                    rc_list = agent_controller.main(["list"])
+                self.assertEqual(rc_list, EXIT_OK)
+                self.assertEqual(json.loads(buf_list.getvalue()), {"ok": True, "count": 0, "sessions": []})
+
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                rc_st = agent_controller.main(["self-test"])
+            self.assertEqual(rc_st, EXIT_OK)
+            st_payload = json.loads(buf_st.getvalue())
+            self.assertTrue(st_payload["ok"])
+            self.assertEqual(st_payload["passed"], st_payload["total"])
+
+
+    def test_unknown_persisted_transport_returns_json_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_bad_t_") as td:
+            with mock.patch.dict("os.environ", {"AGENT_CONTROLLER_CACHE_DIR": td}):
+                rec = session_store.create_session({"transport": "legacy_bad", "target": "cursor"})
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = agent_controller.main(["status", "--session", rec["session"]])
+                self.assertEqual(rc, EXIT_ERROR)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error_class"], "config")
+
+
+class Pass1RegressionTests(unittest.TestCase):
+    def test_zero_max_reply_chars_and_zero_max_turns_are_not_overridden(self) -> None:
+        from controller.transports.base import check_circuit_breaker, resolve_max_reply_chars
+
+        rec = {"session": "sess-z", "max_reply_chars": 0, "max_turns": 0, "turns_completed": 100}
+        self.assertEqual(resolve_max_reply_chars(rec, argparse.Namespace()), 0)
+        self.assertIsNone(check_circuit_breaker(rec, pretty=False))
+
+    def test_recover_from_wait_drift_rejects_stale_turn_n_minus_1_dom_reply(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_stale_drift_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            stale_reply = "STALE Turn 1 reply"
+            baseline = {"assistantCount": 1, "completionAnchors": 1, "tailSignature": f"{len(stale_reply)}:{stale_reply[-240:]}"}
+
+            class FakeDriver:
+                @staticmethod
+                def desktop_open_chat(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {
+                        "ok": True,
+                        "busy": False,
+                        "assistantCount": 1,
+                        "latestReply": stale_reply,
+                        "pendingActions": [],
+                    }
+
+            class FakeReader:
+                @staticmethod
+                def resolve_session_locator(**_kw: Any) -> dict[str, Any]:
+                    return {"title": "Chat A", "workspace_name": "ws", "rank": 0}
+
+                @staticmethod
+                def fetch_fresh_turn_from_store(**_kw: Any) -> dict[str, Any]:
+                    return {"fresh": False}
+
+            reconciler = DesktopTurnReconciler(repo=repo, driver=FakeDriver(), reader=FakeReader())
+            rec = {
+                "session": "sess-drift",
+                "target": "cursor",
+                "target_session_id": "sid-1",
+                "chat_title": "Chat A",
+                "turns_completed": 1,
+                "pending": {"needle": "Turn 2 prompt", "before_turns": 2, "baseline": baseline},
+            }
+            out = reconciler.finalize_turn(
+                rec,
+                {"ok": False, "driftedWhileWaiting": True, "errorClass": "session_drifted"},
+                EXIT_ERROR,
+            )
+            self.assertEqual(out.exit_code, EXIT_ERROR)
+            self.assertEqual(out.reply_source, "dom_drifted")
+            self.assertIn("pending", rec)
+
+    def test_rebind_chat_title_re_resolves_target_session_id(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_rebind_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create({
+                "transport": "desktop",
+                "target": "cursor",
+                "target_session_id": "sid-A",
+                "chat_title": "Chat A",
+                "workspace": "ws",
+                "turns_completed": 2,
+                "last_sent_prompt": "Old prompt",
+            })
+
+            class FakeDriver:
+                @staticmethod
+                def desktop_open_chat(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {
+                        "ok": True,
+                        "window": "Cursor",
+                        "chatTitle": "Chat B",
+                        "hasChatPanel": True,
+                        "hasPrompt": True,
+                    }
+
+            class FakeReader:
+                @staticmethod
+                def resolve_session_locator(*, target: str, session_id: str) -> dict[str, Any]:
+                    return {"title": "Chat A" if session_id == "sid-A" else "Chat B", "workspace_name": "ws", "rank": 0}
+
+                @staticmethod
+                def resolve_native_session_id(*, chat_title: str | None = None, **_kw: Any) -> str | None:
+                    return "sid-B" if chat_title == "Chat B" else None
+
+            transport = DesktopSessionTransport(repo=repo, driver=FakeDriver(), reader=FakeReader())
+            self.assertIs(transport._reconciler._repo, repo)
+            ns = argparse.Namespace(window=None, chat_title="Chat B", session_id=None, no_restore_focus=False)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = transport.rebind(rec, ns, pretty=False)
+            self.assertEqual(rc, EXIT_OK)
+            saved = repo.load(rec["session"])
+            assert saved is not None
+            self.assertEqual(saved["chat_title"], "Chat B")
+            self.assertEqual(saved["target_session_id"], "sid-B")
+            self.assertNotIn("last_sent_prompt", saved)
+
+    def test_copilot_parser_handles_idless_subagent_user_messages_and_fast_locator(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_cop_idless_") as td:
+            sid = "77777777-8888-9999-0000-111111111111"
+            sdir = Path(td) / sid
+            sdir.mkdir(parents=True)
+            (sdir / "workspace.yaml").write_text("summary: Fast Locator Title\ncwd: /tmp/demo-ws\n", encoding="utf-8")
+            events = [
+                {"type": "user.message", "data": {"messageId": "m-main", "content": "Main prompt"}},
+                {"type": "tool.execution_start", "data": {"toolCallId": "sub-1", "toolName": "task", "arguments": {"name": "s1", "prompt": "Sub prompt"}}},
+                {"type": "user.message", "data": {"messageId": "m-sub", "content": "Sub prompt", "parentAgentTaskId": "task-1"}},
+                {"type": "assistant.message", "data": {"originatingMessageId": "m-sub", "content": "Sub secret answer"}},
+                {"type": "assistant.message", "data": {"originatingMessageId": "m-main", "content": "Main answer"}},
+            ]
+            (sdir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"COPILOT_SESSION_STATE_DIR": td}):
+                parsed = session_reader.read_native_session(target="copilot", session_id=sid, include_subagents=True)
+                self.assertTrue(parsed["ok"])
+                self.assertEqual([t["text"] for t in parsed["turns"]], ["Main prompt", "Main answer"])
+                self.assertEqual([t["text"] for t in parsed["subagents"][0]["turns"]], ["Sub prompt", "Sub secret answer"])
+
+                # resolve_locator must not invoke CopilotEventParser.feed_file
+                with mock.patch("controller.stores.copilot.CopilotEventParser.feed_file", side_effect=AssertionError("should not parse events.jsonl")):
+                    loc = session_reader.resolve_session_locator(target="copilot", session_id=sid)
+                self.assertEqual(loc["title"], "Fast Locator Title")
+                self.assertEqual(loc["workspace_name"], "demo-ws")
+
+    def test_cursor_read_chain_falls_through_molten_schema_error_and_auto_read_uses_ui(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_cur_fallback_") as td:
+            base = Path(td)
+            molten_dir = base / "molten"
+            grok_dir = base / "grok"
+            cproj_dir = base / "cproj"
+            molten_dir.mkdir()
+            cproj_dir.mkdir()
+            sid = "ffffffff-1111-2222-3333-444444444444"
+            sdir = grok_dir / "sessions" / sid
+            sdir.mkdir(parents=True)
+            (sdir / "meta.json").write_text(json.dumps({"sessionId": sid, "title": "Daemon Only"}), encoding="utf-8")
+            # Broken Molten schema (missing tables) must NOT short-circuit daemon fallback
+            sqlite3.connect(molten_dir / "molten-search-index.sqlite").close()
+
+            env_patch = {
+                "CURSOR_MOLTEN_DIR": str(molten_dir),
+                "GROK_DAEMON_DIR": str(grok_dir),
+                "CURSOR_PROJECTS_DIR": str(cproj_dir),
+                "AGENT_CONTROLLER_CACHE_DIR": str(base / "cache"),
+            }
+            with mock.patch.dict("os.environ", env_patch):
+                res = session_reader.read_native_session(target="cursor", session_id=sid)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["source"], "store:cursor-daemon-sqlite")
+                self.assertEqual(session_reader.native_store_path("cursor", sid), sdir / "meta.json")
+
+                # cmd_read --source auto on daemon-only session must fall back to desktop UI for replies
+                rec = session_store.create_session({
+                    "transport": "desktop",
+                    "target": "cursor",
+                    "target_session_id": sid,
+                    "turns_completed": 1,
+                })
+                with mock.patch.object(
+                    desktop_transport,
+                    "desktop_read",
+                    return_value=(EXIT_OK, {"ok": True, "latestReply": "Live UI Reply", "turns": [{"role": "assistant", "text": "Live UI Reply"}]}),
+                ) as mock_ui:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = agent_controller.main(["read", "--session", rec["session"], "--source", "auto", "--reply-only"])
+                    self.assertEqual(rc, EXIT_OK)
+                    self.assertEqual(buf.getvalue().strip(), "Live UI Reply")
+                    mock_ui.assert_called_once()
+
+    def test_cli_nonzero_exit_code_2_3_4_normalized_to_exit_error(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.__enter__.return_value = fake_proc
+        fake_proc.communicate.return_value = ("", "usage error")
+        fake_proc.returncode = 2
+        with mock.patch.object(cli_fallback, "find_binary", return_value="/usr/bin/fake-cursor"), \
+             mock.patch("subprocess.Popen", return_value=fake_proc):
+            rc, res = cli_fallback.cli_send_turn(
+                target="cursor",
+                workspace="/tmp",
+                prompt="hi",
+                target_session_id=None,
+                is_new_session=True,
+            )
+        self.assertEqual(rc, EXIT_ERROR)
+        self.assertEqual(res["exit_code"], 2)
+
+
+class Pass2RegressionTests(unittest.TestCase):
+    def test_early_store_error_preserves_diagnostics_and_busy_reply_does_not_skip_wait(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_p2_early_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create({"transport": "desktop", "target": "copilot", "workspace": "ws", "max_turns": 5})
+
+            wait_called = False
+
+            class FakeDriver:
+                @staticmethod
+                def desktop_send(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {"ok": True, "sent": True, "sendMethod": "ax_background", "baseline": {"assistantCount": 0, "completionAnchors": 0, "tailSignature": ""}}
+
+                @staticmethod
+                def desktop_wait(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    nonlocal wait_called
+                    wait_called = True
+                    return EXIT_OK, {"ok": True, "latestReply": "Final answer"}
+
+            class ErrorReader:
+                @staticmethod
+                def native_watch_path(*_a: Any) -> Path | None:
+                    return None
+
+                @staticmethod
+                def native_store_path(*_a: Any) -> Path | None:
+                    return None
+
+                @staticmethod
+                def resolve_native_session_id(**_kw: Any) -> str | None:
+                    return "sid-err"
+
+                @staticmethod
+                def resolve_session_locator(**_kw: Any) -> dict[str, Any]:
+                    return {"title": "Chat Err", "workspace_name": "ws"}
+
+                @staticmethod
+                def fetch_fresh_turn_from_store(**_kw: Any) -> dict[str, Any]:
+                    return {"fresh": True, "error": "Model unavailable", "reply": "", "source": "store:copilot-events-jsonl"}
+
+            t_err = DesktopSessionTransport(repo=repo, driver=FakeDriver(), reader=ErrorReader())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = t_err.send(rec, "Turn 1", argparse.Namespace(pretty=False, compact=True, timeout=30))
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(rc, EXIT_ERROR)
+            self.assertFalse(wait_called)
+            self.assertEqual(payload["error"], "Target turn failed: Model unavailable")
+            self.assertEqual(payload["error_class"], "target_error")
+            self.assertEqual(payload["reply_source"], "store:copilot-events-jsonl")
+
+    def test_is_turn_fresh_rejects_busy_turn_and_drift_blocks_unicode_stale_reply(self) -> None:
+        from controller.stores.reconciler import is_turn_fresh
+
+        busy_snap = {
+            "ok": True,
+            "busy": True,
+            "turn_count": 2,
+            "turns": [{"role": "user", "text": "Go"}, {"role": "assistant", "text": "Working on it..."}],
+        }
+        self.assertFalse(is_turn_fresh(busy_snap, prompt_needle="Go", before_store_turns=0))
+
+        # Emoji grapheme cluster (Swift count=1, Python len=2) must NOT falsely look like DOM progress
+        pending = PendingTurn(
+            needle="Turn 2",
+            before_turns=2,
+            baseline={"assistantCount": 1, "completionAnchors": 1, "tailSignature": "1:👋🏽"},
+        )
+        self.assertFalse(
+            DesktopTurnReconciler._dom_progressed_past_baseline(
+                {"assistantCount": 1, "latestReply": "👋🏽"},
+                pending,
+            )
+        )
+        self.assertTrue(
+            DesktopTurnReconciler._dom_progressed_past_baseline(
+                {"assistantCount": 1, "latestReply": "New answer!"},
+                pending,
+            )
+        )
+
+    def test_rebind_substring_of_same_chat_preserves_sid_and_new_sid_clears_pending(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_p2_rebind_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create({
+                "transport": "desktop",
+                "target": "cursor",
+                "target_session_id": "sid-orig",
+                "chat_title": "PM agent discovery",
+                "workspace": "ws",
+                "pending": {"needle": "in-flight"},
+                "last_sent_prompt": "in-flight",
+            })
+
+            class FakeDriver:
+                @staticmethod
+                def desktop_open_chat(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {"ok": True, "window": "Cursor", "chatTitle": "PM agent discovery", "hasChatPanel": True, "hasPrompt": True}
+
+            class FakeReader:
+                @staticmethod
+                def resolve_session_locator(*, target: str, session_id: str) -> dict[str, Any]:
+                    return {"title": "PM agent discovery" if session_id == "sid-orig" else "Other Chat", "workspace_name": "ws"}
+
+                @staticmethod
+                def resolve_native_session_id(**_kw: Any) -> str | None:
+                    return None
+
+            transport = DesktopSessionTransport(repo=repo, driver=FakeDriver(), reader=FakeReader())
+            # Substring of the SAME chat must NOT wipe target_session_id or pending
+            with redirect_stdout(io.StringIO()):
+                rc1 = transport.rebind(rec, argparse.Namespace(window=None, chat_title="PM agent", session_id=None, no_restore_focus=False), pretty=False)
+            self.assertEqual(rc1, EXIT_OK)
+            saved1 = repo.load(rec["session"])
+            assert saved1 is not None
+            self.assertEqual(saved1["target_session_id"], "sid-orig")
+            self.assertIn("pending", saved1)
+
+            # Switching --session-id to a different session MUST clear old pending & last_sent_prompt
+            with redirect_stdout(io.StringIO()):
+                rc2 = transport.rebind(saved1, argparse.Namespace(window=None, chat_title=None, session_id="sid-other", no_restore_focus=False), pretty=False)
+            self.assertEqual(rc2, EXIT_OK)
+            saved2 = repo.load(rec["session"])
+            assert saved2 is not None
+            self.assertEqual(saved2["target_session_id"], "sid-other")
+            self.assertNotIn("pending", saved2)
+            self.assertNotIn("last_sent_prompt", saved2)
+
+    def test_copilot_resolve_filters_by_workspace_and_auto_read_blocks_drifted_ui(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_p2_ws_") as td:
+            base = Path(td)
+            cop_dir = base / "cop"
+            for sid, ws_cwd, ts in (
+                ("sid-ws-a", "/Users/me/proj-a", "2026-01-01T00:00:01Z"),
+                ("sid-ws-b", "/Users/me/proj-b", "2026-01-01T00:00:09Z"),
+            ):
+                sdir = cop_dir / sid
+                sdir.mkdir(parents=True)
+                (sdir / "workspace.yaml").write_text(f"cwd: {ws_cwd}\n", encoding="utf-8")
+                (sdir / "events.jsonl").write_text(
+                    json.dumps({"type": "user.message", "timestamp": ts, "data": {"content": "continue"}}) + "\n",
+                    encoding="utf-8",
+                )
+            with mock.patch.dict("os.environ", {"COPILOT_SESSION_STATE_DIR": str(cop_dir)}):
+                self.assertEqual(
+                    session_reader.resolve_native_session_id(target="copilot", prompt_needle="continue", workspace_name="proj-a"),
+                    "sid-ws-a",
+                )
+
+            # Auto-read UI fallback must fail closed with session_drifted if window shows another chat
+            with mock.patch.dict("os.environ", {"AGENT_CONTROLLER_CACHE_DIR": str(base / "cache")}):
+                rec = session_store.create_session({
+                    "transport": "desktop",
+                    "target": "cursor",
+                    "target_session_id": "sid-expected",
+                    "chat_title": "Expected Chat",
+                    "turns_completed": 1,
+                })
+                with mock.patch.object(
+                    session_reader,
+                    "read_native_session",
+                    return_value={"ok": True, "source": "store:cursor-daemon-sqlite", "title": "Expected Chat", "latest_reply": "", "turns": []},
+                ), mock.patch.object(
+                    desktop_transport,
+                    "desktop_read",
+                    return_value=(EXIT_OK, {"ok": True, "chatTitle": "Unrelated Chat", "latestReply": "Wrong chat secret", "turns": []}),
+                ):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = agent_controller.main(["read", "--session", rec["session"], "--source", "auto"])
+                    self.assertEqual(rc, EXIT_ERROR)
+                    err = json.loads(buf.getvalue())
+                    self.assertEqual(err["error_class"], "session_drifted")
+
+
+class AiNativeContractTests(unittest.TestCase):
+    def test_argparse_error_emits_json_and_exits_1_not_2(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                agent_controller.main(["send", "--session", "s1", "--text", "hi"])
+        self.assertEqual(ctx.exception.code, EXIT_ERROR)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error_class"], "config")
+        self.assertIn("--help", payload["hint"])
+
+    def test_start_accepts_adapter_aliases_like_grok(self) -> None:
+        parser = agent_controller.build_parser()
+        args = parser.parse_args(["start", "--target", "grok", "--new-chat"])
+        self.assertEqual(args.target, "grok")
+
+    def test_bound_turns_enforces_true_total_budget_with_tools(self) -> None:
+        from controller.commands import bound_turns
+
+        turns = [
+            {
+                "role": "assistant",
+                "text": f"Turn {i} " + ("X" * 5000),
+                "tools": [{"tool": "bash", "args_preview": "A" * 300, "result_preview": "B" * 300}] * 10,
+            }
+            for i in range(30)
+        ]
+        bounded = bound_turns(turns, 16000)
+        serialized_len = len(json.dumps(bounded))
+        self.assertLess(serialized_len, 24000)
+        # Newest turn is preserved at the end
+        self.assertIn("Turn 29", bounded[-1]["text"])
+
+    def test_status_and_ui_read_errors_emit_snake_case_error_class(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ac_err_norm_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create({"transport": "desktop", "target": "cursor", "window": "Cursor"})
+
+            class ErrDriver:
+                @staticmethod
+                def desktop_status(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_ERROR, {"ok": False, "error": "Permission denied", "errorClass": "permission", "hint": "Grant"}
+
+            transport = DesktopSessionTransport(repo=repo, driver=ErrDriver())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = transport.status(rec, pretty=False)
+            self.assertEqual(rc, EXIT_ERROR)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["error_class"], "permission")
+            self.assertNotIn("errorClass", payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

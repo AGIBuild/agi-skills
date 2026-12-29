@@ -1,4 +1,4 @@
-"""Encapsulated 4-scenario macOS desktop window verification harness.
+"""Encapsulated 4-scenario macOS desktop window verification harness using Scenario Strategies.
 
 Tests a target desktop IDE (cursor | vscode) across real window states without ad-hoc scripts:
   1. top       — window on top of all windows (foreground_top)
@@ -6,8 +6,8 @@ Tests a target desktop IDE (cursor | vscode) across real window states without a
   3. minimized — window minimized to Dock (minimized), verifying automatic recovery & re-minimize
   4. occluded  — window non-maximized and partially occluded (partially_occluded, maximized=false)
 
-Always snapshots and restores original window geometry/minimization state in a finally block,
-and verifies clipboard preservation across every scenario.
+Always snapshots and restores original window geometry/minimization state and clipboard via a
+context manager guard.
 """
 
 from __future__ import annotations
@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from . import desktop_transport
@@ -25,7 +28,6 @@ ALL_SCENARIOS = ("top", "behind", "minimized", "occluded")
 
 
 def _log(msg: str) -> None:
-    """Progress heartbeat on stderr so a slow run is distinguishable from a dead one."""
     print(f"[matrix] {msg}", file=sys.stderr, flush=True)
 
 
@@ -45,12 +47,87 @@ def _pb_write(text: str) -> None:
 
 
 def _extract_frame(geom: dict[str, Any]) -> tuple[int, int, int, int] | None:
-    b = geom.get("bounds")
-    if isinstance(b, dict) and all(k in b for k in ("x", "y", "w", "h")):
-        w, h = int(b["w"]), int(b["h"])
-        if w > 50 and h > 50:
-            return (int(b["x"]), int(b["y"]), w, h)
+    bounds = geom.get("bounds")
+    if isinstance(bounds, dict) and all(k in bounds for k in ("x", "y", "w", "h")):
+        width, height = int(bounds["w"]), int(bounds["h"])
+        if width > 50 and height > 50:
+            return (int(bounds["x"]), int(bounds["y"]), width, height)
     return None
+
+
+@dataclass(frozen=True)
+class WindowScenario:
+    """Strategy defining how to arrange and verify one desktop window geometry scenario."""
+
+    name: str
+    requires_coverer: bool
+    arrange: Callable[[str, str | None, str, str | None], tuple[int, dict[str, Any]]]
+    verify_arranged: Callable[[str, float, bool, bool], bool]
+    requires_minimized_restore: bool = False
+
+
+SCENARIO_REGISTRY: dict[str, WindowScenario] = {
+    "top": WindowScenario(
+        name="top",
+        requires_coverer=False,
+        arrange=lambda target, win, _other, _owin: desktop_transport.desktop_window_op(target=target, op="raise", window=win),
+        verify_arranged=lambda state, _occ, _mx, _mn: state == "foreground_top",
+    ),
+    "behind": WindowScenario(
+        name="behind",
+        requires_coverer=True,
+        arrange=lambda target, win, other, owin: desktop_transport.desktop_window_op(
+            target=target, op="cover-with", window=win, other_app=other, other_window=owin, mode="full"
+        ),
+        verify_arranged=lambda state, occ, _mx, _mn: state == "behind_other_windows" or occ >= 0.85,
+    ),
+    "minimized": WindowScenario(
+        name="minimized",
+        requires_coverer=False,
+        arrange=lambda target, win, _other, _owin: desktop_transport.desktop_window_op(target=target, op="minimize", window=win),
+        verify_arranged=lambda state, _occ, _mx, mn: mn and state == "minimized",
+        requires_minimized_restore=True,
+    ),
+    "occluded": WindowScenario(
+        name="occluded",
+        requires_coverer=True,
+        arrange=lambda target, win, other, owin: desktop_transport.desktop_window_op(
+            target=target, op="cover-with", window=win, other_app=other, other_window=owin, mode="partial"
+        ),
+        verify_arranged=lambda _state, occ, mx, mn: (not mx) and (not mn) and (0.05 <= occ < 0.90),
+    ),
+}
+
+
+@contextmanager
+def _restore_desktop_state(
+    *,
+    target: str,
+    window: str | None,
+    orig_target: dict[str, Any],
+    other: str,
+    other_window: str | None,
+    orig_other: dict[str, Any] | None,
+) -> Iterator[None]:
+    target_frame = _extract_frame(orig_target)
+    target_min = bool(orig_target.get("minimized", False))
+    other_frame = _extract_frame(orig_other) if orig_other else None
+    other_min = bool(orig_other.get("minimized", False)) if orig_other else False
+    saved_clipboard = _pb_read()
+    try:
+        yield
+    finally:
+        if target_frame:
+            desktop_transport.desktop_window_op(target=target, op="set-frame", window=window, frame=target_frame)
+        if target_min:
+            desktop_transport.desktop_window_op(target=target, op="minimize", window=window)
+        if orig_other is not None:
+            if other_frame:
+                desktop_transport.desktop_window_op(target=other, op="set-frame", window=other_window, frame=other_frame)
+            if other_min:
+                desktop_transport.desktop_window_op(target=other, op="minimize", window=other_window)
+        if saved_clipboard is not None:
+            _pb_write(saved_clipboard)
 
 
 def run_desktop_matrix(
@@ -75,76 +152,59 @@ def run_desktop_matrix(
         return False, {"ok": False, "error": f"Failed to inspect target '{norm_target}': {orig_t.get('error')}"}
 
     rc_o, orig_o = desktop_transport.desktop_window_op(target=norm_other, op="inspect", window=other_window)
-    has_other = (rc_o == 0 and bool(orig_o.get("ok")))
-    if not has_other and any(s in ("behind", "occluded") for s in selected):
+    has_other = rc_o == 0 and bool(orig_o.get("ok"))
+    needs_coverer = any(
+        (spec := SCENARIO_REGISTRY.get(name)) is not None and spec.requires_coverer for name in selected
+    )
+    if not has_other and needs_coverer:
         return False, {
             "ok": False,
             "error": f"Coverer app '{norm_other}' is unavailable for behind/occluded scenarios: {orig_o.get('error')}",
         }
 
-    orig_t_frame = _extract_frame(orig_t)
-    orig_t_min = bool(orig_t.get("minimized", False))
-    orig_o_frame = _extract_frame(orig_o) if has_other else None
-    orig_o_min = bool(orig_o.get("minimized", False)) if has_other else False
-    saved_clipboard = _pb_read()
-
     results: list[dict[str, Any]] = []
     _log(f"{norm_target}: {len(selected)} scenarios ({', '.join(selected)}), worst case ~{len(selected) * timeout_sec}s")
-    try:
+
+    with _restore_desktop_state(
+        target=norm_target,
+        window=window,
+        orig_target=orig_t,
+        other=norm_other,
+        other_window=other_window,
+        orig_other=orig_o if has_other else None,
+    ):
         if new_chat:
             desktop_transport.desktop_new_chat(target=norm_target, window=window, restore_focus=True)
             time.sleep(0.4)
 
-        for scen in selected:
-            token = f"AC_{norm_target.upper()}_{scen.upper()}_{uuid.uuid4().hex[:6]}"
+        for scen_name in selected:
+            spec = SCENARIO_REGISTRY.get(scen_name)
+            if spec is None:
+                results.append({"scenario": scen_name, "passed": False, "error": f"Unknown scenario '{scen_name}'"})
+                continue
+
+            token = f"AC_{norm_target.upper()}_{scen_name.upper()}_{uuid.uuid4().hex[:6]}"
             sentinel = f"CLIP_SENTINEL_{uuid.uuid4().hex[:8]}"
             _pb_write(sentinel)
 
-            # Arrange exact window scenario via native Swift window-op
-            if scen == "top":
-                _, arrange = desktop_transport.desktop_window_op(target=norm_target, op="raise", window=window)
-            elif scen == "behind":
-                _, arrange = desktop_transport.desktop_window_op(
-                    target=norm_target,
-                    op="cover-with",
-                    window=window,
-                    other_app=norm_other,
-                    other_window=other_window,
-                    mode="full",
-                )
-            elif scen == "minimized":
-                _, arrange = desktop_transport.desktop_window_op(target=norm_target, op="minimize", window=window)
-            elif scen == "occluded":
-                _, arrange = desktop_transport.desktop_window_op(
-                    target=norm_target,
-                    op="cover-with",
-                    window=window,
-                    other_app=norm_other,
-                    other_window=other_window,
-                    mode="partial",
-                )
-            else:
-                results.append({"scenario": scen, "passed": False, "error": f"Unknown scenario '{scen}'"})
-                continue
-
+            _, arrange = spec.arrange(norm_target, window, norm_other, other_window)
             observed_state = str(arrange.get("windowState") or "")
             observed_occ = float(arrange.get("occlusionRatio") or 0.0)
             observed_max = bool(arrange.get("maximized", False))
             observed_min = bool(arrange.get("minimized", False))
+            arranged_ok = spec.verify_arranged(observed_state, observed_occ, observed_max, observed_min)
 
-            if scen == "top":
-                arranged_ok = observed_state == "foreground_top"
-            elif scen == "behind":
-                arranged_ok = observed_state == "behind_other_windows" or observed_occ >= 0.85
-            elif scen == "minimized":
-                arranged_ok = observed_min and observed_state == "minimized"
-            else:  # occluded
-                arranged_ok = (not observed_max) and (not observed_min) and (0.05 <= observed_occ < 0.90)
-
-            _log(f"{scen}: arranged_ok={arranged_ok} state={observed_state} occlusion={observed_occ}")
-            if not arranged_ok:  # fail fast: do not burn the full send timeout on a mis-arranged window
-                results.append({"scenario": scen, "passed": False, "arranged_ok": False, "state_before": observed_state, "occlusion": observed_occ, "error": "window could not be arranged into this scenario"})
-                _log(f"{scen}: FAIL (not arranged)")
+            _log(f"{scen_name}: arranged_ok={arranged_ok} state={observed_state} occlusion={observed_occ}")
+            if not arranged_ok:
+                results.append({
+                    "scenario": scen_name,
+                    "passed": False,
+                    "arranged_ok": False,
+                    "state_before": observed_state,
+                    "occlusion": observed_occ,
+                    "error": "window could not be arranged into this scenario",
+                })
+                _log(f"{scen_name}: FAIL (not arranged)")
                 continue
 
             t0 = time.monotonic()
@@ -162,13 +222,13 @@ def run_desktop_matrix(
 
             reply_text = str(send_res.get("latestReply") or "")
             token_matched = token in reply_text
-            clip_ok = (_pb_read() == sentinel)
+            clip_ok = _pb_read() == sentinel
             state_after = str(send_res.get("windowStateAfter") or "")
-            min_restored_ok = True if scen != "minimized" else (state_after == "minimized")
+            min_restored_ok = True if not spec.requires_minimized_restore else (state_after == "minimized")
 
             passed = bool(arranged_ok and rc_s == 0 and send_res.get("ok") and token_matched and clip_ok and min_restored_ok)
             entry: dict[str, Any] = {
-                "scenario": scen,
+                "scenario": scen_name,
                 "passed": passed,
                 "arranged_ok": arranged_ok,
                 "state_before": observed_state,
@@ -181,25 +241,12 @@ def run_desktop_matrix(
                 "elapsed_ms": elapsed_ms,
                 "exit_code": rc_s,
             }
-            if scen == "minimized":
+            if spec.requires_minimized_restore:
                 entry["minimized_restored"] = min_restored_ok
             if not passed:
                 entry["error"] = send_res.get("error") or f"reply_preview={reply_text[:120]}"
             results.append(entry)
-            _log(f"{scen}: {'PASS' if passed else 'FAIL'} in {elapsed_ms / 1000:.1f}s")
-    finally:
-        # Always restore both windows and user clipboard to exact original state
-        if orig_t_frame:
-            desktop_transport.desktop_window_op(target=norm_target, op="set-frame", window=window, frame=orig_t_frame)
-        if orig_t_min:
-            desktop_transport.desktop_window_op(target=norm_target, op="minimize", window=window)
-        if has_other:
-            if orig_o_frame:
-                desktop_transport.desktop_window_op(target=norm_other, op="set-frame", window=other_window, frame=orig_o_frame)
-            if orig_o_min:
-                desktop_transport.desktop_window_op(target=norm_other, op="minimize", window=other_window)
-        if saved_clipboard is not None:
-            _pb_write(saved_clipboard)
+            _log(f"{scen_name}: {'PASS' if passed else 'FAIL'} in {elapsed_ms / 1000:.1f}s")
 
     passed_count = sum(1 for r in results if r.get("passed"))
     all_ok = passed_count == len(results) and len(results) > 0

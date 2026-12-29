@@ -20,7 +20,9 @@ import shutil
 import subprocess
 import sys
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -351,11 +353,7 @@ def _run_fresh_self_test(script_path: Path, timeout: int) -> dict[str, Any]:
 
 
 def _default_active_desktop_sessions() -> list[str]:
-    return [
-        str(s.get("session"))
-        for s in session_store.list_sessions(include_stopped=False)
-        if s.get("transport") == "desktop" and s.get("status") == "active" and s.get("session")
-    ]
+    return session_store.DEFAULT_SESSION_REPOSITORY.active_desktop_session_ids()
 
 
 def _sparse(payload: dict[str, Any], *, keep: tuple[str, ...] = ("ok",)) -> dict[str, Any]:
@@ -365,6 +363,347 @@ def _sparse(payload: dict[str, Any], *, keep: tuple[str, ...] = ("ok",)) -> dict
             sub_keep = tuple(sk for sk in ("ok", "built", "needs_rebuild", "swiftc_available", "dirty") if sk in v)
             out[k] = prune_empty(v, keep_keys=sub_keep)
     return out
+
+
+class MonotonicBudget:
+    """Single monotonic timeout budget shared across all update phases."""
+
+    def __init__(self, timeout_sec: int) -> None:
+        self.total_sec = timeout_sec
+        self._deadline = time.monotonic() + timeout_sec
+
+    def remaining(self, cap: int | None = None) -> int | None:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        left = max(1, int(rem))
+        return min(left, cap) if cap is not None else left
+
+
+@dataclass(frozen=True)
+class UpdateDependencies:
+    remote_fetcher: Callable[[int], dict[str, Any]]
+    driver_probe: Callable[[], dict[str, Any]]
+    git_probe: Callable[[Path], dict[str, Any]]
+    command_runner: Callable[[list[str], int, dict[str, str] | None], tuple[int, str, str]]
+    driver_rebuilder: Callable[[Path, int, bool], dict[str, Any]]
+    self_tester: Callable[[Path, int], dict[str, Any]]
+    skills_runner_finder: Callable[[], list[str] | None]
+    git_finder: Callable[[], str | None]
+    active_sessions_probe: Callable[[], list[str]]
+
+
+@dataclass(frozen=True)
+class InstallInspection:
+    mode: str
+    script_path: Path
+    skill_dir: Path
+    repo_root: Path | None
+    lock_path: Path
+    installed: dict[str, Any]
+    write_targets: list[Path]
+    status: str
+    update_command: str | None
+    git_state: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class PullOutcome:
+    updated: bool
+    after_commit: str | None
+    method: str
+    skill_dir_confirmed_current: bool = False
+
+
+class InstallModeStrategy(ABC):
+    """Strategy interface encapsulating inspection, preflight guards, and pull for one install mode."""
+
+    mode: str
+
+    @abstractmethod
+    def inspect(
+        self,
+        *,
+        script_path: Path,
+        skill_dir: Path,
+        repo_root: Path | None,
+        lock_path: Path,
+        remote: dict[str, Any],
+        deps: UpdateDependencies,
+    ) -> InstallInspection:
+        raise NotImplementedError
+
+    def preflight_error(
+        self,
+        inspection: InstallInspection,
+        *,
+        need_pull: bool,
+        deps: UpdateDependencies,
+    ) -> dict[str, Any] | None:
+        return None
+
+    def writable_fix_paths(self, inspection: InstallInspection) -> list[str]:
+        return [str(inspection.repo_root or inspection.skill_dir)]
+
+    @abstractmethod
+    def pull(
+        self,
+        inspection: InstallInspection,
+        *,
+        force: bool,
+        budget_sec: int,
+        deps: UpdateDependencies,
+    ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
+        raise NotImplementedError
+
+
+class GitInstallStrategy(InstallModeStrategy):
+    mode = "git"
+
+    def inspect(
+        self,
+        *,
+        script_path: Path,
+        skill_dir: Path,
+        repo_root: Path | None,
+        lock_path: Path,
+        remote: dict[str, Any],
+        deps: UpdateDependencies,
+    ) -> InstallInspection:
+        assert repo_root is not None
+        git_state = deps.git_probe(repo_root)
+        installed: dict[str, Any] = {
+            "commit": git_state.get("commit"),
+            "branch": git_state.get("branch"),
+            "dirty": git_state.get("dirty"),
+            "source": UPSTREAM_REPO,
+        }
+        branch = git_state.get("branch")
+        if branch and branch != UPSTREAM_BRANCH:
+            status = "non_main_branch"
+            update_cmd = None
+        else:
+            status = resolve_version_status(installed.get("commit"), remote.get("commit"))
+            update_cmd = f"python3 {shlex.quote(str(script_path))} update"
+        return InstallInspection(
+            mode=self.mode,
+            script_path=script_path,
+            skill_dir=skill_dir,
+            repo_root=repo_root,
+            lock_path=lock_path,
+            installed=installed,
+            write_targets=[repo_root / ".git", skill_dir],
+            status=status,
+            update_command=update_cmd,
+            git_state=git_state,
+        )
+
+    def preflight_error(
+        self,
+        inspection: InstallInspection,
+        *,
+        need_pull: bool,
+        deps: UpdateDependencies,
+    ) -> dict[str, Any] | None:
+        if not need_pull or inspection.repo_root is None:
+            return None
+        if not deps.git_finder():
+            return _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": self.mode})
+        git_state = inspection.git_state or {}
+        if git_state.get("dirty"):
+            return _sparse(
+                {
+                    "ok": False,
+                    "error": f"Git working tree at '{inspection.repo_root}' has uncommitted changes; refusing to auto-pull.",
+                    "error_class": "dirty_worktree",
+                    "requires_human": True,
+                    "install_mode": self.mode,
+                    "hint": "Commit or clean local changes before running update.",
+                }
+            )
+        cur_branch = git_state.get("branch")
+        if cur_branch != UPSTREAM_BRANCH:
+            return _sparse(
+                {
+                    "ok": False,
+                    "error": f"Git checkout at '{inspection.repo_root}' is on branch '{cur_branch or 'unknown'}' (expected '{UPSTREAM_BRANCH}').",
+                    "error_class": "config",
+                    "requires_human": True,
+                    "install_mode": self.mode,
+                    "hint": f"Switch to '{UPSTREAM_BRANCH}' before running update.",
+                }
+            )
+        return None
+
+    def pull(
+        self,
+        inspection: InstallInspection,
+        *,
+        force: bool,
+        budget_sec: int,
+        deps: UpdateDependencies,
+    ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
+        assert inspection.repo_root is not None
+        gbin = deps.git_finder()
+        if not gbin:
+            return None, _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": self.mode})
+        argv = [gbin, "-C", str(inspection.repo_root), "pull", "--ff-only", "origin", UPSTREAM_BRANCH]
+        rc, out, err = deps.command_runner(argv, budget_sec, _git_env())
+        if rc != 0:
+            return None, _sparse(
+                {
+                    "ok": False,
+                    "error": f"git pull --ff-only failed (exit {rc}): {(err or out).strip()[:300]}",
+                    "error_class": "timeout" if rc == 124 else "update_failed",
+                    "retryable": rc == 124,
+                    "install_mode": self.mode,
+                    "hint": "Check network access or resolve diverged history manually.",
+                }
+            )
+        after_state = deps.git_probe(inspection.repo_root)
+        before_commit = inspection.installed.get("commit")
+        after_commit = after_state.get("commit")
+        updated = (after_commit != before_commit) if (before_commit and after_commit) else True
+        return PullOutcome(updated=updated, after_commit=after_commit, method="git_pull_ff_only"), None
+
+
+class SkillsCliInstallStrategy(InstallModeStrategy):
+    mode = "skills_cli"
+
+    def inspect(
+        self,
+        *,
+        script_path: Path,
+        skill_dir: Path,
+        repo_root: Path | None,
+        lock_path: Path,
+        remote: dict[str, Any],
+        deps: UpdateDependencies,
+    ) -> InstallInspection:
+        installed = read_installed_skill_info(lock_path)
+        status = resolve_version_status(installed.get("commit"), remote.get("commit"))
+        return InstallInspection(
+            mode=self.mode,
+            script_path=script_path,
+            skill_dir=skill_dir,
+            repo_root=None,
+            lock_path=lock_path,
+            installed=installed,
+            write_targets=[skill_dir, skill_dir / "scripts", lock_path],
+            status=status,
+            update_command=f"python3 {shlex.quote(str(script_path))} update",
+        )
+
+    def writable_fix_paths(self, inspection: InstallInspection) -> list[str]:
+        return [str(inspection.skill_dir), str(inspection.lock_path)]
+
+    def pull(
+        self,
+        inspection: InstallInspection,
+        *,
+        force: bool,
+        budget_sec: int,
+        deps: UpdateDependencies,
+    ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
+        srun = deps.skills_runner_finder()
+        if not srun:
+            return None, _sparse(
+                {
+                    "ok": False,
+                    "error": "Neither 'skills' nor 'npx' was found in PATH.",
+                    "error_class": "config",
+                    "requires_human": True,
+                    "install_mode": self.mode,
+                    "hint": f"Install Node.js/npm or update manually via: {INSTALL_COMMAND}",
+                }
+            )
+        if force:
+            argv = [*srun, "add", UPSTREAM_REPO, "--skill", SKILL_NAME, "-g", "-y"]
+            method = "skills_add_reinstall"
+        else:
+            argv = [*srun, "update", SKILL_NAME, "-g", "-y", "--json"]
+            method = "skills_update"
+        rc, out, err = deps.command_runner(argv, budget_sec, None)
+        cli_status = _parse_skills_cli_json_status(out)
+        combined_low = f"{out}\n{err}".lower()
+        if rc != 0 or cli_status in ("failed", "error") or "failed to update" in combined_low:
+            return None, _sparse(
+                {
+                    "ok": False,
+                    "error": f"skills CLI update failed (exit {rc}): {(err or out).strip()[:300]}",
+                    "error_class": "timeout" if rc == 124 else "update_failed",
+                    "retryable": True,
+                    "install_mode": self.mode,
+                    "hint": f"Retry manually: {INSTALL_COMMAND}",
+                }
+            )
+        before_commit = inspection.installed.get("commit")
+        after_commit = read_installed_skill_info(inspection.lock_path).get("commit")
+        confirmed_current = False
+        if before_commit and after_commit and after_commit == before_commit:
+            updated = False
+            if not force and (cli_status in ("up_to_date", "skipped") or "up to date" in (out or "").lower()):
+                confirmed_current = True
+        else:
+            updated = True
+        return PullOutcome(
+            updated=updated,
+            after_commit=after_commit,
+            method=method,
+            skill_dir_confirmed_current=confirmed_current,
+        ), None
+
+
+class UnmanagedInstallStrategy(InstallModeStrategy):
+    mode = "unmanaged"
+
+    def inspect(
+        self,
+        *,
+        script_path: Path,
+        skill_dir: Path,
+        repo_root: Path | None,
+        lock_path: Path,
+        remote: dict[str, Any],
+        deps: UpdateDependencies,
+    ) -> InstallInspection:
+        return InstallInspection(
+            mode=self.mode,
+            script_path=script_path,
+            skill_dir=skill_dir,
+            repo_root=None,
+            lock_path=lock_path,
+            installed={},
+            write_targets=[skill_dir],
+            status=resolve_version_status(None, remote.get("commit")),
+            update_command=INSTALL_COMMAND,
+        )
+
+    def pull(
+        self,
+        inspection: InstallInspection,
+        *,
+        force: bool,
+        budget_sec: int,
+        deps: UpdateDependencies,
+    ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
+        return None, _sparse(
+            {
+                "ok": False,
+                "error": f"Skill directory '{inspection.skill_dir}' is neither a git checkout nor tracked in '{inspection.lock_path}'.",
+                "error_class": "config",
+                "requires_human": True,
+                "install_mode": self.mode,
+                "hint": f"Reinstall via: {INSTALL_COMMAND}",
+            }
+        )
+
+
+INSTALL_STRATEGIES: dict[str, InstallModeStrategy] = {
+    "git": GitInstallStrategy(),
+    "skills_cli": SkillsCliInstallStrategy(),
+    "unmanaged": UnmanagedInstallStrategy(),
+}
 
 
 def execute_update(
@@ -386,141 +725,82 @@ def execute_update(
     git_finder: Callable[[], str | None] | None = None,
     active_sessions_probe: Callable[[], list[str]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    deadline = time.monotonic() + timeout
-
-    def _remaining(cap: int | None = None) -> int | None:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return None
-        left = max(1, int(rem))
-        return min(left, cap) if cap is not None else left
+    budget = MonotonicBudget(timeout)
+    deps = UpdateDependencies(
+        remote_fetcher=remote_fetcher or fetch_remote_head,
+        driver_probe=driver_probe or desktop_transport.driver_build_status,
+        git_probe=git_probe or read_git_repo_state,
+        command_runner=command_runner or (lambda argv, t, env: _run_subprocess_bounded(argv, timeout=t, env=env)),
+        driver_rebuilder=driver_rebuilder or (lambda sp, t, f: _run_fresh_driver_rebuild(sp, t, force=f)),
+        self_tester=self_tester or _run_fresh_self_test,
+        skills_runner_finder=skills_runner_finder or find_skills_runner,
+        git_finder=git_finder or find_git,
+        active_sessions_probe=active_sessions_probe or _default_active_desktop_sessions,
+    )
 
     default_script = Path(__file__).resolve().parent.parent / "agent_controller.py"
     resolved_script = (script_path or default_script).resolve()
     resolved_lock = lock_path if lock_path is not None else (Path.home() / ".agents" / ".skill-lock.json")
     install = detect_install_mode(resolved_script, resolved_lock)
-    mode = install["mode"]
-    skill_dir = Path(install["skill_dir"])
-    repo_root = Path(install["repo_root"]) if install.get("repo_root") else None
+    strategy = INSTALL_STRATEGIES[install["mode"]]
 
-    probe_budget = _remaining(CHECK_VERSION_MAX_TIMEOUT) or 1
-    remote = (remote_fetcher or fetch_remote_head)(probe_budget)
-    driver_before = (driver_probe or desktop_transport.driver_build_status)()
-
-    git_state: dict[str, Any] | None = None
-    if mode == "git" and repo_root is not None:
-        git_state = (git_probe or read_git_repo_state)(repo_root)
-        installed: dict[str, Any] = {
-            "commit": git_state.get("commit"),
-            "branch": git_state.get("branch"),
-            "dirty": git_state.get("dirty"),
-            "source": UPSTREAM_REPO,
-        }
-        write_targets = [repo_root / ".git", skill_dir]
-    elif mode == "skills_cli":
-        installed = read_installed_skill_info(resolved_lock)
-        write_targets = [skill_dir, skill_dir / "scripts", resolved_lock]
-    else:
-        installed = {}
-        write_targets = [skill_dir]
-
-    unwritable = _unwritable_paths(write_targets)
-    git_branch = (git_state or {}).get("branch") if mode == "git" else None
-    if mode == "git" and git_branch and git_branch != UPSTREAM_BRANCH:
-        status = "non_main_branch"
-        update_cmd: str | None = None
-    else:
-        status = resolve_version_status(installed.get("commit"), remote.get("commit"))
-        update_cmd = f"python3 {shlex.quote(str(resolved_script))} update" if mode in ("git", "skills_cli") else INSTALL_COMMAND
+    remote = deps.remote_fetcher(budget.remaining(CHECK_VERSION_MAX_TIMEOUT) or 1)
+    driver_before = deps.driver_probe()
+    inspection = strategy.inspect(
+        script_path=resolved_script,
+        skill_dir=Path(install["skill_dir"]),
+        repo_root=Path(install["repo_root"]) if install.get("repo_root") else None,
+        lock_path=resolved_lock,
+        remote=remote,
+        deps=deps,
+    )
+    unwritable = _unwritable_paths(inspection.write_targets)
 
     if check_only:
         return EXIT_OK, _sparse(
             {
                 "ok": True,
-                "install_mode": mode,
-                "skill_dir": str(skill_dir),
+                "install_mode": inspection.mode,
+                "skill_dir": str(inspection.skill_dir),
                 "writable": not unwritable,
                 "unwritable_paths": unwritable,
-                "installed": installed,
+                "installed": inspection.installed,
                 "remote": remote,
-                "status": status,
+                "status": inspection.status,
                 "driver": driver_before,
-                "update_command": update_cmd,
+                "update_command": inspection.update_command,
             },
             keep=("ok", "writable"),
         )
 
-    if mode == "unmanaged":
-        return EXIT_ERROR, _sparse(
-            {
-                "ok": False,
-                "error": f"Skill directory '{skill_dir}' is neither a git checkout nor tracked in '{resolved_lock}'.",
-                "error_class": "config",
-                "requires_human": True,
-                "install_mode": mode,
-                "hint": f"Reinstall via: {INSTALL_COMMAND}",
-            }
-        )
+    if inspection.mode == "unmanaged":
+        _, err_payload = strategy.pull(inspection, force=force, budget_sec=0, deps=deps)
+        return EXIT_ERROR, err_payload or _sparse({"ok": False, "error": "Unmanaged installation."})
 
     if unwritable:
-        fix_paths = " ".join(
-            shlex.quote(p)
-            for p in dict.fromkeys([str(skill_dir), str(resolved_lock)] if mode == "skills_cli" else [str(repo_root or skill_dir)])
-        )
+        fix_paths = " ".join(shlex.quote(p) for p in dict.fromkeys(strategy.writable_fix_paths(inspection)))
         return EXIT_ERROR, _sparse(
             {
                 "ok": False,
                 "error": f"Skill path is not writable by current user: {', '.join(unwritable)}",
                 "error_class": "permission",
                 "requires_human": True,
-                "install_mode": mode,
+                "install_mode": inspection.mode,
                 "unwritable_paths": unwritable,
                 "hint": f'Fix ownership first: sudo chown -R "$(id -un):$(id -gn)" {fix_paths}',
             }
         )
 
-    runner = command_runner or (lambda argv, t, env: _run_subprocess_bounded(argv, timeout=t, env=env))
-    before_commit = installed.get("commit")
-    after_commit = before_commit
-    updated = False
-    update_method = "skipped_up_to_date"
-    skill_dir_confirmed_current = False
-
-    need_pull = force or status != "up_to_date"
+    before_commit = inspection.installed.get("commit")
+    need_pull = force or inspection.status != "up_to_date"
     pre_needs_rebuild = rebuild_driver and (force or bool(driver_before.get("needs_rebuild")))
 
-    # Validate static human-blocking git preconditions before transient active_session checks.
-    gbin: str | None = None
-    if need_pull and mode == "git" and repo_root is not None:
-        gbin = (git_finder or find_git)()
-        if not gbin:
-            return EXIT_ERROR, _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": mode})
-        if git_state and git_state.get("dirty"):
-            return EXIT_ERROR, _sparse(
-                {
-                    "ok": False,
-                    "error": f"Git working tree at '{repo_root}' has uncommitted changes; refusing to auto-pull.",
-                    "error_class": "dirty_worktree",
-                    "requires_human": True,
-                    "install_mode": mode,
-                    "hint": "Commit or clean local changes before running update.",
-                }
-            )
-        cur_branch = (git_state or {}).get("branch")
-        if cur_branch != UPSTREAM_BRANCH:
-            return EXIT_ERROR, _sparse(
-                {
-                    "ok": False,
-                    "error": f"Git checkout at '{repo_root}' is on branch '{cur_branch or 'unknown'}' (expected '{UPSTREAM_BRANCH}').",
-                    "error_class": "config",
-                    "requires_human": True,
-                    "install_mode": mode,
-                    "hint": f"Switch to '{UPSTREAM_BRANCH}' before running update.",
-                }
-            )
+    static_err = strategy.preflight_error(inspection, need_pull=need_pull, deps=deps)
+    if static_err is not None:
+        return EXIT_ERROR, static_err
 
     if (need_pull or pre_needs_rebuild) and not force:
-        active_desktop = (active_sessions_probe or _default_active_desktop_sessions)()
+        active_desktop = deps.active_sessions_probe()
         if active_desktop:
             return EXIT_ERROR, _sparse(
                 {
@@ -533,77 +813,19 @@ def execute_update(
                 }
             )
 
+    pull_outcome = PullOutcome(updated=False, after_commit=before_commit, method="skipped_up_to_date")
     if need_pull:
-        pull_budget = _remaining()
+        pull_budget = budget.remaining()
         if pull_budget is None:
             return EXIT_ERROR, _sparse({"ok": False, "error": f"Update timed out after {timeout}s.", "error_class": "timeout", "retryable": True})
-
-        if mode == "git" and repo_root is not None and gbin is not None:
-            argv = [gbin, "-C", str(repo_root), "pull", "--ff-only", "origin", UPSTREAM_BRANCH]
-            rc, out, err = runner(argv, pull_budget, _git_env())
-            if rc != 0:
-                return EXIT_ERROR, _sparse(
-                    {
-                        "ok": False,
-                        "error": f"git pull --ff-only failed (exit {rc}): {(err or out).strip()[:300]}",
-                        "error_class": "timeout" if rc == 124 else "update_failed",
-                        "retryable": rc == 124,
-                        "install_mode": mode,
-                        "hint": "Check network access or resolve diverged history manually.",
-                    }
-                )
-            after_state = (git_probe or read_git_repo_state)(repo_root)
-            after_commit = after_state.get("commit")
-            updated = (after_commit != before_commit) if (before_commit and after_commit) else True
-            update_method = "git_pull_ff_only"
-        elif mode == "skills_cli":
-            srun = (skills_runner_finder or find_skills_runner)()
-            if not srun:
-                return EXIT_ERROR, _sparse(
-                    {
-                        "ok": False,
-                        "error": "Neither 'skills' nor 'npx' was found in PATH.",
-                        "error_class": "config",
-                        "requires_human": True,
-                        "install_mode": mode,
-                        "hint": f"Install Node.js/npm or update manually via: {INSTALL_COMMAND}",
-                    }
-                )
-            if force:
-                argv = [*srun, "add", UPSTREAM_REPO, "--skill", SKILL_NAME, "-g", "-y"]
-                update_method = "skills_add_reinstall"
-            else:
-                argv = [*srun, "update", SKILL_NAME, "-g", "-y", "--json"]
-                update_method = "skills_update"
-            rc, out, err = runner(argv, pull_budget, None)
-            cli_status = _parse_skills_cli_json_status(out)
-            combined_low = f"{out}\n{err}".lower()
-            # `skills update` may exit 0 even when printing "Failed to update N skill(s)"; fail closed.
-            if rc != 0 or cli_status in ("failed", "error") or "failed to update" in combined_low:
-                return EXIT_ERROR, _sparse(
-                    {
-                        "ok": False,
-                        "error": f"skills CLI update failed (exit {rc}): {(err or out).strip()[:300]}",
-                        "error_class": "timeout" if rc == 124 else "update_failed",
-                        "retryable": True,
-                        "install_mode": mode,
-                        "hint": f"Retry manually: {INSTALL_COMMAND}",
-                    }
-                )
-            after_info = read_installed_skill_info(resolved_lock)
-            after_commit = after_info.get("commit")
-            if before_commit and after_commit and after_commit == before_commit:
-                updated = False
-                # Only treat as confirmed current when skills CLI explicitly reports up_to_date/skipped (never on parse failure).
-                if not force and (cli_status in ("up_to_date", "skipped") or "up to date" in (out or "").lower()):
-                    skill_dir_confirmed_current = True
-            else:
-                updated = True
+        res_outcome, pull_err = strategy.pull(inspection, force=force, budget_sec=pull_budget, deps=deps)
+        if pull_err is not None or res_outcome is None:
+            return EXIT_ERROR, pull_err or _sparse({"ok": False, "error": "Update pull failed."})
+        pull_outcome = res_outcome
 
     driver_result: dict[str, Any] = {"attempted": False, "ok": True, "rebuilt": False}
-    should_rebuild = rebuild_driver and (updated or force or bool(driver_before.get("needs_rebuild")))
-    if should_rebuild:
-        drv_budget = _remaining(180)
+    if rebuild_driver and (pull_outcome.updated or force or bool(driver_before.get("needs_rebuild"))):
+        drv_budget = budget.remaining(180)
         if drv_budget is None:
             return EXIT_ERROR, _sparse(
                 {
@@ -611,24 +833,23 @@ def execute_update(
                     "error": f"Update budget ({timeout}s) exhausted before driver rebuild.",
                     "error_class": "timeout",
                     "retryable": True,
-                    "updated": updated,
+                    "updated": pull_outcome.updated,
                     "before_commit": before_commit,
-                    "after_commit": after_commit,
+                    "after_commit": pull_outcome.after_commit,
                 },
                 keep=("ok", "updated"),
             )
-        rebuilder = driver_rebuilder or (lambda sp, t, f: _run_fresh_driver_rebuild(sp, t, force=f))
-        driver_result = rebuilder(resolved_script, drv_budget, force)
+        driver_result = deps.driver_rebuilder(resolved_script, drv_budget, force)
         if not driver_result.get("ok"):
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
                     "error": f"Driver rebuild failed: {driver_result.get('detail', '')}",
                     "error_class": "driver_build_failed",
-                    "install_mode": mode,
-                    "updated": updated,
+                    "install_mode": inspection.mode,
+                    "updated": pull_outcome.updated,
                     "before_commit": before_commit,
-                    "after_commit": after_commit,
+                    "after_commit": pull_outcome.after_commit,
                     "driver_rebuild": driver_result,
                 },
                 keep=("ok", "updated"),
@@ -636,7 +857,7 @@ def execute_update(
 
     self_test_result: dict[str, Any] | None = None
     if run_self_test:
-        st_budget = _remaining(120)
+        st_budget = budget.remaining(120)
         if st_budget is None:
             return EXIT_ERROR, _sparse(
                 {
@@ -644,46 +865,48 @@ def execute_update(
                     "error": f"Update budget ({timeout}s) exhausted before self-test.",
                     "error_class": "timeout",
                     "retryable": True,
-                    "updated": updated,
+                    "updated": pull_outcome.updated,
                     "before_commit": before_commit,
-                    "after_commit": after_commit,
+                    "after_commit": pull_outcome.after_commit,
                 },
                 keep=("ok", "updated"),
             )
-        self_test_result = (self_tester or _run_fresh_self_test)(resolved_script, st_budget)
+        self_test_result = deps.self_tester(resolved_script, st_budget)
         if not self_test_result.get("ok"):
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
                     "error": "Post-update self-test failed.",
                     "error_class": "self_test_failed",
-                    "install_mode": mode,
-                    "updated": updated,
+                    "install_mode": inspection.mode,
+                    "updated": pull_outcome.updated,
                     "before_commit": before_commit,
-                    "after_commit": after_commit,
+                    "after_commit": pull_outcome.after_commit,
                     "self_test": self_test_result,
                 },
                 keep=("ok", "updated"),
             )
 
-    final_status = resolve_version_status(after_commit, remote.get("commit"))
+    final_status = resolve_version_status(pull_outcome.after_commit, remote.get("commit"))
     repo_head_ahead_other_skills = False
-    if skill_dir_confirmed_current:
+    if pull_outcome.skill_dir_confirmed_current:
         final_status = "up_to_date"
-        repo_head_ahead_other_skills = bool(remote.get("commit") and after_commit and remote.get("commit") != after_commit)
-    elif updated and final_status == "unverified":
+        repo_head_ahead_other_skills = bool(
+            remote.get("commit") and pull_outcome.after_commit and remote.get("commit") != pull_outcome.after_commit
+        )
+    elif pull_outcome.updated and final_status == "unverified":
         final_status = "up_to_date"
 
     return EXIT_OK, _sparse(
         {
             "ok": True,
-            "install_mode": mode,
-            "method": update_method,
-            "updated": updated,
+            "install_mode": inspection.mode,
+            "method": pull_outcome.method,
+            "updated": pull_outcome.updated,
             "status": final_status,
             "repo_head_ahead_other_skills": repo_head_ahead_other_skills or None,
             "before_commit": before_commit,
-            "after_commit": after_commit,
+            "after_commit": pull_outcome.after_commit,
             "remote_commit": remote.get("commit"),
             "driver_rebuilt": bool(driver_result.get("rebuilt")),
             "self_test": self_test_result,
