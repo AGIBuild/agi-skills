@@ -1,4 +1,4 @@
-"""Hardened optional Headless CLI fallback transport (--transport cli).
+"""Hardened optional Headless CLI fallback transport (--transport cli) using Strategy + Registry.
 
 Safety & reliability invariants:
 - Defaults to permission='read-only' across all targets (no silent writes).
@@ -20,12 +20,11 @@ import subprocess
 import sys
 import time
 import uuid
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
 from .models import (
-    ALL_CLI_TARGETS,
-    CLI_TIER1_TARGETS,
     EXIT_ERROR,
     EXIT_TIMEOUT,
     PERMISSIONS,
@@ -35,15 +34,6 @@ from .models import (
 # Verified Copilot permission rule syntax (`copilot help permissions`):
 #   shell | shell(cmd) | write | write(path) | read | read(path) | url | url(pat) | memory | <mcp-server> | <mcp-server>(<tool>)
 _COPILOT_RULE_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\([^()\n]+\))?$")
-
-
-def target_binary_name(target: str) -> str:
-    return {
-        "cursor": "cursor-agent",
-        "copilot": "copilot",
-        "claude": "claude",
-        "codex": "codex",
-    }[target]
 
 
 def find_binary(name: str) -> str | None:
@@ -74,16 +64,16 @@ def probe_version(binary: str) -> str | None:
 
 
 def validate_copilot_deny_rule(rule: str) -> tuple[bool, str | None]:
-    r = rule.strip()
-    if not r:
+    clean = rule.strip()
+    if not clean:
         return False, "Empty --deny-tool rule."
-    if ":" in r.split("(", 1)[0]:
+    if ":" in clean.split("(", 1)[0]:
         return (
             False,
             f"Invalid Copilot --deny-tool rule '{rule}': colon prefix (like 'mcp:...') is rejected by Copilot CLI. "
             "Use 'shell', 'write', 'read', 'url(...)', 'memory', or '<mcp-server-name>(<tool-name>)' (e.g. 'runlayer-plugin(execute_tool)').",
         )
-    if not _COPILOT_RULE_RE.match(r):
+    if not _COPILOT_RULE_RE.match(clean):
         return (
             False,
             f"Invalid Copilot --deny-tool rule '{rule}'. Expected 'kind' or 'kind(arg)' (see 'copilot help permissions').",
@@ -105,44 +95,76 @@ def configured_copilot_mcp_servers() -> list[str]:
     return []
 
 
-def discover_cli_targets() -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for target in ALL_CLI_TARGETS:
-        bname = target_binary_name(target)
-        bpath = find_binary(bname)
-        out[target] = {
-            "available": bpath is not None,
-            "binary": bpath,
-            "expected_command": bname,
-            "version": probe_version(bpath) if bpath else None,
-            "tier": "tier1-verified" if target in CLI_TIER1_TARGETS else "tier2-experimental",
-        }
-    return out
+def _parse_result_json_stream(raw: str, fallback_sid: str | None) -> dict[str, Any]:
+    objs = parse_json_stream(raw)
+    res = next((o for o in reversed(objs) if o.get("type") == "result"), objs[-1] if objs else None)
+    if res is None:
+        return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
+    return {
+        "target_session_id": res.get("session_id") or fallback_sid,
+        "reply": str(res.get("result") or ""),
+        "is_error": bool(res.get("is_error", False)),
+        "duration_ms": res.get("duration_ms"),
+        "usage": res.get("usage"),
+    }
 
 
-def build_cli_command(
-    *,
-    target: str,
-    binary: str,
-    workspace: str,
-    prompt: str,
-    target_session_id: str | None,
-    is_new_session: bool,
-    permission: str,
-    mcp_profile: str,
-    deny_tools: list[str],
-    add_dirs: list[str],
-    model: str | None,
-    agent: str | None,
-) -> tuple[list[str], list[str], str | None]:
-    """Return (argv, warnings, resolved_session_id_hint). Raises ValueError on invalid rules."""
-    if permission not in PERMISSIONS:
-        raise ValueError(f"Unsupported permission '{permission}'. Choose from: {', '.join(PERMISSIONS)}.")
+class CliTargetAdapter(ABC):
+    """Strategy interface encapsulating one headless CLI target's command builder, rules, and parser."""
 
-    warnings: list[str] = []
-    sid_hint = target_session_id
+    key: str
+    binary_name: str
+    tier: str
+    aliases: tuple[str, ...] = ()
+    uses_workspace_cwd: bool = False
 
-    if target == "cursor":
+    def validate_deny_rules(self, deny_tools: list[str]) -> None:
+        return None
+
+    @abstractmethod
+    def build_command(
+        self,
+        *,
+        binary: str,
+        workspace: str,
+        prompt: str,
+        target_session_id: str | None,
+        is_new_session: bool,
+        permission: str,
+        mcp_profile: str,
+        deny_tools: list[str],
+        add_dirs: list[str],
+        model: str | None,
+        agent: str | None,
+    ) -> tuple[list[str], list[str], str | None]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def parse_output(self, raw: str, fallback_sid: str | None) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class CursorCliAdapter(CliTargetAdapter):
+    key = "cursor"
+    binary_name = "cursor-agent"
+    tier = "tier1-verified"
+
+    def build_command(
+        self,
+        *,
+        binary: str,
+        workspace: str,
+        prompt: str,
+        target_session_id: str | None,
+        is_new_session: bool,
+        permission: str,
+        mcp_profile: str,
+        deny_tools: list[str],
+        add_dirs: list[str],
+        model: str | None,
+        agent: str | None,
+    ) -> tuple[list[str], list[str], str | None]:
+        warnings: list[str] = []
         cmd = [binary, "-p", "--output-format", "json", "--workspace", workspace, "--trust"]
         if target_session_id:
             cmd += ["--resume", target_session_id]
@@ -150,29 +172,54 @@ def build_cli_command(
             cmd += ["--mode", "ask"]
         elif permission == "full":
             cmd.append("--force")
-        else:
-            # workspace-write: default agent mode without --force
-            pass
         if mcp_profile == "default" and permission != "read-only":
             cmd.append("--approve-mcps")
         if model:
             cmd += ["--model", model]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
+        for directory in add_dirs:
+            cmd += ["--add-dir", directory]
         if deny_tools:
-            warnings.append("cursor-agent CLI does not support --deny-tool; enforce granular write blocks via hooks or --permission read-only.")
+            warnings.append(
+                "cursor-agent CLI does not support --deny-tool; enforce granular write blocks via hooks or --permission read-only."
+            )
         if agent:
             warnings.append("cursor-agent CLI does not accept --agent; specify persona in prompt.")
-        # Always terminate options with '--' so prompts starting with '-' are never parsed as flags
         cmd += ["--", prompt]
-        return cmd, warnings, sid_hint
+        return cmd, warnings, target_session_id
 
-    if target == "copilot":
+    def parse_output(self, raw: str, fallback_sid: str | None) -> dict[str, Any]:
+        return _parse_result_json_stream(raw, fallback_sid)
+
+
+class CopilotCliAdapter(CliTargetAdapter):
+    key = "copilot"
+    binary_name = "copilot"
+    tier = "tier1-verified"
+    aliases = ("vscode",)
+
+    def validate_deny_rules(self, deny_tools: list[str]) -> None:
         for rule in deny_tools:
             valid, err = validate_copilot_deny_rule(rule)
             if not valid:
                 raise ValueError(err or f"Invalid rule: {rule}")
 
+    def build_command(
+        self,
+        *,
+        binary: str,
+        workspace: str,
+        prompt: str,
+        target_session_id: str | None,
+        is_new_session: bool,
+        permission: str,
+        mcp_profile: str,
+        deny_tools: list[str],
+        add_dirs: list[str],
+        model: str | None,
+        agent: str | None,
+    ) -> tuple[list[str], list[str], str | None]:
+        self.validate_deny_rules(deny_tools)
+        sid_hint = target_session_id
         cmd = [binary, "-C", workspace, "--output-format", "json", "--no-ask-user"]
         if is_new_session:
             sid_hint = target_session_id or str(uuid.uuid4())
@@ -198,13 +245,79 @@ def build_cli_command(
             cmd += ["--model", model]
         if agent:
             cmd += ["--agent", agent]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
+        for directory in add_dirs:
+            cmd += ["--add-dir", directory]
         cmd += ["-p", prompt]
-        return cmd, warnings, sid_hint
+        return cmd, [], sid_hint
 
-    if target == "claude":
-        warnings.append("claude CLI target is Tier 2 experimental (unverified on this host).")
+    def parse_output(self, raw: str, fallback_sid: str | None) -> dict[str, Any]:
+        objs = parse_json_stream(raw)
+        if not objs:
+            return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
+
+        sid = fallback_sid
+        model = None
+        usage = None
+        exit_ev = None
+        finals: list[str] = []
+        all_msgs: list[str] = []
+        deltas: list[str] = []
+
+        for obj in objs:
+            ev_type = obj.get("type")
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            if ev_type == "session.start" and data.get("sessionId"):
+                sid = str(data["sessionId"])
+            elif ev_type == "result":
+                if obj.get("sessionId"):
+                    sid = str(obj["sessionId"])
+                if obj.get("usage") is not None:
+                    usage = obj.get("usage")
+                if obj.get("exitCode") is not None:
+                    exit_ev = obj.get("exitCode")
+            elif ev_type == "assistant.message":
+                if data.get("model"):
+                    model = str(data["model"])
+                content = data.get("content")
+                if isinstance(content, str) and content.strip():
+                    all_msgs.append(content)
+                    if data.get("phase") == "final_answer":
+                        finals.append(content)
+            elif ev_type == "assistant.message_delta" and isinstance(data.get("deltaContent"), str):
+                deltas.append(data["deltaContent"])
+
+        reply = finals[-1] if finals else (all_msgs[-1] if all_msgs else "".join(deltas).strip())
+        return {
+            "target_session_id": sid,
+            "reply": reply,
+            "model": model,
+            "usage": usage,
+            "is_error": exit_ev not in (None, 0),
+        }
+
+
+class ClaudeCliAdapter(CliTargetAdapter):
+    key = "claude"
+    binary_name = "claude"
+    tier = "tier2-experimental"
+    uses_workspace_cwd = True
+
+    def build_command(
+        self,
+        *,
+        binary: str,
+        workspace: str,
+        prompt: str,
+        target_session_id: str | None,
+        is_new_session: bool,
+        permission: str,
+        mcp_profile: str,
+        deny_tools: list[str],
+        add_dirs: list[str],
+        model: str | None,
+        agent: str | None,
+    ) -> tuple[list[str], list[str], str | None]:
+        warnings = ["claude CLI target is Tier 2 experimental (unverified on this host)."]
         cmd = [binary, "-p", prompt, "--output-format", "json"]
         if target_session_id:
             cmd += ["--resume", target_session_id]
@@ -216,14 +329,37 @@ def build_cli_command(
             cmd += ["--model", model]
         if agent:
             cmd += ["--agent", agent]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
+        for directory in add_dirs:
+            cmd += ["--add-dir", directory]
         if deny_tools:
             cmd += ["--disallowedTools", ",".join(deny_tools)]
-        return cmd, warnings, sid_hint
+        return cmd, warnings, target_session_id
 
-    if target == "codex":
-        warnings.append("codex CLI target is Tier 2 experimental (unverified on this host).")
+    def parse_output(self, raw: str, fallback_sid: str | None) -> dict[str, Any]:
+        return _parse_result_json_stream(raw, fallback_sid)
+
+
+class CodexCliAdapter(CliTargetAdapter):
+    key = "codex"
+    binary_name = "codex"
+    tier = "tier2-experimental"
+
+    def build_command(
+        self,
+        *,
+        binary: str,
+        workspace: str,
+        prompt: str,
+        target_session_id: str | None,
+        is_new_session: bool,
+        permission: str,
+        mcp_profile: str,
+        deny_tools: list[str],
+        add_dirs: list[str],
+        model: str | None,
+        agent: str | None,
+    ) -> tuple[list[str], list[str], str | None]:
+        warnings = ["codex CLI target is Tier 2 experimental (unverified on this host)."]
         if target_session_id:
             cmd = [binary, "exec", "resume", target_session_id, "--json"]
         else:
@@ -234,111 +370,83 @@ def build_cli_command(
             cmd.append("--full-auto")
         if model:
             cmd += ["-m", model]
-        for d in add_dirs:
-            cmd += ["--add-dir", d]
+        for directory in add_dirs:
+            cmd += ["--add-dir", directory]
         if deny_tools:
             warnings.append("codex exec does not accept --deny-tool; rely on --permission read-only sandbox.")
         cmd += ["--", prompt]
-        return cmd, warnings, sid_hint
+        return cmd, warnings, target_session_id
 
-    raise ValueError(f"Unsupported CLI target: {target}")
-
-
-def _parse_cursor(raw: str, fallback_sid: str | None) -> dict[str, Any]:
-    objs = parse_json_stream(raw)
-    res = next((o for o in reversed(objs) if o.get("type") == "result"), objs[-1] if objs else None)
-    if res is None:
-        return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
-    return {
-        "target_session_id": res.get("session_id") or fallback_sid,
-        "reply": str(res.get("result") or ""),
-        "is_error": bool(res.get("is_error", False)),
-        "duration_ms": res.get("duration_ms"),
-        "usage": res.get("usage"),
-    }
-
-
-def _parse_copilot(raw: str, fallback_sid: str | None) -> dict[str, Any]:
-    objs = parse_json_stream(raw)
-    if not objs:
-        return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
-
-    sid = fallback_sid
-    model = None
-    usage = None
-    exit_ev = None
-    finals: list[str] = []
-    all_msgs: list[str] = []
-    deltas: list[str] = []
-
-    for o in objs:
-        t = o.get("type")
-        d = o.get("data") if isinstance(o.get("data"), dict) else {}
-        if t == "session.start" and d.get("sessionId"):
-            sid = str(d["sessionId"])
-        elif t == "result":
-            if o.get("sessionId"):
-                sid = str(o["sessionId"])
-            if o.get("usage") is not None:
-                usage = o.get("usage")
-            if o.get("exitCode") is not None:
-                exit_ev = o.get("exitCode")
-        elif t == "assistant.message":
-            if d.get("model"):
-                model = str(d["model"])
-            c = d.get("content")
-            if isinstance(c, str) and c.strip():
-                all_msgs.append(c)
-                if d.get("phase") == "final_answer":
-                    finals.append(c)
-        elif t == "assistant.message_delta" and isinstance(d.get("deltaContent"), str):
-            deltas.append(d["deltaContent"])
-
-    reply = finals[-1] if finals else (all_msgs[-1] if all_msgs else "".join(deltas).strip())
-    return {
-        "target_session_id": sid,
-        "reply": reply,
-        "model": model,
-        "usage": usage,
-        "is_error": exit_ev not in (None, 0),
-    }
+    def parse_output(self, raw: str, fallback_sid: str | None) -> dict[str, Any]:
+        objs = parse_json_stream(raw)
+        if not objs:
+            return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
+        sid = fallback_sid
+        msgs: list[str] = []
+        usage = None
+        is_err = False
+        for obj in objs:
+            ev_type = obj.get("type")
+            if ev_type == "thread.started" and obj.get("thread_id"):
+                sid = str(obj["thread_id"])
+            elif ev_type == "item.completed":
+                item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    msgs.append(item["text"])
+            elif ev_type == "turn.completed" and obj.get("usage") is not None:
+                usage = obj.get("usage")
+            elif ev_type in ("error", "turn.failed"):
+                is_err = True
+        return {"target_session_id": sid, "reply": msgs[-1] if msgs else "", "usage": usage, "is_error": is_err}
 
 
-def _parse_claude(raw: str, fallback_sid: str | None) -> dict[str, Any]:
-    objs = parse_json_stream(raw)
-    res = next((o for o in reversed(objs) if o.get("type") == "result"), objs[-1] if objs else None)
-    if res is None:
-        return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
-    return {
-        "target_session_id": res.get("session_id") or fallback_sid,
-        "reply": str(res.get("result") or ""),
-        "is_error": bool(res.get("is_error", False)),
-        "duration_ms": res.get("duration_ms"),
-        "usage": res.get("usage"),
-    }
+class CliTargetRegistry:
+    """Registry mapping CLI target names & aliases to concrete CliTargetAdapter strategies."""
+
+    def __init__(self, adapters: tuple[CliTargetAdapter, ...] = ()) -> None:
+        self._adapters: dict[str, CliTargetAdapter] = {}
+        self._aliases: dict[str, str] = {}
+        for adapter in adapters:
+            self.register(adapter)
+
+    def register(self, adapter: CliTargetAdapter) -> None:
+        key = adapter.key.lower()
+        self._adapters[key] = adapter
+        self._aliases[key] = key
+        for alias in adapter.aliases:
+            self._aliases[alias.lower()] = key
+
+    def normalize(self, target: str) -> str:
+        low = target.lower()
+        return self._aliases.get(low, low)
+
+    def get(self, target: str) -> CliTargetAdapter:
+        key = self.normalize(target)
+        adapter = self._adapters.get(key)
+        if adapter is None:
+            raise ValueError(f"Unsupported CLI target: {target}")
+        return adapter
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._adapters.keys())
+
+    def discover_all(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, adapter in self._adapters.items():
+            bpath = find_binary(adapter.binary_name)
+            out[key] = {
+                "available": bpath is not None,
+                "binary": bpath,
+                "expected_command": adapter.binary_name,
+                "version": probe_version(bpath) if bpath else None,
+                "tier": adapter.tier,
+            }
+        return out
 
 
-def _parse_codex(raw: str, fallback_sid: str | None) -> dict[str, Any]:
-    objs = parse_json_stream(raw)
-    if not objs:
-        return {"target_session_id": fallback_sid, "reply": raw.strip(), "is_error": False}
-    sid = fallback_sid
-    msgs: list[str] = []
-    usage = None
-    is_err = False
-    for o in objs:
-        t = o.get("type")
-        if t == "thread.started" and o.get("thread_id"):
-            sid = str(o["thread_id"])
-        elif t == "item.completed":
-            item = o.get("item") if isinstance(o.get("item"), dict) else {}
-            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                msgs.append(item["text"])
-        elif t == "turn.completed" and o.get("usage") is not None:
-            usage = o.get("usage")
-        elif t in ("error", "turn.failed"):
-            is_err = True
-    return {"target_session_id": sid, "reply": msgs[-1] if msgs else "", "usage": usage, "is_error": is_err}
+DEFAULT_CLI_REGISTRY = CliTargetRegistry(
+    (CursorCliAdapter(), CopilotCliAdapter(), ClaudeCliAdapter(), CodexCliAdapter())
+)
 
 
 def _kill_process_group(pid: int) -> None:
@@ -363,6 +471,48 @@ def _kill_process_group(pid: int) -> None:
         pass
 
 
+def target_binary_name(target: str) -> str:
+    return DEFAULT_CLI_REGISTRY.get(target).binary_name
+
+
+def discover_cli_targets() -> dict[str, Any]:
+    return DEFAULT_CLI_REGISTRY.discover_all()
+
+
+def build_cli_command(
+    *,
+    target: str,
+    binary: str,
+    workspace: str,
+    prompt: str,
+    target_session_id: str | None,
+    is_new_session: bool,
+    permission: str,
+    mcp_profile: str,
+    deny_tools: list[str],
+    add_dirs: list[str],
+    model: str | None,
+    agent: str | None,
+) -> tuple[list[str], list[str], str | None]:
+    """Return (argv, warnings, resolved_session_id_hint). Raises ValueError on invalid rules."""
+    if permission not in PERMISSIONS:
+        raise ValueError(f"Unsupported permission '{permission}'. Choose from: {', '.join(PERMISSIONS)}.")
+    adapter = DEFAULT_CLI_REGISTRY.get(target)
+    return adapter.build_command(
+        binary=binary,
+        workspace=workspace,
+        prompt=prompt,
+        target_session_id=target_session_id,
+        is_new_session=is_new_session,
+        permission=permission,
+        mcp_profile=mcp_profile,
+        deny_tools=deny_tools,
+        add_dirs=add_dirs,
+        model=model,
+        agent=agent,
+    )
+
+
 def cli_send_turn(
     *,
     target: str,
@@ -379,19 +529,24 @@ def cli_send_turn(
     timeout: int = 240,
     dry_run: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    bname = target_binary_name(target)
-    binary = find_binary(bname)
+    try:
+        adapter = DEFAULT_CLI_REGISTRY.get(target)
+    except ValueError as exc:
+        return EXIT_ERROR, {"ok": False, "error_class": "config", "error": str(exc)}
+
+    binary = find_binary(adapter.binary_name)
     if not binary and not dry_run:
         return EXIT_ERROR, {
             "ok": False,
-            "error": f"Target CLI '{bname}' not found on PATH.",
+            "error_class": "config",
+            "error": f"Target CLI '{adapter.binary_name}' not found on PATH.",
             "hint": "Run 'python3 scripts/agent_controller.py discover' to inspect installed desktop apps and CLIs.",
         }
 
     try:
         argv, warnings, sid_hint = build_cli_command(
-            target=target,
-            binary=binary or bname,
+            target=adapter.key,
+            binary=binary or adapter.binary_name,
             workspace=workspace,
             prompt=prompt,
             target_session_id=target_session_id,
@@ -404,16 +559,16 @@ def cli_send_turn(
             agent=agent,
         )
     except ValueError as exc:
-        return EXIT_ERROR, {"ok": False, "error": str(exc)}
+        return EXIT_ERROR, {"ok": False, "error_class": "config", "error": str(exc)}
 
-    for w in warnings:
-        print(f"WARN: {w}", file=sys.stderr)
+    for warning in warnings:
+        print(f"WARN: {warning}", file=sys.stderr)
 
     if dry_run:
         return 0, {
             "ok": True,
             "dry_run": True,
-            "target": target,
+            "target": adapter.key,
             "transport": "cli",
             "permission": permission,
             "mcp_profile": mcp_profile,
@@ -423,8 +578,8 @@ def cli_send_turn(
         }
 
     started = time.monotonic()
-    cwd = workspace if target == "claude" else None
-    proc = subprocess.Popen(
+    cwd = workspace if adapter.uses_workspace_cwd else None
+    with subprocess.Popen(
         argv,
         cwd=cwd,
         stdin=subprocess.DEVNULL,
@@ -432,47 +587,54 @@ def cli_send_turn(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-    )
-
-    try:
-        stdout_str, stderr_str = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc.pid)
+    ) as proc:
         try:
-            stdout_str, stderr_str = proc.communicate(timeout=3)
+            stdout_str, stderr_str = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            stdout_str, stderr_str = "", ""
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        parser = {"cursor": _parse_cursor, "copilot": _parse_copilot, "claude": _parse_claude, "codex": _parse_codex}[target]
-        partial_parsed = parser(stdout_str or "", sid_hint)
-        return EXIT_TIMEOUT, {
-            "ok": False,
-            "error": f"Target CLI '{target}' timed out after {timeout}s (process group terminated cleanly).",
-            "hint": "Use --mcp-profile none (Copilot) or raise --timeout; you can resume via the returned session handle.",
-            "target": target,
-            "transport": "cli",
-            "target_session_id": partial_parsed.get("target_session_id") or sid_hint,
-            "duration_ms": elapsed_ms,
-            "partial_reply": str(partial_parsed.get("reply") or "")[-1000:],
-            "partial_stdout_tail": (stdout_str or "")[-1000:],
-        }
+            _kill_process_group(proc.pid)
+            try:
+                stdout_str, stderr_str = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    stdout_str, stderr_str = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    stdout_str, stderr_str = "", ""
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            partial_parsed = adapter.parse_output(stdout_str or "", sid_hint)
+            return EXIT_TIMEOUT, {
+                "ok": False,
+                "error_class": "timeout",
+                "error": f"Target CLI '{adapter.key}' timed out after {timeout}s (process group terminated cleanly).",
+                "hint": "Use --mcp-profile none (Copilot) or raise --timeout; you can resume via the returned session handle.",
+                "target": adapter.key,
+                "transport": "cli",
+                "target_session_id": partial_parsed.get("target_session_id") or sid_hint,
+                "duration_ms": elapsed_ms,
+                "partial_reply": str(partial_parsed.get("reply") or "")[-1000:],
+                "partial_stdout_tail": (stdout_str or "")[-1000:],
+            }
+        except BaseException:
+            if proc.poll() is None:
+                _kill_process_group(proc.pid)
+            raise
+        child_rc = proc.returncode
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if stderr_str.strip():
         print(stderr_str.strip(), file=sys.stderr)
 
-    parser = {"cursor": _parse_cursor, "copilot": _parse_copilot, "claude": _parse_claude, "codex": _parse_codex}[target]
-    parsed = parser(stdout_str or "", sid_hint)
-    ok = proc.returncode == 0 and not parsed.get("is_error", False)
+    parsed = adapter.parse_output(stdout_str or "", sid_hint)
+    ok = child_rc == 0 and not parsed.get("is_error", False)
     result: dict[str, Any] = {
         "ok": ok,
-        "target": target,
+        "target": adapter.key,
         "transport": "cli",
         "permission": permission,
         "target_session_id": parsed.get("target_session_id") or sid_hint,
         "reply": str(parsed.get("reply") or ""),
         "duration_ms": parsed.get("duration_ms") or elapsed_ms,
-        "exit_code": proc.returncode,
+        "exit_code": child_rc,
     }
     if parsed.get("model"):
         result["model"] = parsed["model"]
@@ -481,5 +643,7 @@ def cli_send_turn(
     if warnings:
         result["warnings"] = warnings
     if not ok:
+        result["error_class"] = "target_error"
         result["stderr_tail"] = stderr_str.strip()[-1000:]
-    return (0 if ok else (proc.returncode if proc.returncode != 0 else EXIT_ERROR)), result
+    # Normalize non-zero child exit codes to EXIT_ERROR so child codes 2/3/4 never spoof timeout/circuit-breaker/action.
+    return (0 if ok else EXIT_ERROR), result

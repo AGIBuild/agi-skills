@@ -133,8 +133,10 @@ func axActionNames(_ el: AXUIElement) -> [String] {
 }
 
 /// Real left click at the element's center (for rows without AXPress). Needs keyboard/mouse event permission; restores the cursor.
-func clickCenter(of el: AXUIElement) {
+@discardableResult
+func clickCenter(of el: AXUIElement) -> Bool {
     let f = axWindowFrame(el)
+    guard f.width > 1 && f.height > 1 else { return false }
     let pt = CGPoint(x: f.midX, y: f.midY)
     let origin = CGEvent(source: nil)?.location ?? pt
     let src = CGEventSource(stateID: .hidSystemState)
@@ -143,6 +145,7 @@ func clickCenter(of el: AXUIElement) {
         Thread.sleep(forTimeInterval: 0.04)
     }
     CGWarpMouseCursorPosition(origin)
+    return true
 }
 
 func axWindowFrame(_ win: AXUIElement) -> CGRect {
@@ -496,15 +499,19 @@ func activateWindowAndVerifyFrontmost(app: NSRunningApplication, window: AXUIEle
         if axBool(appEl, kAXFrontmostAttribute) {
             if let fw = axAttr(appEl, kAXFocusedWindowAttribute) {
                 let fwEl = fw as! AXUIElement
-                if CFEqual(fwEl, window) || axTitle(fwEl) == axTitle(window) {
+                if CFEqual(fwEl, window) {
                     return true
                 }
-            } else {
-                return true
+                let targetFrame = axWindowFrame(window)
+                let focusedFrame = axWindowFrame(fwEl)
+                if !axTitle(window).isEmpty && axTitle(fwEl) == axTitle(window)
+                    && targetFrame.width > 1 && targetFrame == focusedFrame {
+                    return true
+                }
             }
         }
     }
-    return axBool(appEl, kAXFrontmostAttribute)
+    return false
 }
 
 func sendKey(_ keyCode: CGKeyCode, flags: CGEventFlags = []) {
@@ -712,6 +719,21 @@ struct TurnSignal {
     let completionAnchors: Int
     let tailSignature: String
     let pendingActions: [PendingAction]
+    let chatTitle: String
+
+    init(busy: Bool, promptReady: Bool, hasActiveProgress: Bool, hasBusyTail: Bool,
+         assistantCount: Int, completionAnchors: Int, tailSignature: String,
+         pendingActions: [PendingAction], chatTitle: String = "") {
+        self.busy = busy
+        self.promptReady = promptReady
+        self.hasActiveProgress = hasActiveProgress
+        self.hasBusyTail = hasBusyTail
+        self.assistantCount = assistantCount
+        self.completionAnchors = completionAnchors
+        self.tailSignature = tailSignature
+        self.pendingActions = pendingActions
+        self.chatTitle = chatTitle
+    }
 
     var blockingKeys: Set<String> {
         return Set(pendingActions.filter { $0.category == "approval" || $0.category == "question" }.map { "\($0.category):\($0.label)" })
@@ -733,6 +755,7 @@ func stripA11yHint(_ text: String) -> String {
 /// One existing conversation listed in an app's sidebar (only rows currently rendered in the AX tree).
 struct ChatItem {
     let title: String
+    let workspace: String
     let selected: Bool
     let element: AXUIElement
     /// true when the row supports AXPress; otherwise it needs a real mouse click.
@@ -1071,35 +1094,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             )
         }
 
-        let titleRoot = (spec.chatTitle.scope == "window") ? window : chat
-        let titleEl = findFirst(titleRoot, maxDepth: spec.chatTitle.maxDepth, maxNodes: spec.chatTitle.maxNodes,
-                                skip: skipFn(spec.chatTitle.skip), match: { spec.chatTitle.selector.matches($0) })
-        let chatTitle: String
-        if let te = titleEl {
-            if spec.chatTitle.source == "desc" {
-                chatTitle = axDesc(te)
-            } else if spec.chatTitle.source == "text_or_desc" {
-                let firstText = findFirst(te, maxDepth: 6, maxNodes: 30, match: {
-                    guard axRole($0) == "AXStaticText" else { return false }
-                    let v = axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !v.isEmpty && v.lowercased() != "chat" && v.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
-                }).map { axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-                if !firstText.isEmpty {
-                    chatTitle = firstText
-                } else {
-                    let rawDesc = axDesc(te)
-                    if let lastSeg = rawDesc.components(separatedBy: " / ").last?.trimmingCharacters(in: .whitespacesAndNewlines), !lastSeg.isEmpty {
-                        chatTitle = lastSeg
-                    } else {
-                        chatTitle = rawDesc
-                    }
-                }
-            } else {
-                chatTitle = axTitle(te).isEmpty ? collectCleanText(te, maxNodes: 20) : axTitle(te)
-            }
-        } else {
-            chatTitle = (spec.chatTitle.scope == "window") ? wTitle : ""
-        }
+        let chatTitle = extractChatTitle(window: window, chat: chat, fallbackWindowTitle: wTitle)
 
         let promptEl = findFirst(chat, maxDepth: spec.prompt.maxDepth, maxNodes: spec.prompt.maxNodes,
                                  skip: skipFn(spec.prompt.skip, transcript: spec.prompt.skipTranscript ?? false),
@@ -1191,6 +1186,34 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         )
     }
 
+    private func extractChatTitle(window: AXUIElement, chat: AXUIElement, fallbackWindowTitle: String = "") -> String {
+        let titleRoot = (spec.chatTitle.scope == "window") ? window : chat
+        let titleEl = findFirst(titleRoot, maxDepth: spec.chatTitle.maxDepth, maxNodes: spec.chatTitle.maxNodes,
+                                skip: skipFn(spec.chatTitle.skip), match: { spec.chatTitle.selector.matches($0) })
+        guard let te = titleEl else {
+            return (spec.chatTitle.scope == "window") ? fallbackWindowTitle : ""
+        }
+        if spec.chatTitle.source == "desc" {
+            return axDesc(te)
+        }
+        if spec.chatTitle.source == "text_or_desc" {
+            let firstText = findFirst(te, maxDepth: 6, maxNodes: 30, match: {
+                guard axRole($0) == "AXStaticText" else { return false }
+                let v = axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines)
+                return !v.isEmpty && v.lowercased() != "chat" && v.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+            }).map { axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            if !firstText.isEmpty {
+                return firstText
+            }
+            let rawDesc = axDesc(te)
+            if let lastSeg = rawDesc.components(separatedBy: " / ").last?.trimmingCharacters(in: .whitespacesAndNewlines), !lastSeg.isEmpty {
+                return lastSeg
+            }
+            return rawDesc
+        }
+        return axTitle(te).isEmpty ? collectCleanText(te, maxNodes: 20) : axTitle(te)
+    }
+
     func listChats(window: AXUIElement) -> [ChatItem] {
         let cs = spec.chats
         let searchRoot: AXUIElement
@@ -1211,26 +1234,28 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         }
 
         let chrome = Set(cs.chromeExclude)
-        let rows = containers.flatMap { c in
-            findAll(c, maxDepth: cs.maxDepth, maxNodes: cs.maxNodes) { el in
+        var out: [ChatItem] = []
+        for c in containers {
+            let wsTitle = axTitle(c).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rows = findAll(c, maxDepth: cs.maxDepth, maxNodes: cs.maxNodes) { el in
                 guard cs.rowSelector.matches(el) else { return false }
                 let d = axDesc(el)
                 if chrome.contains(d) { return false }
                 if cs.excludeDescPrefixes.contains(where: { d.hasPrefix($0) }) { return false }
                 return true
             }
-        }
-
-        return rows.map { el in
-            var title = axDesc(el)
-            for cut in cs.titleCutBefore {
-                if let range = title.range(of: cut) {
-                    title = String(title[..<range.lowerBound])
+            for el in rows {
+                var title = axDesc(el)
+                for cut in cs.titleCutBefore {
+                    if let range = title.range(of: cut) {
+                        title = String(title[..<range.lowerBound])
+                    }
                 }
+                let selected = cs.selectedClass.map { axHasClass(el, $0) } ?? false
+                out.append(ChatItem(title: title, workspace: wsTitle, selected: selected, element: el, pressable: cs.pressable))
             }
-            let selected = cs.selectedClass.map { axHasClass(el, $0) } ?? false
-            return ChatItem(title: title, selected: selected, element: el, pressable: cs.pressable)
         }
+        return out
     }
 
     func findNewChatButton(window: AXUIElement, workspaceName: String?) -> AXUIElement? {
@@ -1311,9 +1336,11 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             actions = collectPendingActions(chat: chat, transcript: nil, stopBtn: stopBtn, maxNodes: 3000)
         }
 
+        let chatTitle = extractChatTitle(window: window, chat: chat)
         let promptReady = (promptEl != nil) && !busy
         return TurnSignal(busy: busy, promptReady: promptReady, hasActiveProgress: hasActiveProgress, hasBusyTail: hasBusyTail,
-                          assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig, pendingActions: actions)
+                          assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig,
+                          pendingActions: actions, chatTitle: chatTitle)
     }
 }
 
@@ -1465,14 +1492,17 @@ struct WaitOutcome {
     let stalled: Bool
     let idleSec: Int
     let stickyStop: Bool
+    let drifted: Bool
     let snapshot: WindowSnapshot
 
-    init(completed: Bool, waitingForAction: Bool, stalled: Bool, idleSec: Int, stickyStop: Bool = false, snapshot: WindowSnapshot) {
+    init(completed: Bool, waitingForAction: Bool, stalled: Bool, idleSec: Int,
+         stickyStop: Bool = false, drifted: Bool = false, snapshot: WindowSnapshot) {
         self.completed = completed
         self.waitingForAction = waitingForAction
         self.stalled = stalled
         self.idleSec = idleSec
         self.stickyStop = stickyStop
+        self.drifted = drifted
         self.snapshot = snapshot
     }
 }
@@ -1488,7 +1518,8 @@ func waitForTurnCompletion(
     restoreFocus: Bool = true,
     waitSec: Int,
     stallTimeoutSec: Int = 120,
-    watchFile: String? = nil
+    watchFile: String? = nil,
+    expectedChat: String? = nil
 ) -> WaitOutcome {
     let startTime = Date()
     let deadline = startTime.addingTimeInterval(TimeInterval(waitSec))
@@ -1499,20 +1530,46 @@ func waitForTurnCompletion(
     var lastTailSig = beforeSignal.tailSignature
     var lastFlushTime = startTime
     var lastActivityAt = startTime
+    var lastWatchFp = fileActivityFingerprint(watchFile)
+    var lastWatchChangedAt = startTime
+    var driftedSince: Date? = nil
+    var anchorChat = (expectedChat ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if isPlaceholderChatTitle(anchorChat) && !isPlaceholderChatTitle(beforeSignal.chatTitle) {
+        anchorChat = beforeSignal.chatTitle
+    }
     let beforeBlockingIds = beforeSignal.blockingKeys
     let stickyStopIdleSec: TimeInterval = 15.0
+    let driftedWatchSettleSec: TimeInterval = 8.0
 
-    func activityKey(_ sig: TurnSignal) -> String {
-        return "\(sig.busy)|\(sig.assistantCount)|\(sig.completionAnchors)|\(sig.tailSignature)|\(sig.blockingKeys.count)|\(fileActivityFingerprint(watchFile))"
+    func updateWatchActivity(_ now: Date) -> String {
+        let fp = fileActivityFingerprint(watchFile)
+        if fp != lastWatchFp {
+            lastWatchFp = fp
+            lastWatchChangedAt = now
+            lastActivityAt = now
+        }
+        return fp
     }
-    var lastActivityKey = activityKey(beforeSignal)
+
+    func activityKey(_ sig: TurnSignal, watchFp: String) -> String {
+        return "\(sig.busy)|\(sig.assistantCount)|\(sig.completionAnchors)|\(sig.tailSignature)|\(sig.blockingKeys.count)|\(watchFp)"
+    }
+    var lastActivityKey = activityKey(beforeSignal, watchFp: lastWatchFp)
 
     func noteActivity(_ sig: TurnSignal, now: Date) {
-        let key = activityKey(sig)
+        let wfp = updateWatchActivity(now)
+        let key = activityKey(sig, watchFp: wfp)
         if key != lastActivityKey {
             lastActivityKey = key
             lastActivityAt = now
         }
+    }
+
+    func isWindowDrifted(_ sig: TurnSignal) -> Bool {
+        if isPlaceholderChatTitle(anchorChat) { return false }
+        let cur = sig.chatTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cur.isEmpty { return false }
+        return !chatTitlesMatch(cur, anchorChat)
     }
 
     func hasReplyIn(_ sig: TurnSignal) -> Bool {
@@ -1522,9 +1579,15 @@ func waitForTurnCompletion(
     }
 
     // An empty response row is not an end signal: VS Code adds it before the Stop button appears.
-    // Require real reply text, or a busy -> idle transition (covers errored/empty turns).
-    func turnEnded(_ sig: TurnSignal) -> Bool {
-        return !sig.busy && sig.promptReady && (sawBusy || hasReplyIn(sig))
+    // Also refuse an empty-DOM busy->idle transition while the bound session's watchFile is still actively updating
+    // (guards against user clicking "New Chat" during Turn 1 before the chat auto-titles).
+    func turnEnded(_ sig: TurnSignal, now: Date) -> Bool {
+        if sig.busy || !sig.promptReady { return false }
+        if !sawBusy && !hasReplyIn(sig) { return false }
+        if sig.tailSignature.isEmpty && watchFile != nil && now.timeIntervalSince(lastWatchChangedAt) < driftedWatchSettleSec {
+            return false
+        }
+        return true
     }
 
     func settleThreshold(for sig: TurnSignal) -> TimeInterval {
@@ -1537,6 +1600,48 @@ func waitForTurnCompletion(
     while Date() < deadline {
         var sig = adapter.inspectTurnSignal(window: window)
         let now = Date()
+
+        func evaluateDrift(at ts: Date) -> WaitOutcome? {
+            _ = updateWatchActivity(ts)
+            stableSince = nil
+            blockingSince = nil
+            if driftedSince == nil { driftedSince = ts }
+            let watchIdle = ts.timeIntervalSince(lastWatchChangedAt)
+            let driftDur = ts.timeIntervalSince(driftedSince ?? ts)
+            let shouldYield = (watchFile != nil)
+                ? (watchIdle >= driftedWatchSettleSec && driftDur >= 2.0)
+                : (driftDur >= 2.0)
+            if shouldYield {
+                return WaitOutcome(completed: false, waitingForAction: false, stalled: false,
+                                   idleSec: Int(watchIdle), drifted: true,
+                                   snapshot: adapter.inspectWindow(app: app, window: window, index: windowIndex))
+            }
+            let idle = ts.timeIntervalSince(lastActivityAt)
+            if stallTimeoutSec > 0 && idle >= TimeInterval(stallTimeoutSec) {
+                return WaitOutcome(completed: false, waitingForAction: false, stalled: true,
+                                   idleSec: Int(idle), drifted: true,
+                                   snapshot: adapter.inspectWindow(app: app, window: window, index: windowIndex))
+            }
+            return nil
+        }
+
+        // Latch real auto-generated chat title on Turn 1 while the bound turn is active
+        if isPlaceholderChatTitle(anchorChat) && !isPlaceholderChatTitle(sig.chatTitle) && (sig.busy || hasReplyIn(sig)) {
+            anchorChat = sig.chatTitle
+        }
+
+        // Drift guard: if the user switched the window to another chat while waiting,
+        // NEVER treat the other chat's idle DOM or cards as this session's completion.
+        // Also keep tracking an already-detected drift on minimized/occluded windows whose collapsed AX title is empty.
+        if isWindowDrifted(sig) || (driftedSince != nil && isPlaceholderChatTitle(sig.chatTitle)) {
+            if let driftOut = evaluateDrift(at: now) {
+                return driftOut
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(interval))
+            interval = min(interval * 1.35, 0.90)
+            continue
+        }
+        driftedSince = nil
         noteActivity(sig, now: now)
 
         // Early exit if a NEW approval/question card appeared
@@ -1550,7 +1655,7 @@ func waitForTurnCompletion(
 
         // Chromium/Electron suspends AX DOM repaints when 100% occluded or minimized.
         // Periodically perform a brief visibility flush so DOM completion surfaces promptly, then restore window stack.
-        if now.timeIntervalSince(lastFlushTime) >= 3.0 && (!hasReplyIn(sig) || sig.busy) {
+        if driftedSince == nil && now.timeIntervalSince(lastFlushTime) >= 3.0 && (!hasReplyIn(sig) || sig.busy) {
             let geom = inspectWindowGeometry(app: app, window: window)
             if geom.minimized || geom.occlusionRatio >= 0.90 {
                 lastFlushTime = now
@@ -1564,7 +1669,20 @@ func waitForTurnCompletion(
                 }
                 let flushed = adapter.inspectTurnSignal(window: window)
                 sig = flushed
-                noteActivity(flushed, now: Date())
+                let flushNow = Date()
+                if isWindowDrifted(flushed) {
+                    if restoreFocus {
+                        if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
+                        restoreCtx?.restoreFocusNow()
+                    }
+                    if let driftOut = evaluateDrift(at: flushNow) {
+                        return driftOut
+                    }
+                    RunLoop.current.run(until: Date().addingTimeInterval(interval))
+                    interval = min(interval * 1.35, 0.90)
+                    continue
+                }
+                noteActivity(flushed, now: flushNow)
                 if flushed.busy { sawBusy = true }
 
                 if !flushed.blockingKeys.subtracting(beforeBlockingIds).isEmpty && !flushed.busy {
@@ -1576,10 +1694,10 @@ func waitForTurnCompletion(
                     return WaitOutcome(completed: false, waitingForAction: true, stalled: false, idleSec: 0, snapshot: finalSnap)
                 }
 
-                if turnEnded(flushed) {
+                if turnEnded(flushed, now: flushNow) {
                     RunLoop.current.run(until: Date().addingTimeInterval(settleThreshold(for: flushed)))
                     let settled = adapter.inspectTurnSignal(window: window)
-                    if !settled.busy && settled.promptReady && settled.tailSignature == flushed.tailSignature {
+                    if !isWindowDrifted(settled) && !settled.busy && settled.promptReady && settled.tailSignature == flushed.tailSignature {
                         let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
                         if restoreFocus {
                             if wasMinNow { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, true as CFBoolean) }
@@ -1600,7 +1718,7 @@ func waitForTurnCompletion(
             }
         }
 
-        if turnEnded(sig) {
+        if turnEnded(sig, now: now) {
             if sig.tailSignature == lastTailSig {
                 if let since = stableSince {
                     if Date().timeIntervalSince(since) >= settleThreshold(for: sig) {
@@ -1719,7 +1837,14 @@ func chatTitlesMatch(_ actual: String, _ expected: String) -> Bool {
     if e.isEmpty || a.isEmpty { return false }
     if a == e { return true }
     if isPlaceholderChatTitle(a) { return false }
-    return a.contains(e) || e.contains(a)
+    func stripEllipsis(_ s: String) -> String? {
+        if s.hasSuffix("...") { return String(s.dropLast(3)).trimmingCharacters(in: .whitespaces) }
+        if s.hasSuffix("…") { return String(s.dropLast(1)).trimmingCharacters(in: .whitespaces) }
+        return nil
+    }
+    if let aPrefix = stripEllipsis(a), aPrefix.count >= 6, e.hasPrefix(aPrefix) { return true }
+    if let ePrefix = stripEllipsis(e), ePrefix.count >= 6, a.hasPrefix(ePrefix) { return true }
+    return false
 }
 
 struct OpenChatOutcome {
@@ -1733,15 +1858,94 @@ struct OpenChatOutcome {
     let extra: [String: Any]
 }
 
+func normalizeAlnum(_ text: String) -> String {
+    let lower = text.lowercased()
+    return String(lower.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+}
+
+func snapshotMatchesTurnNeedle(_ snap: WindowSnapshot, _ needle: String) -> Bool {
+    let normNeedle = normalizeAlnum(String(needle.prefix(64)))
+    if normNeedle.count < 4 { return true }
+    let targetSlice = normNeedle.count > 48 ? String(normNeedle.prefix(48)) : normNeedle
+    // Prefer visible user turns (from bottom up, immune to top-truncation in long chats)
+    for t in snap.turns.reversed() where t.role == "user" {
+        if normalizeAlnum(t.text).contains(targetSlice) { return true }
+    }
+    for t in snap.turns.reversed() {
+        if normalizeAlnum(t.text).contains(targetSlice) { return true }
+    }
+    return false
+}
+
+func restoreWindowStateIfNeeded(_ restoreCtx: WindowRestoreContext, window: AXUIElement, restoreFocus: Bool) {
+    guard restoreFocus else { return }
+    if restoreCtx.wasMinimized && !axBool(window, kAXMinimizedAttribute) {
+        restoreCtx.restoreMinimizedAndHidden()
+        restoreCtx.restoreFocusNow()
+    } else if restoreCtx.wasHidden {
+        restoreCtx.restoreMinimizedAndHidden()
+        restoreCtx.restoreFocusNow()
+    }
+}
+
+func recoverMinimizedWindowIfNeeded(
+    adapter: DesktopAppAdapter,
+    app: NSRunningApplication,
+    window: AXUIElement,
+    snap: WindowSnapshot,
+    restoreCtx: WindowRestoreContext,
+    allowFocusFallback: Bool,
+    expectedChat: String? = nil
+) -> (snapshot: WindowSnapshot, recovered: Bool) {
+    let needsChatTitle = snap.chatTitle.isEmpty && !isPlaceholderChatTitle(expectedChat ?? "")
+    let needsRecovery = (!snap.hasChatPanel || snap.promptElement == nil || needsChatTitle)
+        && (restoreCtx.wasMinimized || restoreCtx.wasHidden)
+    guard needsRecovery else { return (snap, false) }
+    if !allowFocusFallback {
+        fail("Minimized/hidden window '\(snap.windowTitle)' did not expose prompt input and --no-focus-fallback was set.")
+    }
+    _ = activateWindowAndVerifyFrontmost(app: app, window: window)
+    Thread.sleep(forTimeInterval: 0.35)
+    return (adapter.inspectWindow(app: app, window: window, index: snap.windowIndex), true)
+}
+
 func openChatInWindow(
     adapter: DesktopAppAdapter,
     app: NSRunningApplication,
     window: AXUIElement,
     snap: WindowSnapshot,
     query: String,
+    workspace: String? = nil,
+    rank: Int? = nil,
+    forceSwitch: Bool = false,
+    verifyTurn: String? = nil,
     restoreFocus: Bool
 ) -> OpenChatOutcome {
-    let items = adapter.listChats(window: window)
+    let allItems = adapter.listChats(window: window)
+    var items = allItems
+    let cleanWs = (workspace ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanWs.isEmpty {
+        let hasWorkspaceLabels = allItems.contains(where: { !$0.workspace.isEmpty })
+        let wsFiltered = allItems.filter {
+            !$0.workspace.isEmpty && (
+                $0.workspace.caseInsensitiveCompare(cleanWs) == .orderedSame ||
+                $0.workspace.localizedCaseInsensitiveContains(cleanWs) ||
+                cleanWs.localizedCaseInsensitiveContains($0.workspace)
+            )
+        }
+        if hasWorkspaceLabels && wsFiltered.isEmpty {
+            return OpenChatOutcome(
+                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                error: "No chat in workspace '\(cleanWs)' matching '\(query)' in \(snap.appName) window '\(snap.windowTitle)'",
+                errorClass: "session_drifted",
+                hint: "Expand the '\(cleanWs)' workspace section in the sidebar or pass the exact workspace name.",
+                extra: ["expectedWorkspace": cleanWs, "available": Array(allItems.prefix(30).map { $0.workspace.isEmpty ? $0.title : "\($0.workspace) / \($0.title)" })]
+            )
+        }
+        if !wsFiltered.isEmpty {
+            items = wsFiltered
+        }
+    }
     let cleanQuery = query.lowercased().hasPrefix("chat:")
         ? String(query.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
         : query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1751,24 +1955,30 @@ func openChatInWindow(
         return OpenChatOutcome(
             ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
             error: "No chat matching '\(cleanQuery)' in \(snap.appName) window '\(snap.windowTitle)'",
-            errorClass: items.isEmpty ? "ui_drift" : "target_error",
+            errorClass: allItems.isEmpty ? "ui_drift" : "target_error",
             hint: "Only sidebar rows currently rendered are visible; expand the section or scroll the list, then retry. Run 'chats' to list them.",
-            extra: ["available": Array(items.prefix(30).map { $0.title })]
+            extra: ["available": Array(allItems.prefix(30).map { $0.title })]
         )
     }
+    let target: ChatItem
     if matches.count > 1 {
-        return OpenChatOutcome(
-            ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
-            error: "\(matches.count) chats match '\(cleanQuery)'",
-            errorClass: "ambiguous",
-            hint: "Pass a longer or exact --title.",
-            extra: ["candidates": matches.map { $0.title }]
-        )
+        if let r = rank, r >= 0, r < matches.count {
+            target = matches[r]
+        } else {
+            return OpenChatOutcome(
+                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                error: "\(matches.count) chats match '\(cleanQuery)'",
+                errorClass: "ambiguous",
+                hint: "Pass a longer or exact --title, or pass --workspace / --rank from session locator.",
+                extra: ["candidates": matches.map { $0.workspace.isEmpty ? $0.title : "\($0.workspace) / \($0.title)" }]
+            )
+        }
+    } else {
+        target = matches[0]
     }
-    let target = matches[0]
-    let alreadyActive = snap.chatTitle.isEmpty
+    let alreadyActive = !forceSwitch && (snap.chatTitle.isEmpty
         ? target.selected
-        : chatTitlesMatch(snap.chatTitle, target.title)
+        : chatTitlesMatch(snap.chatTitle, target.title))
     if alreadyActive {
         return OpenChatOutcome(
             ok: true, alreadyOpen: true, openedTitle: target.title, snapshot: snap,
@@ -1777,47 +1987,104 @@ func openChatInWindow(
     }
     let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: window)
     var opened = false
+    var usedMouseClick = false
+    AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
+    Thread.sleep(forTimeInterval: 0.10)
     if target.pressable {
         opened = AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
-    } else {
-        if !CGPreflightPostEventAccess() {
-            return OpenChatOutcome(
-                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
-                error: "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
-                errorClass: "permission",
-                hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
-                extra: [:]
-            )
-        }
-        guard activateWindowAndVerifyFrontmost(app: app, window: window) else {
-            return OpenChatOutcome(
-                ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
-                error: "Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.",
-                errorClass: "target_error", hint: nil, extra: [:]
-            )
-        }
-        AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
-        Thread.sleep(forTimeInterval: 0.25)
-        let titleClickTarget = findFirst(target.element, maxDepth: 6, maxNodes: 20, match: {
-            guard axRole($0) == "AXStaticText" else { return false }
-            let f = axWindowFrame($0)
-            return f.width > 4 && f.height > 4 && !axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        })
-        clickCenter(of: titleClickTarget ?? target.element)
-        opened = true
     }
+
+    let trimmedVerify = (verifyTurn ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    func didSwitchChat(_ candidate: WindowSnapshot) -> Bool {
+        guard chatTitlesMatch(candidate.chatTitle, target.title) else { return false }
+        if !forceSwitch { return true }
+        if !trimmedVerify.isEmpty {
+            return !candidate.turns.isEmpty && snapshotMatchesTurnNeedle(candidate, trimmedVerify)
+        }
+        return candidate.latestReply != snap.latestReply || candidate.turns.count != snap.turns.count
+    }
+
     var after = snap
     var switched = false
-    for attempt in 0..<15 {
-        Thread.sleep(forTimeInterval: 0.2)
-        after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
-        if chatTitlesMatch(after.chatTitle, target.title) { switched = true; break }
-        if attempt == 4 && !target.pressable {
-            // Nested or previously-selected monaco-list rows may focus on single click without activating; Return opens the focused row.
-            sendKey(36)
+    if opened {
+        let maxAttempts = forceSwitch ? 6 : 8
+        for _ in 0..<maxAttempts {
+            Thread.sleep(forTimeInterval: 0.18)
+            after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+            if didSwitchChat(after) {
+                switched = true
+                break
+            }
         }
     }
-    if restoreFocus && !target.pressable {
+
+    // Fallback to real mouse click when non-pressable OR when AXPress on a scrolled-out/duplicate row did not switch chats
+    if !switched || (forceSwitch && !target.pressable) {
+        if !CGPreflightPostEventAccess() {
+            if !target.pressable {
+                return OpenChatOutcome(
+                    ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                    error: "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
+                    errorClass: "permission",
+                    hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
+                    extra: [:]
+                )
+            }
+        } else if activateWindowAndVerifyFrontmost(app: app, window: window) {
+            usedMouseClick = true
+            // Re-acquire the row AX element after window activation/unminimize so stale handles never click at (0,0).
+            var clickRowEl = target.element
+            let freshItems = adapter.listChats(window: window)
+            let freshFiltered: [ChatItem]
+            if !cleanWs.isEmpty {
+                let f = freshItems.filter {
+                    !$0.workspace.isEmpty && (
+                        $0.workspace.caseInsensitiveCompare(cleanWs) == .orderedSame ||
+                        $0.workspace.localizedCaseInsensitiveContains(cleanWs) ||
+                        cleanWs.localizedCaseInsensitiveContains($0.workspace)
+                    )
+                }
+                freshFiltered = f.isEmpty ? freshItems : f
+            } else {
+                freshFiltered = freshItems
+            }
+            let freshMatches = freshFiltered.filter { $0.title.caseInsensitiveCompare(target.title) == .orderedSame }
+            if let r = rank, r >= 0, r < freshMatches.count {
+                clickRowEl = freshMatches[r].element
+            } else if let first = freshMatches.first {
+                clickRowEl = first.element
+            }
+
+            AXUIElementPerformAction(clickRowEl, "AXScrollToVisible" as CFString)
+            Thread.sleep(forTimeInterval: 0.25)
+            let titleClickTarget = findFirst(clickRowEl, maxDepth: 6, maxNodes: 20, match: {
+                guard axRole($0) == "AXStaticText" else { return false }
+                let f = axWindowFrame($0)
+                return f.width > 4 && f.height > 4 && !axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
+            if clickCenter(of: titleClickTarget ?? clickRowEl) {
+                opened = true
+                for attempt in 0..<12 {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+                    if didSwitchChat(after) { switched = true; break }
+                    if attempt == 4 && !target.pressable {
+                        sendKey(36)
+                    }
+                }
+            }
+        } else {
+            restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
+            if !target.pressable {
+                return OpenChatOutcome(
+                    ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                    error: "Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.",
+                    errorClass: "target_error", hint: nil, extra: [:]
+                )
+            }
+        }
+    }
+    if restoreFocus && usedMouseClick {
         restoreCtx.restoreFocusNow()
         restoreCtx.restoreMinimizedAndHidden()
     }
@@ -1834,16 +2101,297 @@ func openChatInWindow(
     )
 }
 
+/// Shared pre-action Chat Title + Turn Fingerprint Guard used by send, wait, and click.
+func ensureExpectedChat(
+    adapter: DesktopAppAdapter,
+    app: NSRunningApplication,
+    window: AXUIElement,
+    initialSnap: WindowSnapshot,
+    expectedChat: String?,
+    expectedWorkspace: String?,
+    chatRank: Int?,
+    verifyTurn: String?,
+    restoreCtx: WindowRestoreContext,
+    restoreFocus: Bool
+) -> (snapshot: WindowSnapshot, chatRebound: Bool) {
+    var snap = initialSnap
+    var chatRebound = false
+
+    if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatTitlesMatch(snap.chatTitle, exp) {
+        let rebindRes = openChatInWindow(
+            adapter: adapter, app: app, window: window, snap: snap,
+            query: exp, workspace: expectedWorkspace, rank: chatRank, verifyTurn: verifyTurn, restoreFocus: false
+        )
+        if !rebindRes.ok {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            var driftExtra = rebindRes.extra
+            driftExtra["expectedChat"] = exp
+            driftExtra["actualChat"] = snap.chatTitle
+            if let ws = expectedWorkspace, !ws.isEmpty { driftExtra["expectedWorkspace"] = ws }
+            fail(
+                "Session drifted: expected chat '\(exp)', but window '\(snap.windowTitle)' is showing '\(snap.chatTitle)' and auto-rebind failed (\(rebindRes.error ?? "not found")).",
+                hint: "Run 'rebind --session <handle>' or switch back to '\(exp)' in the sidebar before retrying.",
+                errorClass: "session_drifted",
+                extra: driftExtra
+            )
+        }
+        snap = rebindRes.snapshot
+        chatRebound = !rebindRes.alreadyOpen
+        if chatRebound && restoreFocus {
+            restoreCtx.restoreFocusNow()
+        }
+    }
+
+    // Content fingerprint verification: catches duplicate-title chats (same sidebar title, different session!)
+    if let vt = verifyTurn, !vt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       !snap.turns.isEmpty, !snapshotMatchesTurnNeedle(snap, vt) {
+        if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatRebound {
+            let forceRes = openChatInWindow(
+                adapter: adapter, app: app, window: window, snap: snap,
+                query: exp, workspace: expectedWorkspace, rank: chatRank, forceSwitch: true, verifyTurn: vt, restoreFocus: false
+            )
+            if forceRes.ok {
+                snap = forceRes.snapshot
+                chatRebound = true
+                if restoreFocus { restoreCtx.restoreFocusNow() }
+            }
+        }
+        if !snap.turns.isEmpty && !snapshotMatchesTurnNeedle(snap, vt) {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            var driftExtra: [String: Any] = ["actualChat": snap.chatTitle, "fingerprintMismatch": true]
+            if let exp = expectedChat, !exp.isEmpty { driftExtra["expectedChat"] = exp }
+            if let ws = expectedWorkspace, !ws.isEmpty { driftExtra["expectedWorkspace"] = ws }
+            fail(
+                "Session drifted: window chat '\(snap.chatTitle)' does not match the bound session's last prompt fingerprint (possible duplicate-title chat).",
+                hint: "Switch back to the original session manually or run 'rebind --session <handle>' and verify.",
+                errorClass: "session_drifted",
+                extra: driftExtra
+            )
+        }
+    }
+
+    return (snap, chatRebound)
+}
+
 func pressSendButtonIfEnabled(_ sbtn: AXUIElement?) -> Bool {
     guard let btn = sbtn else { return false }
     if !axEnabled(btn) || axHasClass(btn, "disabled") { return false }
     return AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success
 }
 
-switch subcommand {
-case "discover":
+// MARK: - Command Options, Shared Wait Emitter & Prompt Submitter Strategy
+
+struct ChatGuardOptions {
+    let expectedChat: String?
+    let expectedWorkspace: String?
+    let chatRank: Int?
+    let verifyTurn: String?
+    let waitSec: Int
+    let stallSec: Int
+    let watchFile: String?
+    let restoreFocus: Bool
+
+    static func parse(defaultWaitSec: Int) -> ChatGuardOptions {
+        return ChatGuardOptions(
+            expectedChat: argVal("--expected-chat"),
+            expectedWorkspace: argVal("--expected-workspace"),
+            chatRank: argVal("--chat-rank").flatMap { Int($0) },
+            verifyTurn: argVal("--verify-turn"),
+            waitSec: Int(argVal("--wait") ?? "\(defaultWaitSec)") ?? defaultWaitSec,
+            stallSec: Int(argVal("--stall-timeout") ?? "120") ?? 120,
+            watchFile: argVal("--watch-file"),
+            restoreFocus: !hasFlag("--no-restore-focus")
+        )
+    }
+}
+
+func emitWaitOutcome(
+    _ outcome: WaitOutcome,
+    app: NSRunningApplication,
+    window: AXUIElement,
+    maxTurns: Int,
+    chatRebound: Bool,
+    driftMessage: String,
+    extra: [String: Any] = [:],
+    includeWindowStateAfter: Bool = false
+) -> Never {
+    let geom = inspectWindowGeometry(app: app, window: window)
+    var out = snapshotSummaryDict(outcome.snapshot, geometry: geom, maxTurns: maxTurns)
+    for (k, v) in extra { out[k] = v }
+    if includeWindowStateAfter { out["windowStateAfter"] = geom.state }
+    if chatRebound { out["chatRebound"] = true }
+    if outcome.stickyStop { out["stickyStop"] = true }
+    out["completed"] = outcome.completed
+    out["waitingForAction"] = outcome.waitingForAction
+
+    if outcome.drifted {
+        out["ok"] = false
+        out["driftedWhileWaiting"] = true
+        out["idleSec"] = outcome.idleSec
+        out["error"] = driftMessage
+        out["errorClass"] = "session_drifted"
+        emitJson(out)
+        finish(1)
+    }
+    if outcome.waitingForAction {
+        out["ok"] = true
+        emitJson(out)
+        finish(4)
+    }
+    if outcome.completed {
+        out["ok"] = true
+        emitJson(out)
+        finish(0)
+    }
+    out["ok"] = false
+    out["stalled"] = outcome.stalled
+    out["idleSec"] = outcome.idleSec
+    out["error"] = outcome.stalled ? "stalled" : "wait_timeout"
+    out["errorClass"] = outcome.stalled ? "stalled" : "timeout"
+    emitJson(out)
+    finish(2)
+}
+
+struct PromptSubmitResult {
+    let submitted: Bool
+    let sendMethod: String
+    let usedFocusFallback: Bool
+}
+
+struct PromptSubmitter {
+    let adapter: DesktopAppAdapter
+    let app: NSRunningApplication
+    let window: AXUIElement
+    let snap: WindowSnapshot
+    let promptEl: AXUIElement
+    let restoreCtx: WindowRestoreContext
+    let restoreFocus: Bool
+    let allowFocusFallback: Bool
+    let unminimizedForRecovery: Bool
+
+    func submit(payload: String, verifyNeedle: String) -> PromptSubmitResult {
+        if tryBackgroundAxSubmit(payload: payload, verifyNeedle: verifyNeedle) {
+            return PromptSubmitResult(submitted: true, sendMethod: "ax_background", usedFocusFallback: unminimizedForRecovery)
+        }
+        return submitViaFocusPaste(payload: payload, verifyNeedle: verifyNeedle)
+    }
+
+    private func tryBackgroundAxSubmit(payload: String, verifyNeedle: String) -> Bool {
+        let directSet = AXUIElementSetAttributeValue(promptEl, kAXValueAttribute as CFString, payload as CFString)
+        Thread.sleep(forTimeInterval: 0.15)
+        let curVal = axValueStr(promptEl)
+        guard directSet == .success && curVal.contains(verifyNeedle) else { return false }
+        let midSnap = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+        guard pressSendButtonIfEnabled(midSnap.sendButton) else { return false }
+        Thread.sleep(forTimeInterval: 0.25)
+        let afterVal = axValueStr(promptEl)
+        if afterVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || afterVal != curVal {
+            return true
+        }
+        // Prevent double-submit when a slow-to-clear editor already transitioned to busy.
+        return adapter.inspectTurnSignal(window: window).busy
+    }
+
+    private func submitViaFocusPaste(payload: String, verifyNeedle: String) -> PromptSubmitResult {
+        if !allowFocusFallback {
+            restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
+            fail("Background AX send did not sync with editor state and --no-focus-fallback was set.")
+        }
+        if !CGPreflightPostEventAccess() {
+            restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
+            fail(
+                "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); synthetic Cmd+V would be dropped",
+                hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
+                errorClass: "permission"
+            )
+        }
+        let sendMethod = restoreCtx.wasMinimized ? "unminimize_paste_restore" : "focus_paste_restore"
+        let becameFront = activateWindowAndVerifyFrontmost(app: app, window: window, timeout: 1.8)
+        guard becameFront else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            fail("Refused to paste: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.")
+        }
+
+        let activeSnap = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+        let activePrompt = activeSnap.promptElement ?? promptEl
+        AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
+        AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
+        Thread.sleep(forTimeInterval: 0.18)
+
+        var isFocused = axBool(activePrompt, kAXFocusedAttribute)
+        if !isFocused {
+            AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
+            AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
+            Thread.sleep(forTimeInterval: 0.18)
+            isFocused = axBool(activePrompt, kAXFocusedAttribute)
+        }
+        guard isFocused else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            fail("Refused to paste: prompt input did not report AXFocused=true in '\(snap.windowTitle)'.")
+        }
+
+        let clipBackup = ClipboardSnapshot.capture()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(payload, forType: .string)
+        sendKey(0, flags: .maskCommand) // Cmd+A
+        Thread.sleep(forTimeInterval: 0.08)
+        sendKey(9, flags: .maskCommand) // Cmd+V
+        Thread.sleep(forTimeInterval: 0.25)
+
+        var verified = false
+        let curVal = axValueStr(activePrompt)
+        if curVal.contains(verifyNeedle) {
+            verified = true
+        } else if axDesc(activePrompt).localizedCaseInsensitiveContains("not accessible") || activeSnap.appKey == "vscode" {
+            pb.clearContents()
+            Thread.sleep(forTimeInterval: 0.05)
+            sendKey(0, flags: .maskCommand) // Cmd+A
+            Thread.sleep(forTimeInterval: 0.06)
+            sendKey(8, flags: .maskCommand) // Cmd+C
+            Thread.sleep(forTimeInterval: 0.14)
+            if let readback = pb.string(forType: .string), readback.contains(verifyNeedle) {
+                verified = true
+            }
+        }
+        clipBackup.restore()
+
+        guard verified else {
+            if restoreFocus {
+                restoreCtx.restoreFocusNow()
+                restoreCtx.restoreMinimizedAndHidden()
+            }
+            fail("Pre-submit verification failed: expected '\(verifyNeedle)' in prompt input. Aborted before submitting.")
+        }
+
+        let midSnap = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+        if !pressSendButtonIfEnabled(midSnap.sendButton) {
+            sendKey(36) // Return
+        }
+        if restoreFocus {
+            Thread.sleep(forTimeInterval: 0.15)
+            restoreCtx.restoreFocusNow()
+        }
+        return PromptSubmitResult(submitted: true, sendMethod: sendMethod, usedFocusFallback: true)
+    }
+}
+
+// MARK: - Focused Command Handlers
+
+func cmdDiscover() {
     let filterApp = argVal("--app")?.lowercased()
-    // --prompt-permissions: show the native consent dialogs (also registers this app in the Settings lists).
     let axTrusted = hasFlag("--prompt-permissions")
         ? AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         : AXIsProcessTrusted()
@@ -1902,16 +2450,18 @@ case "discover":
         discOut["hint"] = "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); the paste fallback needs it. Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli."
     }
     emitJson(discOut)
+}
 
-case "status":
+func cmdStatus() {
     guard let appKey = argVal("--app") else { fail("status requires --app cursor|vscode") }
     let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     let geom = inspectWindowGeometry(app: app, window: win)
     var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
     out["ok"] = true
     emitJson(out)
+}
 
-case "read":
+func cmdRead() {
     guard let appKey = argVal("--app") else { fail("read requires --app cursor|vscode") }
     let maxTurns = Int(argVal("--turns") ?? "10") ?? 10
     let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
@@ -1924,25 +2474,47 @@ case "read":
     var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: maxTurns)
     out["ok"] = true
     emitJson(out)
+}
 
-case "chats":
+func cmdChats() {
     guard let appKey = argVal("--app") else { fail("chats requires --app cursor|vscode") }
     let (adapter, _, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     let items = adapter.listChats(window: win)
     emitJson([
         "ok": true, "app": snap.appKey, "window": snap.windowTitle, "currentChat": snap.chatTitle,
-        "chats": items.map { ["title": $0.title, "selected": $0.selected] as [String: Any] }
+        "chats": items.map { item -> [String: Any] in
+            var d: [String: Any] = ["title": item.title, "selected": item.selected]
+            if !item.workspace.isEmpty { d["workspace"] = item.workspace }
+            return d
+        }
     ])
     finish(0)
+}
 
-case "open-chat":
+func cmdOpenChat() {
     guard let appKey = argVal("--app") else { fail("open-chat requires --app cursor|vscode") }
     guard let query = argVal("--title"), !query.isEmpty else { fail("open-chat requires --title <substring>") }
+    let wsFilter = argVal("--workspace")
+    let rankFilter = argVal("--rank").flatMap { Int($0) }
+    let verifyTurn = argVal("--verify-turn")
     let restoreFocus = !hasFlag("--no-restore-focus")
     let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
-    let res = openChatInWindow(adapter: adapter, app: app, window: win, snap: snap, query: query, restoreFocus: restoreFocus)
+    let forceSw = (verifyTurn != nil && !snap.turns.isEmpty && !snapshotMatchesTurnNeedle(snap, verifyTurn!))
+    let res = openChatInWindow(
+        adapter: adapter, app: app, window: win, snap: snap,
+        query: query, workspace: wsFilter, rank: rankFilter, forceSwitch: forceSw, verifyTurn: verifyTurn, restoreFocus: restoreFocus
+    )
     if !res.ok {
         fail(res.error ?? "Failed to open chat '\(query)'", hint: res.hint, errorClass: res.errorClass, extra: res.extra)
+    }
+    if let vt = verifyTurn, !vt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       !res.snapshot.turns.isEmpty, !snapshotMatchesTurnNeedle(res.snapshot, vt) {
+        fail(
+            "Opened chat '\(res.openedTitle)' but its transcript did not match expected turn fingerprint.",
+            hint: "Switch back to the original session manually (duplicate-title sidebar collision).",
+            errorClass: "session_drifted",
+            extra: ["expectedChat": query, "actualChat": res.snapshot.chatTitle, "fingerprintMismatch": true]
+        )
     }
     var out = snapshotSummaryDict(res.snapshot, geometry: inspectWindowGeometry(app: app, window: win), maxTurns: 2)
     out["ok"] = true
@@ -1951,8 +2523,9 @@ case "open-chat":
     if res.alreadyOpen { out["alreadyOpen"] = true }
     emitJson(out)
     finish(0)
+}
 
-case "new-chat":
+func cmdNewChat() {
     guard let appKey = argVal("--app") else { fail("new-chat requires --app cursor|vscode") }
     let wsName = argVal("--workspace-name")
     let restoreFocus = !hasFlag("--no-restore-focus")
@@ -1964,429 +2537,304 @@ case "new-chat":
              errorClass: "ui_drift")
     }
     var pressed = (AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success)
+    var didActivate = false
     if !pressed {
+        didActivate = true
         _ = activateWindowAndVerifyFrontmost(app: app, window: win)
         Thread.sleep(forTimeInterval: 0.2)
         if let freshBtn = adapter.findNewChatButton(window: win, workspaceName: wsName) {
             pressed = (AXUIElementPerformAction(freshBtn, kAXPressAction as CFString) == .success)
         }
-        if restoreFocus {
-            restoreCtx.restoreFocusNow()
-            restoreCtx.restoreMinimizedAndHidden()
-        }
     }
     Thread.sleep(forTimeInterval: 0.45)
+    // Snapshot the newly created chat BEFORE re-minimizing so Electron's AX tree is still populated.
     let afterSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+    if didActivate && restoreFocus {
+        restoreCtx.restoreFocusNow()
+        restoreCtx.restoreMinimizedAndHidden()
+    }
     let geom = inspectWindowGeometry(app: app, window: win)
     var out = snapshotSummaryDict(afterSnap, geometry: geom, maxTurns: 2)
     out["ok"] = pressed
     out["action"] = "new-chat"
     emitJson(out)
     finish(pressed ? 0 : 1)
+}
 
-case "cancel":
+func cmdCancel() {
     guard let appKey = argVal("--app") else { fail("cancel requires --app cursor|vscode") }
-    let (_, _, _, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let opts = ChatGuardOptions.parse(defaultWaitSec: 0)
+    let (adapter, app, win, rawSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let (initialSnap, _) = recoverMinimizedWindowIfNeeded(
+        adapter: adapter, app: app, window: win, snap: rawSnap, restoreCtx: restoreCtx,
+        allowFocusFallback: true, expectedChat: opts.expectedChat
+    )
+    let (snap, chatRebound) = ensureExpectedChat(
+        adapter: adapter, app: app, window: win, initialSnap: initialSnap,
+        expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
+        verifyTurn: nil, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+    )
     guard let sb = snap.stopButton else {
-        emitJson(["ok": true, "cancelled": false, "reason": "not_busy", "app": snap.appKey, "window": snap.windowTitle])
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        var outIdle: [String: Any] = ["ok": true, "cancelled": false, "reason": "not_busy", "app": snap.appKey, "window": snap.windowTitle]
+        if chatRebound { outIdle["chatRebound"] = true }
+        emitJson(outIdle)
         finish(0)
     }
     let res = AXUIElementPerformAction(sb, kAXPressAction as CFString)
-    emitJson(["ok": res == .success, "cancelled": res == .success, "app": snap.appKey, "window": snap.windowTitle])
+    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+    var out: [String: Any] = ["ok": res == .success, "cancelled": res == .success, "app": snap.appKey, "window": snap.windowTitle]
+    if chatRebound { out["chatRebound"] = true }
+    emitJson(out)
     finish(res == .success ? 0 : 1)
+}
 
-case "click":
+func cmdClick() {
     guard let appKey = argVal("--app") else { fail("click requires --app cursor|vscode") }
     let actionId = argVal("--action-id")
     let labelQuery = argVal("--label")
     if actionId == nil && labelQuery == nil {
         fail("click requires --action-id <id> or --label <substring>")
     }
-    let waitSec = Int(argVal("--wait") ?? "0") ?? 0
-    let stallSec = Int(argVal("--stall-timeout") ?? "120") ?? 120
-    let watchFile = argVal("--watch-file")
-    let restoreFocus = !hasFlag("--no-restore-focus")
-    let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let opts = ChatGuardOptions.parse(defaultWaitSec: 0)
+    let (adapter, app, win, rawSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let (initialSnap, _) = recoverMinimizedWindowIfNeeded(
+        adapter: adapter, app: app, window: win, snap: rawSnap, restoreCtx: restoreCtx,
+        allowFocusFallback: true, expectedChat: opts.expectedChat
+    )
+    let (snap, chatRebound) = ensureExpectedChat(
+        adapter: adapter, app: app, window: win, initialSnap: initialSnap,
+        expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
+        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+    )
 
-    let targetAction: PendingAction? = snap.pendingActions.first(where: { a in
-        if let aid = actionId, a.id == aid { return true }
-        if let lq = labelQuery, a.label.localizedCaseInsensitiveContains(lq) { return true }
-        return false
-    })
-    guard let act = targetAction else {
-        let avail = snap.pendingActions.map { "\($0.id):\($0.label)" }.joined(separator: ", ")
-        fail("Matching action button not found", hint: avail.isEmpty ? "No pending actions visible." : "Available: \(avail)")
+    // Safety invariant: when both --action-id and --label are supplied, require BOTH to match (guards against stale indices).
+    // When matching by --label alone, prefer exact match and fail closed with errorClass='ambiguous' on multiple matches.
+    let targetAction: PendingAction
+    if let aid = actionId {
+        let byId = snap.pendingActions.filter { $0.id == aid }
+        guard let matched = byId.first else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            let avail = snap.pendingActions.map { "\($0.id):\($0.label)" }.joined(separator: ", ")
+            fail("Action '\(aid)' not found", hint: avail.isEmpty ? "No pending actions visible." : "Available: \(avail)", errorClass: "target_error")
+        }
+        if let lq = labelQuery, !matched.label.localizedCaseInsensitiveContains(lq) {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            fail(
+                "Action '\(aid)' label '\(matched.label)' did not match expected '--label \(lq)' (refused stale index click).",
+                hint: "Re-read pendingActions via 'status' before clicking.",
+                errorClass: "ui_drift",
+                extra: ["actualLabel": matched.label, "available": snap.pendingActions.map { "\($0.id):\($0.label)" }]
+            )
+        }
+        targetAction = matched
+    } else if let lq = labelQuery {
+        let exact = snap.pendingActions.filter { $0.label.caseInsensitiveCompare(lq) == .orderedSame }
+        let matches = exact.isEmpty ? snap.pendingActions.filter { $0.label.localizedCaseInsensitiveContains(lq) } : exact
+        if matches.isEmpty {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            let avail = snap.pendingActions.map { "\($0.id):\($0.label)" }.joined(separator: ", ")
+            fail("Matching action button not found", hint: avail.isEmpty ? "No pending actions visible." : "Available: \(avail)", errorClass: "target_error")
+        }
+        if matches.count > 1 {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            let cands = matches.map { "\($0.id):\($0.label)" }
+            fail(
+                "Ambiguous --label '\(lq)' matched \(matches.count) pending actions; refusing to guess.",
+                hint: "Pass an exact --label or combine --action-id <id> --label '<exact text>'.",
+                errorClass: "ambiguous",
+                extra: ["candidates": cands]
+            )
+        }
+        targetAction = matches[0]
+    } else {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        fail("click requires --action-id <id> or --label <substring>", errorClass: "config")
     }
+    let act = targetAction
 
     let beforeSignal = adapter.inspectTurnSignal(window: win)
-
     var okPress = (AXUIElementPerformAction(act.element, kAXPressAction as CFString) == .success)
-    var neededActivate = false
     if !okPress {
-        neededActivate = true
         _ = activateWindowAndVerifyFrontmost(app: app, window: win)
         Thread.sleep(forTimeInterval: 0.2)
         okPress = (AXUIElementPerformAction(act.element, kAXPressAction as CFString) == .success)
-        if restoreFocus {
+        if opts.restoreFocus {
             restoreCtx.restoreFocusNow()
         }
     }
     guard okPress else {
-        if neededActivate && restoreFocus { restoreCtx.restoreMinimizedAndHidden() }
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         fail("AXPress failed on button '\(act.label)'")
     }
 
-    if waitSec <= 0 {
-        if neededActivate && restoreFocus { restoreCtx.restoreMinimizedAndHidden() }
-        emitJson(["ok": true, "clicked": act.label, "actionId": act.id, "app": snap.appKey, "window": snap.windowTitle])
+    if opts.waitSec <= 0 {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        var outNow: [String: Any] = ["ok": true, "clicked": act.label, "actionId": act.id, "app": snap.appKey, "window": snap.windowTitle]
+        if chatRebound { outNow["chatRebound"] = true }
+        emitJson(outNow)
         finish(0)
     }
 
     let outcome = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
-        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: restoreFocus,
-        waitSec: waitSec, stallTimeoutSec: stallSec, watchFile: watchFile
+        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus,
+        waitSec: opts.waitSec, stallTimeoutSec: opts.stallSec, watchFile: opts.watchFile,
+        expectedChat: opts.expectedChat ?? snap.chatTitle
     )
-    if neededActivate && restoreFocus {
-        restoreCtx.restoreMinimizedAndHidden()
-    }
-    let geom = inspectWindowGeometry(app: app, window: win)
-    var out = snapshotSummaryDict(outcome.snapshot, geometry: geom, maxTurns: 4)
-    out["clicked"] = act.label
-    out["completed"] = outcome.completed
-    out["waitingForAction"] = outcome.waitingForAction
-    if outcome.stickyStop { out["stickyStop"] = true }
-    out["ok"] = outcome.completed || outcome.waitingForAction
-    if !outcome.completed && !outcome.waitingForAction {
-        out["stalled"] = outcome.stalled
-        out["idleSec"] = outcome.idleSec
-        out["error"] = outcome.stalled ? "stalled" : "wait_timeout"
-        out["errorClass"] = outcome.stalled ? "stalled" : "timeout"
-    }
-    emitJson(out)
-    if outcome.waitingForAction { finish(4) }
-    finish(outcome.completed ? 0 : 2)
+    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+    emitWaitOutcome(
+        outcome, app: app, window: win, maxTurns: 4, chatRebound: chatRebound,
+        driftMessage: "Window drifted away from bound chat while waiting after click.",
+        extra: ["clicked": act.label]
+    )
+}
 
-case "send":
+func cmdSend() {
     guard let appKey = argVal("--app") else { fail("send requires --app cursor|vscode") }
     guard let filePath = argVal("--file") else { fail("send requires --file <path>") }
     guard let payload = try? String(contentsOfFile: filePath, encoding: .utf8), !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         fail("Could not read non-empty UTF-8 payload from \(filePath)")
     }
     let verifyNeedle = argVal("--verify") ?? String(payload.prefix(28))
-    let expectedChat = argVal("--expected-chat")
-    let waitSec = Int(argVal("--wait") ?? "0") ?? 0
-    let stallSec = Int(argVal("--stall-timeout") ?? "120") ?? 120
-    let watchFile = argVal("--watch-file")
-    let restoreFocus = !hasFlag("--no-restore-focus")
+    let opts = ChatGuardOptions.parse(defaultWaitSec: 0)
     let allowFocusFallback = !hasFlag("--no-focus-fallback")
 
-    let (adapter, app, win, initialSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let (adapter, app, win, rawSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
     let geomBefore = inspectWindowGeometry(app: app, window: win)
 
-    var snap = initialSnap
-    var chatRebound = false
-    if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatTitlesMatch(snap.chatTitle, exp) {
-        let rebindRes = openChatInWindow(adapter: adapter, app: app, window: win, snap: snap, query: exp, restoreFocus: false)
-        if !rebindRes.ok {
-            if restoreFocus {
-                restoreCtx.restoreFocusNow()
-                restoreCtx.restoreMinimizedAndHidden()
-            }
-            var driftExtra = rebindRes.extra
-            driftExtra["expectedChat"] = exp
-            driftExtra["actualChat"] = snap.chatTitle
-            fail(
-                "Session drifted: expected chat '\(exp)', but window '\(snap.windowTitle)' is showing '\(snap.chatTitle)' and auto-rebind failed (\(rebindRes.error ?? "not found")).",
-                hint: "Run 'rebind --session <handle>' or switch back to '\(exp)' in the sidebar before sending.",
-                errorClass: "session_drifted",
-                extra: driftExtra
-            )
-        }
-        snap = rebindRes.snapshot
-        chatRebound = !rebindRes.alreadyOpen
-        if chatRebound && restoreFocus {
-            // If ax_background succeeds below without focus fallback, restore focus cleanly afterwards
-            // (focus_paste_restore will also restore focus at the end)
-            restoreCtx.restoreFocusNow()
-        }
-    }
-    var unminimizedForRecovery = false
-    if (!snap.hasChatPanel || snap.promptElement == nil) && (restoreCtx.wasMinimized || restoreCtx.wasHidden) {
-        if !allowFocusFallback {
-            fail("Minimized/hidden window '\(snap.windowTitle)' did not expose prompt input and --no-focus-fallback was set.")
-        }
-        unminimizedForRecovery = true
-        _ = activateWindowAndVerifyFrontmost(app: app, window: win)
-        Thread.sleep(forTimeInterval: 0.35)
-        snap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-    }
+    let (initialSnap, unminimizedForRecovery) = recoverMinimizedWindowIfNeeded(
+        adapter: adapter, app: app, window: win, snap: rawSnap, restoreCtx: restoreCtx,
+        allowFocusFallback: allowFocusFallback, expectedChat: opts.expectedChat
+    )
+    let (snap, chatRebound) = ensureExpectedChat(
+        adapter: adapter, app: app, window: win, initialSnap: initialSnap,
+        expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
+        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+    )
 
     guard snap.hasChatPanel, let promptEl = snap.promptElement else {
-        if unminimizedForRecovery && restoreFocus {
-            restoreCtx.restoreFocusNow()
-            restoreCtx.restoreMinimizedAndHidden()
-        }
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         fail("Prompt input not found in \(snap.appName) window '\(snap.windowTitle)'",
              hint: "Open the Chat panel and make sure the input box is visible, or run 'inspect --target \(snap.appKey) --query Prompt' to check for UI drift (scripts/adapters/\(snap.appKey).json).",
              errorClass: "ui_drift")
     }
     if snap.busy {
-        if unminimizedForRecovery && restoreFocus {
-            restoreCtx.restoreFocusNow()
-            restoreCtx.restoreMinimizedAndHidden()
-        }
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         fail("\(snap.appName) is currently busy generating a response", hint: "Wait for completion or run 'cancel' first.", errorClass: "busy", extra: ["busy": true, "window": snap.windowTitle])
     }
 
     let beforeSignal = adapter.inspectTurnSignal(window: win)
+    let submitter = PromptSubmitter(
+        adapter: adapter, app: app, window: win, snap: snap, promptEl: promptEl,
+        restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus,
+        allowFocusFallback: allowFocusFallback, unminimizedForRecovery: unminimizedForRecovery
+    )
+    let submitRes = submitter.submit(payload: payload, verifyNeedle: verifyNeedle)
 
-    var sendMethod = "ax_background"
-    var submitted = false
-    var usedFocusFallback = unminimizedForRecovery
-
-    // Attempt 1: Pure background AXValue write + AXPress(Send) — zero focus hijack, zero clipboard touch
-    let directSet = AXUIElementSetAttributeValue(promptEl, kAXValueAttribute as CFString, payload as CFString)
-    Thread.sleep(forTimeInterval: 0.15)
-    var curVal = axValueStr(promptEl)
-    if directSet == .success && curVal.contains(verifyNeedle) {
-        let midSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        if pressSendButtonIfEnabled(midSnap.sendButton) {
-            Thread.sleep(forTimeInterval: 0.25)
-            let afterVal = axValueStr(promptEl)
-            if afterVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || afterVal != curVal {
-                submitted = true
-            }
-        }
-    }
-
-    // Attempt 2: Focus-verified, multi-type clipboard-preserving paste fallback (handles Monaco native-edit-context & minimized recovery)
-    if !submitted {
-        if !allowFocusFallback {
-            fail("Background AX send did not sync with editor state and --no-focus-fallback was set.")
-        }
-        if !CGPreflightPostEventAccess() {
-            fail(
-                "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); synthetic Cmd+V would be dropped",
-                hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
-                errorClass: "permission"
-            )
-        }
-        usedFocusFallback = true
-        sendMethod = restoreCtx.wasMinimized ? "unminimize_paste_restore" : "focus_paste_restore"
-
-        let becameFront = activateWindowAndVerifyFrontmost(app: app, window: win, timeout: 1.8)
-        guard becameFront else {
-            if restoreFocus {
-                restoreCtx.restoreFocusNow()
-                restoreCtx.restoreMinimizedAndHidden()
-            }
-            fail("Refused to paste: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.")
-        }
-
-        // Re-inspect prompt element after unminimize/activation in case Electron refreshed AX handles
-        let activeSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        let activePrompt = activeSnap.promptElement ?? promptEl
-        AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
-        AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
-        Thread.sleep(forTimeInterval: 0.18)
-
-        // Confirm prompt is focused before emitting any synthetic keystrokes
-        var isFocused = axBool(activePrompt, kAXFocusedAttribute)
-        if !isFocused {
-            AXUIElementPerformAction(activePrompt, kAXPressAction as CFString)
-            AXUIElementSetAttributeValue(activePrompt, kAXFocusedAttribute as CFString, true as CFBoolean)
-            Thread.sleep(forTimeInterval: 0.18)
-            isFocused = axBool(activePrompt, kAXFocusedAttribute)
-        }
-        guard isFocused else {
-            if restoreFocus {
-                restoreCtx.restoreFocusNow()
-                restoreCtx.restoreMinimizedAndHidden()
-            }
-            fail("Refused to paste: prompt input did not report AXFocused=true in '\(snap.windowTitle)'.")
-        }
-
-        let clipBackup = ClipboardSnapshot.capture()
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(payload, forType: .string)
-        sendKey(0, flags: .maskCommand) // Cmd+A
-        Thread.sleep(forTimeInterval: 0.08)
-        sendKey(9, flags: .maskCommand) // Cmd+V
-        Thread.sleep(forTimeInterval: 0.25)
-
-        var verified = false
-        curVal = axValueStr(activePrompt)
-        if curVal.contains(verifyNeedle) {
-            verified = true
-        } else if axDesc(activePrompt).localizedCaseInsensitiveContains("not accessible") || activeSnap.appKey == "vscode" {
-            // VS Code with editor.accessibilitySupport="off" hides AXValue; clear clipboard then Cmd+A/Cmd+C readback proves Monaco holds payload
-            pb.clearContents()
-            Thread.sleep(forTimeInterval: 0.05)
-            sendKey(0, flags: .maskCommand) // Cmd+A
-            Thread.sleep(forTimeInterval: 0.06)
-            sendKey(8, flags: .maskCommand) // Cmd+C
-            Thread.sleep(forTimeInterval: 0.14)
-            if let readback = pb.string(forType: .string), readback.contains(verifyNeedle) {
-                verified = true
-            }
-        }
-        clipBackup.restore()
-
-        guard verified else {
-            if restoreFocus {
-                restoreCtx.restoreFocusNow()
-                restoreCtx.restoreMinimizedAndHidden()
-            }
-            fail("Pre-submit verification failed: expected '\(verifyNeedle)' in prompt input. Aborted before submitting.")
-        }
-
-        // Prefer AXPress on Send button if enabled, else Return key while still focused
-        let midSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
-        if pressSendButtonIfEnabled(midSnap.sendButton) {
-            submitted = true
-        } else {
-            sendKey(36) // Return
-            submitted = true
-        }
-
-        if restoreFocus {
-            Thread.sleep(forTimeInterval: 0.15)
-            restoreCtx.restoreFocusNow()
-        }
-    }
-
-    if waitSec <= 0 {
-        if usedFocusFallback && restoreFocus {
+    if opts.waitSec <= 0 {
+        if submitRes.usedFocusFallback && opts.restoreFocus {
             Thread.sleep(forTimeInterval: 0.2)
-            restoreCtx.restoreMinimizedAndHidden()
         }
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         let geomAfter = inspectWindowGeometry(app: app, window: win)
         var outNow: [String: Any] = [
-            "ok": submitted,
+            "ok": submitRes.submitted,
             "app": snap.appKey,
             "window": snap.windowTitle,
             "chatTitle": snap.chatTitle,
-            "sendMethod": sendMethod,
+            "sendMethod": submitRes.sendMethod,
             "windowStateBefore": geomBefore.state,
             "windowStateAfter": geomAfter.state,
-            "sent": submitted,
+            "sent": submitRes.submitted,
             "waited": false,
             "baseline": baselineDict(beforeSignal)
         ]
         if chatRebound { outNow["chatRebound"] = true }
         emitJson(outNow)
-        finish(submitted ? 0 : 1)
+        finish(submitRes.submitted ? 0 : 1)
     }
 
     let outcome = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
-        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: restoreFocus,
-        waitSec: waitSec, stallTimeoutSec: stallSec, watchFile: watchFile
+        beforeSignal: beforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus,
+        waitSec: opts.waitSec, stallTimeoutSec: opts.stallSec, watchFile: opts.watchFile,
+        expectedChat: opts.expectedChat ?? snap.chatTitle
     )
-    if restoreCtx.wasMinimized && restoreFocus && !axBool(win, kAXMinimizedAttribute) {
-        restoreCtx.restoreMinimizedAndHidden()
-        restoreCtx.restoreFocusNow()
-    }
-    let geomAfter = inspectWindowGeometry(app: app, window: win)
-    var out = snapshotSummaryDict(outcome.snapshot, geometry: geomAfter, maxTurns: 2)
-    out["sendMethod"] = sendMethod
-    out["windowStateBefore"] = geomBefore.state
-    out["windowStateAfter"] = geomAfter.state
-    out["sent"] = true
-    if chatRebound { out["chatRebound"] = true }
-    if outcome.stickyStop { out["stickyStop"] = true }
-    out["baseline"] = baselineDict(beforeSignal)
-    out["completed"] = outcome.completed
-    out["waitingForAction"] = outcome.waitingForAction
-    if outcome.waitingForAction {
-        out["ok"] = true
-        emitJson(out)
-        finish(4)
-    }
-    if outcome.completed {
-        out["ok"] = true
-        emitJson(out)
-        finish(0)
-    }
-    out["ok"] = false
-    out["stalled"] = outcome.stalled
-    out["idleSec"] = outcome.idleSec
-    out["error"] = outcome.stalled ? "stalled" : "wait_timeout"
-    out["errorClass"] = outcome.stalled ? "stalled" : "timeout"
-    emitJson(out)
-    finish(2)
+    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+    emitWaitOutcome(
+        outcome, app: app, window: win, maxTurns: 2, chatRebound: chatRebound,
+        driftMessage: "Window drifted away from bound chat while waiting for turn completion.",
+        extra: [
+            "sendMethod": submitRes.sendMethod,
+            "windowStateBefore": geomBefore.state,
+            "sent": true,
+            "baseline": baselineDict(beforeSignal),
+        ],
+        includeWindowStateAfter: true
+    )
+}
 
-case "wait":
+func cmdWait() {
     guard let appKey = argVal("--app") else { fail("wait requires --app <key>", errorClass: "config") }
-    let waitSec = Int(argVal("--wait") ?? "1800") ?? 1800
-    let stallSec = Int(argVal("--stall-timeout") ?? "120") ?? 120
-    let watchFile = argVal("--watch-file")
-    let restoreFocus = !hasFlag("--no-restore-focus")
-    let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let opts = ChatGuardOptions.parse(defaultWaitSec: 1800)
+    let (adapter, app, win, rawSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
     let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let (initialSnap, _) = recoverMinimizedWindowIfNeeded(
+        adapter: adapter, app: app, window: win, snap: rawSnap, restoreCtx: restoreCtx,
+        allowFocusFallback: true, expectedChat: opts.expectedChat
+    )
+    let (snap, chatRebound) = ensureExpectedChat(
+        adapter: adapter, app: app, window: win, initialSnap: initialSnap,
+        expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
+        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+    )
     let sig0 = adapter.inspectTurnSignal(window: win)
-    // With a pre-send baseline, an idle DOM may just mean the response has not started yet
     let baseline: TurnSignal? = argVal("--baseline-count").flatMap { Int($0) }.map { count in
         TurnSignal(busy: false, promptReady: true, hasActiveProgress: false, hasBusyTail: false, assistantCount: count,
                    completionAnchors: Int(argVal("--baseline-anchors") ?? "0") ?? 0,
-                   tailSignature: argVal("--baseline-tail") ?? "", pendingActions: [])
+                   tailSignature: argVal("--baseline-tail") ?? "", pendingActions: [], chatTitle: snap.chatTitle)
     }
     if baseline == nil && !sig0.busy && sig0.promptReady && sig0.blockingKeys.isEmpty {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         let geom = inspectWindowGeometry(app: app, window: win)
         var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
         out["ok"] = true
         out["completed"] = true
         out["alreadyIdle"] = true
         out["waitingForAction"] = false
+        if chatRebound { out["chatRebound"] = true }
         emitJson(out)
         finish(0)
     }
     if !sig0.blockingKeys.isEmpty && !sig0.busy {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         let geom = inspectWindowGeometry(app: app, window: win)
         var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
         out["ok"] = true
         out["completed"] = false
         out["waitingForAction"] = true
+        if chatRebound { out["chatRebound"] = true }
         emitJson(out)
         finish(4)
     }
     let outcome = waitForTurnCompletion(
         adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
-        beforeSignal: baseline ?? sig0, requireChange: baseline != nil, restoreCtx: restoreCtx, restoreFocus: restoreFocus,
-        waitSec: waitSec, stallTimeoutSec: stallSec, watchFile: watchFile
+        beforeSignal: baseline ?? sig0, requireChange: baseline != nil, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus,
+        waitSec: opts.waitSec, stallTimeoutSec: opts.stallSec, watchFile: opts.watchFile,
+        expectedChat: opts.expectedChat ?? snap.chatTitle
     )
-    if restoreCtx.wasMinimized && restoreFocus && !axBool(win, kAXMinimizedAttribute) {
-        restoreCtx.restoreMinimizedAndHidden()
-        restoreCtx.restoreFocusNow()
-    }
-    let geomAfter = inspectWindowGeometry(app: app, window: win)
-    var out = snapshotSummaryDict(outcome.snapshot, geometry: geomAfter, maxTurns: 2)
-    out["completed"] = outcome.completed
-    out["waitingForAction"] = outcome.waitingForAction
-    if outcome.stickyStop { out["stickyStop"] = true }
-    if outcome.waitingForAction {
-        out["ok"] = true
-        emitJson(out)
-        finish(4)
-    }
-    if outcome.completed {
-        out["ok"] = true
-        emitJson(out)
-        finish(0)
-    }
-    out["ok"] = false
-    out["stalled"] = outcome.stalled
-    out["idleSec"] = outcome.idleSec
-    out["error"] = outcome.stalled ? "stalled" : "wait_timeout"
-    out["errorClass"] = outcome.stalled ? "stalled" : "timeout"
-    emitJson(out)
-    finish(2)
+    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+    emitWaitOutcome(
+        outcome, app: app, window: win, maxTurns: 2, chatRebound: chatRebound,
+        driftMessage: "Window drifted away from bound chat while waiting for turn completion."
+    )
+}
 
-case "inspect":
+func cmdInspect() {
     guard let appKey = argVal("--app") else { fail("inspect requires --app <key>", errorClass: "config") }
     let query = (argVal("--query") ?? "").lowercased()
     let maxDepth = min(max(Int(argVal("--max-depth") ?? "56") ?? 56, 1), 96)
@@ -2447,8 +2895,9 @@ case "inspect":
         "nodes": results
     ])
     finish(0)
+}
 
-case "act":
+func cmdAct() {
     guard let appKey = argVal("--app") else { fail("act requires --app <key>", errorClass: "config") }
     guard let pathStr = argVal("--path"), !pathStr.isEmpty else { fail("act requires --path <0.2.1>", errorClass: "config") }
     guard let op = argVal("--op"), ["press", "click", "focus-paste"].contains(op) else {
@@ -2490,11 +2939,15 @@ case "act":
                  errorClass: "permission")
         }
         guard activateWindowAndVerifyFrontmost(app: app, window: win) else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: restoreFocus)
             fail("Refused to click: target window did not become frontmost.", errorClass: "target_error")
         }
         AXUIElementPerformAction(cur, "AXScrollToVisible" as CFString)
         Thread.sleep(forTimeInterval: 0.2)
-        clickCenter(of: cur)
+        guard clickCenter(of: cur) else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: restoreFocus)
+            fail("Refused to click: target element at '\(pathStr)' has invalid or zero frame.", errorClass: "ui_drift")
+        }
         if restoreFocus {
             Thread.sleep(forTimeInterval: 0.15)
             restoreCtx.restoreFocusNow()
@@ -2520,8 +2973,8 @@ case "act":
             fail("act --op focus-paste requires --file <path> or --text <str>", errorClass: "config")
         }
         let clipSnap = ClipboardSnapshot.capture()
-        defer { clipSnap.restore() }
         guard activateWindowAndVerifyFrontmost(app: app, window: win) else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: restoreFocus)
             fail("Refused to paste: target window did not become frontmost.", errorClass: "target_error")
         }
         _ = AXUIElementSetAttributeValue(cur, kAXFocusedAttribute as CFString, true as CFBoolean)
@@ -2544,6 +2997,8 @@ case "act":
         }
         sendKey(0x09, flags: .maskCommand) // Cmd+V
         Thread.sleep(forTimeInterval: 0.2)
+        // Restore clipboard explicitly BEFORE finish(0), since Foundation.exit bypasses Swift `defer`.
+        clipSnap.restore()
         if restoreFocus {
             restoreCtx.restoreFocusNow()
             restoreCtx.restoreMinimizedAndHidden()
@@ -2553,8 +3008,9 @@ case "act":
     default:
         fail("Unsupported --op '\(op)'", errorClass: "config")
     }
+}
 
-case "window-op":
+func cmdWindowOp() {
     guard let appKey = argVal("--app") else { fail("window-op requires --app cursor|vscode") }
     guard let op = argVal("--op") else { fail("window-op requires --op inspect|raise|minimize|unminimize|set-frame|cover-with") }
     let (_, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
@@ -2643,7 +3099,6 @@ case "window-op":
 
         func arrangeOnScreen(_ screen: NSScreen) {
             let vf = axVisibleRect(for: screen)
-            // Secondary monitors expose full screen height in visibleFrame even when macOS draws a ~30px menu bar at top
             let safeMinY = (screen === NSScreen.screens.first) ? vf.minY : (vf.minY + 32.0)
             let safeHeight = vf.maxY - safeMinY
             if mode == "partial" {
@@ -2660,7 +3115,6 @@ case "window-op":
                 let oy = max(safeMinY + 8.0, actualT.minY - 10.0)
                 setWindowFrame(otherWin, rect: CGRect(x: ox, y: oy, width: ow, height: oh))
             } else {
-                // Full occlusion: place non-maximized target with menu-bar clearance, then wrap actualT cleanly with otherWin
                 let tw = min(840.0, max(680.0, vf.width * 0.50))
                 let th = min(580.0, max(480.0, safeHeight * 0.58))
                 let tx = vf.minX + 80.0
@@ -2682,7 +3136,6 @@ case "window-op":
         if let scr = targetScreen {
             arrangeOnScreen(scr)
             let checkGeom = inspectWindowGeometry(app: app, window: win)
-            // If macOS blocked otherWin from moving onto target's monitor, arrange both on otherWin's monitor instead
             if let oScr = otherScreen, oScr !== scr {
                 let needsSwap = (mode == "full" && checkGeom.occlusionRatio < 0.85) || (mode == "partial" && checkGeom.occlusionRatio < 0.10)
                 if needsSwap {
@@ -2701,9 +3154,28 @@ case "window-op":
     default:
         fail("Unknown --op '\(op)'", hint: "Supported ops: inspect, raise, minimize, unminimize, set-frame, cover-with.")
     }
-
-default:
-    fail("Unknown command '\(subcommand)'", hint: "Run 'desktop-ax-driver --help' for usage.")
 }
 
+// MARK: - Command Registry Dispatch
+
+let commandRegistry: [String: () -> Void] = [
+    "discover": cmdDiscover,
+    "status": cmdStatus,
+    "read": cmdRead,
+    "chats": cmdChats,
+    "open-chat": cmdOpenChat,
+    "new-chat": cmdNewChat,
+    "cancel": cmdCancel,
+    "click": cmdClick,
+    "send": cmdSend,
+    "wait": cmdWait,
+    "inspect": cmdInspect,
+    "act": cmdAct,
+    "window-op": cmdWindowOp,
+]
+
+guard let handler = commandRegistry[subcommand] else {
+    fail("Unknown command '\(subcommand)'", hint: "Run 'desktop-ax-driver --help' for usage.")
+}
+handler()
 finish(0)
