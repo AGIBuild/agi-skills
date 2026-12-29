@@ -1,0 +1,82 @@
+skills/agent-controller/scripts/controller/transports/desktop.py
+  s_8e9da4954186bc::t_8114cf9faa2472 187
+  s_8e9da4954186bc::t_d71e781180e3bb 647-660,667-671,680-686,693-757,763-776,794-802
+  s_8e9da4954186bc::t_e79bdcffd5a464 758-762,777-793
+  s_8e9da4954186bc::t_e8f80854d489f7 6
+  s_8e9da4954186bc::t_b4b7a43761555a 485
+  s_8e9da4954186bc::t_74227bff322b1b 442-443,562-563,634-635
+  s_8e9da4954186bc::t_70bb948e479e63 645-646,661-666,672-679,687-692
+skills/agent-controller/tests/test_agent_controller.py
+  s_8e9da4954186bc::t_0cca1b5e768610 27
+  s_8e9da4954186bc::t_b03733452fa68f 983-986,1025,1038-1042
+  s_8e9da4954186bc::t_1ecd967a2c0799 862-866,889-890,896-897
+  s_8e9da4954186bc::t_adbb09b48fac0f 867-870
+  s_8e9da4954186bc::t_26a4207d6b8030 851-861,871-888,891-895,898-938,940-982,987-1024,1026-1037,1043-1172
+  s_8e9da4954186bc::t_40c95c4b0f9801 939
+skills/agent-controller/scripts/controller/desktop_transport.py
+  s_8e9da4954186bc::t_8159f6c113db1a 631-668
+  s_8e9da4954186bc::t_01a5c1165f64f0 345-387
+skills/agent-controller/scripts/controller/transports/reconciler.py
+  s_8e9da4954186bc::t_a85ca9001378f2 227
+skills/agent-controller/scripts/controller/commands.py
+  s_8e9da4954186bc::t_3292e31ea4d5ea 643
+  s_8e9da4954186bc::t_1b686cd8ef2927 97-98
+  s_8e9da4954186bc::t_51438fbcbf225e 460-470
+skills/agent-controller/scripts/agent_controller.py
+  s_8e9da4954186bc::t_67c314ca439105 34
+  s_8e9da4954186bc::t_5626232fa7fd4f 240-253
+skills/agent-controller/references/desktop-adapters.md
+  s_8e9da4954186bc::t_a4996ff37a038f 66,68,71,74,76-94,96
+skills/agent-controller/SKILL.md
+  s_8e9da4954186bc::t_b29e7c2b1ef86f 16,20-23
+  s_8e9da4954186bc::t_492f57a6199a24 67-68,70
+  s_8e9da4954186bc::t_bfbe96e18183a2 87-89
+skills/agent-controller/scripts/controller/transports/base.py
+  s_8e9da4954186bc::t_181fd7c3647d1a 105-107
+skills/agent-controller/scripts/desktop-ax-driver.swift
+  s_8e9da4954186bc::t_2a797a70632345 1173-1345
+  s_8e9da4954186bc::t_eb2f6e170b3d16 3363-3382
+  s_8e9da4954186bc::t_afe86f1746ad3a 1615,1620
+  s_8e9da4954186bc::t_e70049be3a70ea 2709
+  s_8e9da4954186bc::t_1ee54f0ff618ec 3015-3018
+  s_8e9da4954186bc::t_ce082177ec6f53 3478
+  s_8e9da4954186bc::t_23e3eeab01aa7b 694-751,769,785-788,800,805,814,819-823
+  s_8e9da4954186bc::t_6beb819d4cd764 3190
+  s_8e9da4954186bc::t_cedce8a8988488 2086-2088
+  s_8e9da4954186bc::t_93178439b08bbd 3357-3360,3362,3383-3384
+  s_8e9da4954186bc::t_d7aaf040891066 991-1006,1022
+  s_8e9da4954186bc::t_8969cf0b343063 77
+  s_8e9da4954186bc::t_b00123b253ffa3 2045,2054
+  s_8e9da4954186bc::t_6f72f08da2333f 3835
+  s_8e9da4954186bc::t_d2591543fe0414 1367
+  s_8e9da4954186bc::t_107bb1423ea162 22-35
+  s_8e9da4954186bc::t_bde61d0e855673 2976-3014,3019,3021-3157,3160-3176,3189,3191-3231,3233-3244,3260,3280-3302,3318-3320,3322-3332
+  s_8e9da4954186bc::t_4af88c62219d74 3020
+  s_8e9da4954186bc::t_6caa2453d81b7e 3274
+  s_8e9da4954186bc::t_9fe6f8612e4986 3158-3159,3177-3188,3232,3245-3259,3261-3273,3275-3279,3303-3317,3321
+  s_8e9da4954186bc::t_b8fb10f8015137 1454,1459-1460
+  s_8e9da4954186bc::t_d97112a8649515 3361
+skills/agent-controller/scripts/adapters/cursor.json
+  s_8e9da4954186bc::t_d19622765a957d 121-131,133-134,136-147,149-152,154-157
+  s_8e9da4954186bc::t_ea9c9daf652535 132
+  s_8e9da4954186bc::t_6b898edad25f81 148,153
+  s_8e9da4954186bc::t_0d72fe3b05a977 135
+skills/agent-controller/scripts/adapters/vscode.json
+  s_8e9da4954186bc::t_e1c04181e0ed78 126-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4abe8daf046f6bac8dd1eca420a766989f261190",
+  "prompts": {},
+  "sessions": {
+    "s_8e9da4954186bc": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "b2d70362-da35-4080-9524-6872bcdc8916",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
