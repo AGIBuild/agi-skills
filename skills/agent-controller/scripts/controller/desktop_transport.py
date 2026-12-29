@@ -342,6 +342,49 @@ class DesktopDriverClient:
             args += ["--label", label]
         return self.invoke(args, timeout=max(wait_sec + 30, 45))
 
+    def answer(
+        self,
+        *,
+        target: str,
+        window: str | None = None,
+        guard: ChatGuard | None = None,
+        options: list[str] | tuple[str, ...] = (),
+        text: str | None = None,
+        skip: bool = False,
+        no_submit: bool = False,
+        wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
+        stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+        watch_file: str | None = None,
+        restore_focus: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        effective_wait = 0 if no_submit else wait_sec
+        tmp_file: str | None = None
+        try:
+            args = self._base_args("answer", target, window=window)
+            self._append_wait_and_guard(
+                args,
+                guard=guard,
+                wait_sec=effective_wait,
+                stall_timeout_sec=stall_timeout_sec,
+                watch_file=watch_file,
+                restore_focus=restore_focus,
+            )
+            for opt in options:
+                args += ["--option", str(opt)]
+            if text is not None:
+                fd, tmp_file = tempfile.mkstemp(prefix="agent_ctrl_answer_", suffix=".txt")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                args += ["--file", tmp_file]
+            if skip:
+                args.append("--skip")
+            if no_submit:
+                args.append("--no-submit")
+            return self.invoke(args, timeout=max(effective_wait + 30, 45))
+        finally:
+            if tmp_file:
+                Path(tmp_file).unlink(missing_ok=True)
+
     def chats(self, *, target: str, window: str | None = None) -> tuple[int, dict[str, Any]]:
         return self.invoke(self._base_args("chats", target, window=window), timeout=30)
 
@@ -578,6 +621,44 @@ def desktop_click(
         guard=guard,
         action_id=action_id,
         label=label,
+        wait_sec=wait_sec,
+        stall_timeout_sec=stall_timeout_sec,
+        watch_file=watch_file,
+        restore_focus=restore_focus,
+    )
+
+
+def desktop_answer(
+    *,
+    target: str,
+    window: str | None = None,
+    expected_chat: str | None = None,
+    expected_workspace: str | None = None,
+    chat_rank: int | None = None,
+    verify_turn: str | None = None,
+    options: list[str] | tuple[str, ...] = (),
+    text: str | None = None,
+    skip: bool = False,
+    no_submit: bool = False,
+    wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
+    stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
+    watch_file: str | None = None,
+    restore_focus: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    guard = ChatGuard(
+        expected_chat=expected_chat,
+        expected_workspace=expected_workspace,
+        chat_rank=chat_rank,
+        verify_turn=verify_turn,
+    )
+    return DEFAULT_DRIVER_CLIENT.answer(
+        target=target,
+        window=window,
+        guard=guard,
+        options=options,
+        text=text,
+        skip=skip,
+        no_submit=no_submit,
         wait_sec=wait_sec,
         stall_timeout_sec=stall_timeout_sec,
         watch_file=watch_file,

@@ -94,6 +94,8 @@ def lean_window_summary(w: dict[str, Any]) -> dict[str, Any]:
         out["turns"] = w["turnCount"]
     if w.get("pendingActionCount"):
         out["pendingActions"] = w["pendingActionCount"]
+    if w.get("hasQuestion"):
+        out["hasQuestion"] = True
     return prune_empty(out, keep_keys=("index", "hasPrompt"))
 
 
@@ -455,6 +457,17 @@ def cmd_click(args: argparse.Namespace) -> int:
     return transport.click(rec, args, pretty=pretty)
 
 
+def cmd_answer(args: argparse.Namespace) -> int:
+    pretty = is_pretty(args)
+    rec, err_code = require_session(args.session, pretty=pretty)
+    if rec is None:
+        return err_code
+    transport, err = _resolve_transport(rec.get("transport"), pretty=pretty)
+    if transport is None:
+        return err
+    return transport.answer(rec, args, pretty=pretty)
+
+
 def cmd_cancel(args: argparse.Namespace) -> int:
     pretty = is_pretty(args)
     rec, err_code = require_session(args.session, pretty=pretty)
@@ -627,6 +640,7 @@ def cmd_read(args: argparse.Namespace) -> int:
             "busy": True if res.get("busy") else None,
             "dom_truncated": True if res.get("domTruncated") else None,
             "turns": bound_turns(res.get("turns", []), max_chars),
+            "pendingQuestion": res.get("pendingQuestion"),
             "pendingActions": [a for a in res.get("pendingActions", []) if a.get("category") != "stop"],
         }
         if truncated:

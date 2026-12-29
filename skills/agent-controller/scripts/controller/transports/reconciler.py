@@ -224,7 +224,7 @@ class DesktopTurnReconciler:
             )
             if o_rc == 0 and snap.get("ok"):
                 blocking = [a for a in (snap.get("pendingActions") or []) if a.get("category") in ("approval", "question")]
-                if blocking:
+                if blocking or snap.get("pendingQuestion"):
                     merged = {**res, **snap, "ok": True, "waitingForAction": True, "chatRebound": True, "driftedWhileWaiting": False}
                     merged.pop("error", None)
                     merged.pop("errorClass", None)

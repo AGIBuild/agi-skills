@@ -63,19 +63,37 @@
 
 ---
 
-## 5. Interactive Cards (`exit 4`) & `click` / `cancel`
+## 5. Interactive Cards (`exit 4`), `AskQuestion` (`answer`), `click` & `cancel`
 
-When a Desktop agent pauses on a tool approval (`Allow`, `Approve`, `Run`, `Accept`, `Reject`, `Deny`) or interactive question card (`Submit`, `Confirm`), `send` exits immediately with **exit code `4`** (`waiting_for_action: true`) and returns `pendingActions`:
+When a Desktop agent pauses on an interactive question dialog (`AskQuestion` in Cursor/Grok Build; `ask_questions` carousel in VS Code Copilot) or a tool approval card (`Allow`, `Approve`, `Run`, `Accept`, `Reject`, `Deny`), `send` / `wait` exits immediately with **exit code `4`** (`waiting_for_action: true`) and returns structured `pendingQuestion` and/or `pendingActions`:
 
 ```json
-{"ok":true,"session":"sess-a1b2c3d4e5","turn":1,"waiting_for_action":true,"pendingActions":[{"id":"act-1","label":"Allow Once","category":"approval"}],"exit_code":4}
+{"ok":true,"session":"sess-a1b2c3d4e5","turn":3,"waiting_for_action":true,"pendingQuestion":{"title":"Name already in use","prompt":"The folder account-to-account-payments/ already exists. How should I continue?","options":[{"id":"opt-1","label":"Start with a different name (I'll give you the name)","selected":false},{"id":"opt-2","label":"Resume the existing folder, if it is an initiative","selected":false},{"id":"opt-3","label":"Other...","selected":false,"isOther":true}],"hasFreeformInput":true,"actions":[{"id":"submit","label":"Continue","kind":"submit","enabled":false},{"id":"skip","label":"Skip","kind":"skip","enabled":true}]},"pendingActions":[{"id":"act-1","label":"Skip","category":"question"},{"id":"stop","label":"Stop generation","category":"stop"}],"exit_code":4}
 ```
 
-- **Default Safety Policy:** The controller never auto-clicks approvals. Only invoke `click` when the action matches explicit user authorization:
+- **Answering Question Dialogs (`answer`, Preferred — Never `cancel` to Bypass):**
   ```bash
-  python3 scripts/agent_controller.py click --session "<session>" --action-id act-1 --wait 120
+  # Single-select (by option id, 1-based index, or unique label substring; auto-submits & waits):
+  python3 scripts/agent_controller.py answer --session "<session>" --option "opt-1"
+  python3 scripts/agent_controller.py answer --session "<session>" --option "Start with a different name"
+
+  # Multi-select (repeat --option):
+  python3 scripts/agent_controller.py answer --session "<session>" --option "opt-1" --option "opt-2"
+
+  # Custom freeform / "Other" answer (auto-clicks Other if needed, writes via AX/focus-guarded paste with clipboard restore, then submits):
+  python3 scripts/agent_controller.py answer --session "<session>" --text "PayTo recurring collections"
+
+  # Explicit skip (only when the user/caller intentionally wants to skip):
+  python3 scripts/agent_controller.py answer --session "<session>" --skip
   ```
-- **Aborting Generation:** Run `cancel --session "<session>"` to press the app's Stop/Cancel button.
+  - **Multi-step carousels:** If a form has multiple questions (e.g., `step: "1 / 2"`), `answer` advances to the next step and exits `4` again with the next `pendingQuestion`; keep calling `answer` until the turn finishes (`exit 0`).
+  - **Non-blocking / staged selection:** Pass `--wait 0` to return immediately after submitting, or `--no-submit` to select options / fill text without clicking `Continue`/`Next`/`Submit`.
+  - **`send` & `wait` Blocker Protection:** Calling `send` while a question/approval card is open returns **exit `4`** (`error_class: "waiting_for_action"`) with `pendingQuestion`/`pendingActions` instead of misreporting `busy` with a `cancel` hint. Calling `wait` when a card is already open (even while Cursor keeps its Stop button visible) immediately returns **exit `4`**.
+- **Approval Cards (`click`):** Never blindly auto-approve untrusted/destructive commands or external writes. When an approval matches explicit user authorization or safe read-only/local workflow policy, invoke `click` with both `--action-id` and `--label`:
+  ```bash
+  python3 scripts/agent_controller.py click --session "<session>" --action-id act-1 --label "Allow Once" --wait 120
+  ```
+- **Aborting Generation (`cancel`):** Run `cancel --session "<session>"` only to abort genuinely stuck/unwanted generation—never to dismiss an `AskQuestion` dialog.
 
 ---
 

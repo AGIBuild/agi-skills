@@ -19,6 +19,20 @@ func argVal(_ flag: String) -> String? {
     return cliArgs[idx + 1]
 }
 
+func argVals(_ flag: String) -> [String] {
+    var out: [String] = []
+    var i = 0
+    while i + 1 < cliArgs.count {
+        if cliArgs[i] == flag {
+            out.append(cliArgs[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
 func hasFlag(_ flag: String) -> Bool {
     return cliArgs.contains(flag)
 }
@@ -60,6 +74,7 @@ Usage:
   desktop-ax-driver send      --app <key> --file <path> [--window <sub|idx>] [--verify <str>] [--wait <sec>] [--stall-timeout <sec>] [--watch-file <path>] [--no-restore-focus] [--no-focus-fallback] [--compact]
   desktop-ax-driver wait      --app <key> [--window <sub|idx>] [--wait <sec>] [--stall-timeout <sec>] [--watch-file <path>] [--no-restore-focus] [--compact]
   desktop-ax-driver click     --app <key> (--action-id <id> | --label <sub >) [--window <sub|idx>] [--wait <sec>] [--stall-timeout <sec>] [--watch-file <path>] [--no-restore-focus] [--compact]
+  desktop-ax-driver answer    --app <key> [--option <id|idx|label>]... [--file <path> | --text <str>] [--skip] [--no-submit] [--window <sub|idx>] [--wait <sec>] [--stall-timeout <sec>] [--watch-file <path>] [--no-restore-focus] [--compact]
   desktop-ax-driver cancel    --app <key> [--window <sub|idx>] [--compact]
   desktop-ax-driver inspect   --app <key> [--window <sub|idx>] [--query <substr>] [--max-depth <N>] [--max-nodes <N>] [--compact]
   desktop-ax-driver act       --app <key> --path <0.2.1> --op press|click|focus-paste [--file <path>|--text <str>] [--replace] [--window <sub|idx>] [--no-restore-focus] [--compact]
@@ -676,6 +691,64 @@ struct PendingAction {
     }
 }
 
+struct QuestionOption {
+    let id: String
+    let label: String
+    let selected: Bool
+    let isOther: Bool
+    let element: AXUIElement
+    let clickableElement: AXUIElement
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = ["id": id, "label": label, "selected": selected]
+        if isOther { d["isOther"] = true }
+        return d
+    }
+}
+
+struct QuestionAction {
+    let id: String
+    let label: String
+    let kind: String // "submit" | "skip"
+    let enabled: Bool
+    let element: AXUIElement
+
+    func toDict() -> [String: Any] {
+        return ["id": id, "label": label, "kind": kind, "enabled": enabled]
+    }
+}
+
+struct PendingQuestion {
+    let title: String
+    let prompt: String
+    let step: String
+    let multiSelect: Bool
+    let options: [QuestionOption]
+    let hasFreeformInput: Bool
+    let freeformElement: AXUIElement?
+    let actions: [QuestionAction]
+    let container: AXUIElement
+    let pressableOptions: Bool
+
+    var signature: String {
+        let optSig = options.map { $0.label }.joined(separator: "|")
+        return "\(step)|\(title)|\(prompt)|\(optSig)"
+    }
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = [
+            "options": options.map { $0.toDict() },
+            "actions": actions.map { $0.toDict() },
+        ]
+        if !title.isEmpty { d["title"] = title }
+        if !prompt.isEmpty { d["prompt"] = prompt }
+        if !step.isEmpty { d["step"] = step }
+        if multiSelect { d["multiSelect"] = true }
+        if hasFreeformInput { d["hasFreeformInput"] = true }
+        return d
+    }
+}
+
 struct WindowSnapshot {
     let appKey: String
     let appName: String
@@ -693,6 +766,7 @@ struct WindowSnapshot {
     let domTruncated: Bool
     let turns: [ChatTurn]
     let pendingActions: [PendingAction]
+    let pendingQuestion: PendingQuestion?
     let promptElement: AXUIElement?
     let sendButton: AXUIElement?
     let stopButton: AXUIElement?
@@ -708,6 +782,10 @@ struct WindowSnapshot {
     var blockingActions: [PendingAction] {
         return pendingActions.filter { $0.category == "approval" || $0.category == "question" }
     }
+
+    var hasBlockingCard: Bool {
+        return pendingQuestion != nil || !blockingActions.isEmpty
+    }
 }
 
 struct TurnSignal {
@@ -719,11 +797,12 @@ struct TurnSignal {
     let completionAnchors: Int
     let tailSignature: String
     let pendingActions: [PendingAction]
+    let questionSignature: String
     let chatTitle: String
 
     init(busy: Bool, promptReady: Bool, hasActiveProgress: Bool, hasBusyTail: Bool,
          assistantCount: Int, completionAnchors: Int, tailSignature: String,
-         pendingActions: [PendingAction], chatTitle: String = "") {
+         pendingActions: [PendingAction], questionSignature: String = "", chatTitle: String = "") {
         self.busy = busy
         self.promptReady = promptReady
         self.hasActiveProgress = hasActiveProgress
@@ -732,11 +811,16 @@ struct TurnSignal {
         self.completionAnchors = completionAnchors
         self.tailSignature = tailSignature
         self.pendingActions = pendingActions
+        self.questionSignature = questionSignature
         self.chatTitle = chatTitle
     }
 
     var blockingKeys: Set<String> {
-        return Set(pendingActions.filter { $0.category == "approval" || $0.category == "question" }.map { "\($0.category):\($0.label)" })
+        var keys = Set(pendingActions.filter { $0.category == "approval" || $0.category == "question" }.map { "\($0.category):\($0.label)" })
+        if !questionSignature.isEmpty {
+            keys.insert("questionCard:\(questionSignature)")
+        }
+        return keys
     }
 }
 
@@ -904,6 +988,22 @@ struct NewChatSpec: Decodable {
     let maxNodes: Int
 }
 
+struct QuestionCardSpec: Decodable {
+    let container: SearchSpec
+    let titleSelector: SelectorSpec?
+    let promptSelector: SelectorSpec?
+    let stepSelector: SelectorSpec?
+    let optionSelector: SelectorSpec
+    let optionLabelSelector: SelectorSpec?
+    let otherOptionSelector: SelectorSpec?
+    let textInputSelector: SelectorSpec?
+    let multiSelectSelector: SelectorSpec?
+    let footerSelector: SelectorSpec?
+    let submitButtonSelector: SelectorSpec?
+    let skipButtonSelector: SelectorSpec?
+    let pressableOptions: Bool?
+}
+
 struct AdapterSpec: Decodable {
     let key: String
     let aliases: [String]
@@ -919,6 +1019,7 @@ struct AdapterSpec: Decodable {
     let sendButton: SearchSpec
     let activeProgress: SearchSpec?
     let turns: TurnsSpec
+    let questionCard: QuestionCardSpec?
     let chats: ChatsSpec
     let newChat: NewChatSpec
 }
@@ -1069,6 +1170,179 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
         return actions
     }
 
+    private func isOptionSelected(_ el: AXUIElement, clickable: AXUIElement) -> Bool {
+        for node in [clickable, el] {
+            if axBool(node, kAXSelectedAttribute) { return true }
+            if let v = axAttr(node, kAXValueAttribute) as? NSNumber, v.intValue == 1 { return true }
+            if let b = axAttr(node, kAXValueAttribute) as? Bool, b { return true }
+        }
+        if let cb = findFirst(el, maxDepth: 4, maxNodes: 20, match: { axRole($0) == "AXCheckBox" || axRole($0) == "AXRadioButton" }) {
+            if let v = axAttr(cb, kAXValueAttribute) as? NSNumber, v.intValue == 1 { return true }
+            if let b = axAttr(cb, kAXValueAttribute) as? Bool, b { return true }
+        }
+        return false
+    }
+
+    private func cleanOptionBadgePrefix(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 3 else { return s }
+        let chars = Array(s)
+        // Strip single-letter badge prefix like "A Option" or numeric prefix like "1. Option" / "1 Option"
+        if chars[0].isLetter && chars[0].isUppercase && chars[1] == " " {
+            return String(chars.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if chars[0].isNumber {
+            var i = 0
+            while i < chars.count && chars[i].isNumber { i += 1 }
+            if i < chars.count && (chars[i] == "." || chars[i] == ")") { i += 1 }
+            if i < chars.count && chars[i] == " " {
+                return String(chars.dropFirst(i + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    private func extractOptionLabel(_ el: AXUIElement, clickable: AXUIElement, labelSel: SelectorSpec?) -> String {
+        if let ls = labelSel, let lblNode = findFirst(el, maxDepth: 6, maxNodes: 40, match: { ls.matches($0) }) {
+            let t = collectCleanText(lblNode, maxNodes: 30).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+        }
+        let direct = !axTitle(clickable).isEmpty ? axTitle(clickable) : (!axDesc(clickable).isEmpty ? axDesc(clickable) : (!axTitle(el).isEmpty ? axTitle(el) : axDesc(el)))
+        if !direct.isEmpty {
+            return cleanOptionBadgePrefix(direct)
+        }
+        let txt = collectCleanText(el, maxNodes: 40).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanOptionBadgePrefix(txt)
+    }
+
+    private func extractPendingQuestion(chat: AXUIElement) -> PendingQuestion? {
+        guard let qSpec = spec.questionCard else { return nil }
+        let containerSkip = skipFn(qSpec.container.skip, transcript: qSpec.container.skipTranscript ?? false)
+
+        // Find the first matching container that genuinely holds question options, a step prompt, or a freeform input
+        // (avoids mistaking unrelated info/billing banners sharing a base tray class for an AskQuestion dialog).
+        var matchedContainer: AXUIElement? = nil
+        var matchedOptionEls: [AXUIElement] = []
+        var matchedPromptEl: AXUIElement? = nil
+        var matchedInputEl: AXUIElement? = nil
+
+        var visited = 0
+        func scanContainers(_ el: AXUIElement, _ depth: Int) {
+            if matchedContainer != nil || visited >= qSpec.container.maxNodes || depth > qSpec.container.maxDepth { return }
+            visited += 1
+            if containerSkip(el) { return }
+            if qSpec.container.selector.matches(el) {
+                let optEls = findAll(el, maxDepth: 16, maxNodes: 1500) { qSpec.optionSelector.matches($0) }
+                let pEl = qSpec.promptSelector.flatMap { ps in findFirst(el, maxDepth: 12, maxNodes: 400, match: { ps.matches($0) }) }
+                let inEl = qSpec.textInputSelector.flatMap { tis in findFirst(el, maxDepth: 16, maxNodes: 800, match: { tis.matches($0) }) }
+                if !optEls.isEmpty || pEl != nil || inEl != nil {
+                    matchedContainer = el
+                    matchedOptionEls = optEls
+                    matchedPromptEl = pEl
+                    matchedInputEl = inEl
+                    return
+                }
+            }
+            for c in axChildren(el) {
+                scanContainers(c, depth + 1)
+                if matchedContainer != nil { return }
+            }
+        }
+        scanContainers(chat, 0)
+
+        guard let container = matchedContainer else { return nil }
+
+        var title = ""
+        if let ts = qSpec.titleSelector, let tEl = findFirst(container, maxDepth: 10, maxNodes: 200, match: { ts.matches($0) }) {
+            title = collectCleanText(tEl, maxNodes: 30).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if title.isEmpty {
+            let ct = !axTitle(container).isEmpty ? axTitle(container) : axDesc(container)
+            title = ct.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let prompt = matchedPromptEl.map { collectCleanText($0, maxNodes: 120).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        if title == prompt { title = "" }
+
+        let step: String = qSpec.stepSelector.flatMap { ss in
+            findFirst(container, maxDepth: 12, maxNodes: 300, match: { ss.matches($0) })
+                .map { collectCleanText($0, maxNodes: 20).trimmingCharacters(in: .whitespacesAndNewlines) }
+        } ?? ""
+
+        let pressable = qSpec.pressableOptions ?? true
+        var options: [QuestionOption] = []
+        for (i, optEl) in matchedOptionEls.enumerated() {
+            let role = axRole(optEl)
+            let directClickable = (role == "AXButton" || role == "AXRadioButton" || role == "AXCheckBox" || axActionNames(optEl).contains(kAXPressAction))
+            let clickable: AXUIElement
+            if directClickable {
+                clickable = optEl
+            } else if let childBtn = findFirst(optEl, maxDepth: 4, maxNodes: 20, match: {
+                let r = axRole($0)
+                return r == "AXButton" || r == "AXRadioButton" || r == "AXCheckBox"
+            }) {
+                clickable = childBtn
+            } else {
+                clickable = optEl
+            }
+
+            let label = extractOptionLabel(optEl, clickable: clickable, labelSel: qSpec.optionLabelSelector)
+            let lowLabel = label.lowercased()
+            let hasInputChild = qSpec.textInputSelector.map { tis in
+                findFirst(optEl, maxDepth: 8, maxNodes: 80, match: { tis.matches($0) }) != nil
+            } ?? false
+            let isOther = hasInputChild
+                || (qSpec.otherOptionSelector?.matches(optEl) ?? false)
+                || (qSpec.otherOptionSelector?.matches(clickable) ?? false)
+                || lowLabel == "other" || lowLabel == "other..." || lowLabel.hasPrefix("other ")
+            let selected = isOptionSelected(optEl, clickable: clickable)
+            let finalLabel = label.isEmpty ? (isOther ? "Other..." : "Option \(i + 1)") : label
+            options.append(QuestionOption(
+                id: "opt-\(i + 1)",
+                label: finalLabel,
+                selected: selected,
+                isOther: isOther,
+                element: optEl,
+                clickableElement: clickable
+            ))
+        }
+
+        let multiSelect = qSpec.multiSelectSelector.map { ms in
+            findFirst(container, maxDepth: 14, maxNodes: 800, match: { ms.matches($0) }) != nil
+        } ?? false
+
+        let actionScope: AXUIElement = qSpec.footerSelector.flatMap { fs in
+            findFirst(container, maxDepth: 12, maxNodes: 400, match: { fs.matches($0) })
+        } ?? container
+
+        var qActions: [QuestionAction] = []
+        if let subSel = qSpec.submitButtonSelector,
+           let subBtn = findFirst(actionScope, maxDepth: 10, maxNodes: 300, match: { subSel.matches($0) }) {
+            let lbl = !axTitle(subBtn).isEmpty ? axTitle(subBtn) : (!axDesc(subBtn).isEmpty ? axDesc(subBtn) : collectCleanText(subBtn, maxNodes: 15))
+            qActions.append(QuestionAction(id: "submit", label: lbl.isEmpty ? "Submit" : lbl, kind: "submit", enabled: axEnabled(subBtn), element: subBtn))
+        }
+        if let skipSel = qSpec.skipButtonSelector,
+           let skipBtn = findFirst(actionScope, maxDepth: 10, maxNodes: 300, match: { skipSel.matches($0) })
+            ?? findFirst(container, maxDepth: 10, maxNodes: 400, match: { skipSel.matches($0) }) {
+            let lbl = !axTitle(skipBtn).isEmpty ? axTitle(skipBtn) : (!axDesc(skipBtn).isEmpty ? axDesc(skipBtn) : collectCleanText(skipBtn, maxNodes: 15))
+            qActions.append(QuestionAction(id: "skip", label: lbl.isEmpty ? "Skip" : lbl, kind: "skip", enabled: axEnabled(skipBtn), element: skipBtn))
+        }
+
+        let hasFreeform = (matchedInputEl != nil) || options.contains(where: { $0.isOther })
+        return PendingQuestion(
+            title: title,
+            prompt: prompt,
+            step: step,
+            multiSelect: multiSelect,
+            options: options,
+            hasFreeformInput: hasFreeform,
+            freeformElement: matchedInputEl,
+            actions: qActions,
+            container: container,
+            pressableOptions: pressable
+        )
+    }
+
     private func hasBusyTailMarker(transcript: AXUIElement, maxNodes: Int, suffixCount: Int) -> Bool {
         guard !spec.turns.busyTailMarkers.isEmpty else { return false }
         let tailText = findAll(transcript, maxDepth: 25, maxNodes: maxNodes) { axRole($0) == "AXStaticText" }.suffix(suffixCount)
@@ -1090,7 +1364,7 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
                 pid: app.processIdentifier, windowIndex: index, windowTitle: wTitle, chatTitle: "",
                 hasChatPanel: false, hasPrompt: false, mode: "", model: "", busy: false,
                 completionAnchors: 0, domTruncated: false, turns: [], pendingActions: [],
-                promptElement: nil, sendButton: nil, stopButton: nil
+                pendingQuestion: nil, promptElement: nil, sendButton: nil, stopButton: nil
             )
         }
 
@@ -1177,11 +1451,13 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             actions = collectPendingActions(chat: chat, transcript: nil, stopBtn: stopBtn, maxNodes: 3000)
         }
 
+        let pendingQuestion = extractPendingQuestion(chat: chat)
         return WindowSnapshot(
             appKey: key, appName: app.localizedName ?? displayName, bundleId: app.bundleIdentifier ?? "",
             pid: app.processIdentifier, windowIndex: index, windowTitle: wTitle, chatTitle: chatTitle,
             hasChatPanel: true, hasPrompt: promptEl != nil, mode: meta.mode, model: meta.model,
-            busy: busy, completionAnchors: anchorCount, domTruncated: domTruncated, turns: turns, pendingActions: actions,
+            busy: busy, completionAnchors: anchorCount, domTruncated: domTruncated, turns: turns,
+            pendingActions: actions, pendingQuestion: pendingQuestion,
             promptElement: promptEl, sendButton: sendBtn, stopButton: stopBtn
         )
     }
@@ -1336,11 +1612,12 @@ struct SpecDesktopAdapter: DesktopAppAdapter {
             actions = collectPendingActions(chat: chat, transcript: nil, stopBtn: stopBtn, maxNodes: 3000)
         }
 
+        let pendingQuestion = extractPendingQuestion(chat: chat)
         let chatTitle = extractChatTitle(window: window, chat: chat)
         let promptReady = (promptEl != nil) && !busy
         return TurnSignal(busy: busy, promptReady: promptReady, hasActiveProgress: hasActiveProgress, hasBusyTail: hasBusyTail,
                           assistantCount: assistantCount, completionAnchors: completionAnchors, tailSignature: tailSig,
-                          pendingActions: actions, chatTitle: chatTitle)
+                          pendingActions: actions, questionSignature: pendingQuestion?.signature ?? "", chatTitle: chatTitle)
     }
 }
 
@@ -1765,7 +2042,7 @@ func waitForTurnCompletion(
 
         if stallTimeoutSec > 0 && idle >= TimeInterval(stallTimeoutSec) {
             let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
-            return WaitOutcome(completed: false, waitingForAction: !finalSnap.blockingActions.isEmpty,
+            return WaitOutcome(completed: false, waitingForAction: finalSnap.hasBlockingCard,
                                stalled: true, idleSec: Int(idle), snapshot: finalSnap)
         }
 
@@ -1774,7 +2051,7 @@ func waitForTurnCompletion(
     }
 
     let finalSnap = adapter.inspectWindow(app: app, window: window, index: windowIndex)
-    return WaitOutcome(completed: false, waitingForAction: !finalSnap.blockingActions.isEmpty,
+    return WaitOutcome(completed: false, waitingForAction: finalSnap.hasBlockingCard,
                        stalled: false, idleSec: Int(Date().timeIntervalSince(lastActivityAt)), snapshot: finalSnap)
 }
 
@@ -1806,6 +2083,9 @@ func snapshotSummaryDict(_ s: WindowSnapshot, geometry: WindowGeometryInfo? = ni
         "turns": selectedTurns.map { $0.toDict() },
         "pendingActions": s.pendingActions.map { $0.toDict() }
     ]
+    if let pq = s.pendingQuestion {
+        out["pendingQuestion"] = pq.toDict()
+    }
     if s.domTruncated {
         out["domTruncated"] = true
     }
@@ -2426,6 +2706,7 @@ func cmdDiscover() {
                     "busy": s.busy,
                     "turnCount": s.turns.count,
                     "pendingActionCount": s.pendingActions.count,
+                    "hasQuestion": s.pendingQuestion != nil,
                     "windowState": g.state,
                     "minimized": g.minimized,
                     "maximized": g.maximized,
@@ -2692,6 +2973,363 @@ func cmdClick() {
     )
 }
 
+@discardableResult
+func pressOrClickElement(
+    app: NSRunningApplication,
+    window: AXUIElement,
+    element: AXUIElement,
+    pressable: Bool,
+    restoreCtx: WindowRestoreContext,
+    restoreFocus: Bool
+) -> Bool {
+    if pressable && AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
+        return true
+    }
+    if activateWindowAndVerifyFrontmost(app: app, window: window) {
+        Thread.sleep(forTimeInterval: 0.15)
+        if pressable && AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
+            if restoreFocus { restoreCtx.restoreFocusNow() }
+            return true
+        }
+        AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+        Thread.sleep(forTimeInterval: 0.12)
+        if CGPreflightPostEventAccess() && clickCenter(of: element) {
+            Thread.sleep(forTimeInterval: 0.12)
+            if restoreFocus { restoreCtx.restoreFocusNow() }
+            return true
+        }
+        if restoreFocus { restoreCtx.restoreFocusNow() }
+    }
+    return false
+}
+
+func writeTextToInputElement(
+    appKey: String,
+    app: NSRunningApplication,
+    window: AXUIElement,
+    element: AXUIElement,
+    payload: String,
+    restoreCtx: WindowRestoreContext,
+    restoreFocus: Bool
+) -> Bool {
+    // Always use focus-guarded Cmd+A/Cmd+V paste for question freeform inputs:
+    // React controlled <input> and ProseMirror/Monaco editors can accept AXValue mutations
+    // without firing synthetic onChange/transaction events, leaving Submit/Continue disabled.
+    _ = appKey
+    guard CGPreflightPostEventAccess() else {
+        restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
+        fail(
+            "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); synthetic Cmd+V for custom answer text would be dropped",
+            hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent.",
+            errorClass: "permission"
+        )
+    }
+    guard activateWindowAndVerifyFrontmost(app: app, window: window, timeout: 1.8) else {
+        if restoreFocus { restoreCtx.restoreFocusNow(); restoreCtx.restoreMinimizedAndHidden() }
+        fail("Refused to paste custom answer: target window did not become frontmost.", errorClass: "target_error")
+    }
+    _ = AXUIElementPerformAction(element, kAXPressAction as CFString)
+    _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, true as CFBoolean)
+    Thread.sleep(forTimeInterval: 0.16)
+    if !axBool(element, kAXFocusedAttribute) {
+        clickCenter(of: element)
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, true as CFBoolean)
+        Thread.sleep(forTimeInterval: 0.16)
+    }
+    guard axBool(element, kAXFocusedAttribute) else {
+        if restoreFocus { restoreCtx.restoreFocusNow(); restoreCtx.restoreMinimizedAndHidden() }
+        fail("Refused to paste custom answer: question text input did not report AXFocused=true (3-point focus guard).", errorClass: "ui_drift")
+    }
+    let clipBackup = ClipboardSnapshot.capture()
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(payload, forType: .string)
+    Thread.sleep(forTimeInterval: 0.06)
+    sendKey(0x00, flags: .maskCommand) // Cmd+A
+    Thread.sleep(forTimeInterval: 0.06)
+    sendKey(0x09, flags: .maskCommand) // Cmd+V
+    Thread.sleep(forTimeInterval: 0.22)
+    clipBackup.restore()
+    if restoreFocus {
+        restoreCtx.restoreFocusNow()
+    }
+    return true
+}
+
+func resolveQuestionOption(_ query: String, in options: [QuestionOption]) -> (option: QuestionOption?, error: String?, errorClass: String?, candidates: [String]) {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+        return (nil, "Empty --option value.", "config", [])
+    }
+    if let byId = options.first(where: { $0.id.caseInsensitiveCompare(q) == .orderedSame }) {
+        return (byId, nil, nil, [])
+    }
+    if let idx = Int(q), idx >= 1 && idx <= options.count {
+        return (options[idx - 1], nil, nil, [])
+    }
+    let exact = options.filter { $0.label.caseInsensitiveCompare(q) == .orderedSame }
+    if exact.count == 1 { return (exact[0], nil, nil, []) }
+    let sub = options.filter { $0.label.localizedCaseInsensitiveContains(q) }
+    if sub.count == 1 { return (sub[0], nil, nil, []) }
+    if sub.count > 1 {
+        return (nil, "Ambiguous --option '\(q)' matched \(sub.count) options; refusing to guess.", "ambiguous", sub.map { "\($0.id):\($0.label)" })
+    }
+    return (nil, "Option '\(q)' not found in active question card.", "target_error", options.map { "\($0.id):\($0.label)" })
+}
+
+func cmdAnswer() {
+    guard let appKey = argVal("--app") else { fail("answer requires --app cursor|vscode", errorClass: "config") }
+    let optionQueries = argVals("--option")
+    let doSkip = hasFlag("--skip")
+    let noSubmit = hasFlag("--no-submit")
+    var customText: String? = nil
+    if let fp = argVal("--file") {
+        guard let s = try? String(contentsOfFile: fp, encoding: .utf8), !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            fail("Could not read non-empty UTF-8 answer text from \(fp)", errorClass: "config")
+        }
+        customText = s
+    } else if let t = argVal("--text") {
+        let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { fail("--text must be non-empty", errorClass: "config") }
+        customText = t
+    }
+    if doSkip && (!optionQueries.isEmpty || customText != nil) {
+        fail("--skip cannot be combined with --option or --text/--file", errorClass: "config")
+    }
+    if !doSkip && optionQueries.isEmpty && customText == nil {
+        fail("answer requires --option <id|idx|label>, --text/--file <answer>, or --skip", errorClass: "config")
+    }
+
+    let opts = ChatGuardOptions.parse(defaultWaitSec: 0)
+    let (adapter, app, win, rawSnap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
+    let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: win)
+    let (initialSnap, _) = recoverMinimizedWindowIfNeeded(
+        adapter: adapter, app: app, window: win, snap: rawSnap, restoreCtx: restoreCtx,
+        allowFocusFallback: true, expectedChat: opts.expectedChat
+    )
+    let (snap, chatRebound) = ensureExpectedChat(
+        adapter: adapter, app: app, window: win, initialSnap: initialSnap,
+        expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
+        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+    )
+
+    guard let pq = snap.pendingQuestion else {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        let avail = snap.pendingActions.map { "\($0.id):\($0.label)" }.joined(separator: ", ")
+        fail(
+            "No active question card visible in \(snap.appName) window '\(snap.windowTitle)'",
+            hint: avail.isEmpty ? "Run 'status' or 'inspect --target \(snap.appKey)' to verify current UI state." : "Available pendingActions: \(avail)",
+            errorClass: "target_error"
+        )
+    }
+
+    let beforeSignal = adapter.inspectTurnSignal(window: win)
+    var selectedLabels: [String] = []
+    var submitted = false
+
+    if doSkip {
+        guard let skipAct = pq.actions.first(where: { $0.kind == "skip" && $0.enabled }) else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            fail("Skip button not available on active question card", errorClass: "target_error")
+        }
+        guard pressOrClickElement(app: app, window: win, element: skipAct.element, pressable: true, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus) else {
+            restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+            fail("Failed to press Skip button '\(skipAct.label)'", errorClass: "ui_drift")
+        }
+        selectedLabels.append(skipAct.label)
+        submitted = true
+    } else {
+        // Validate all --option targets upfront before mutating UI state.
+        var resolvedIds: [String] = []
+        for q in optionQueries {
+            let res = resolveQuestionOption(q, in: pq.options)
+            if let err = res.error {
+                restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+                let key = (res.errorClass == "ambiguous") ? "candidates" : "available"
+                fail(err, hint: "Pass an exact option id (e.g. opt-1), 1-based index, or unique label substring.", errorClass: res.errorClass, extra: [key: res.candidates])
+            }
+            if let opt = res.option, !resolvedIds.contains(opt.id) {
+                resolvedIds.append(opt.id)
+            }
+        }
+
+        for (stepIdx, optId) in resolvedIds.enumerated() {
+            let curSnap = (stepIdx == 0) ? snap : adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+            guard let curPq = curSnap.pendingQuestion, curPq.signature == pq.signature,
+                  let opt = curPq.options.first(where: { $0.id == optId }) else {
+                break
+            }
+            selectedLabels.append(opt.label)
+            if !opt.selected {
+                guard pressOrClickElement(
+                    app: app, window: win, element: opt.clickableElement,
+                    pressable: curPq.pressableOptions, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+                ) else {
+                    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+                    fail("Failed to select option '\(opt.label)' (\(opt.id))", errorClass: "ui_drift")
+                }
+                Thread.sleep(forTimeInterval: 0.18)
+            }
+        }
+
+        if let payload = customText {
+            var curSnap = optionQueries.isEmpty ? snap : adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+            // Always ensure the "Other" option is selected first even when the editor is pre-mounted
+            // (in Grok Build, typing into a pre-mounted editor updates freeform text without adding Other to selections).
+            if let curPq = curSnap.pendingQuestion, curPq.signature == pq.signature,
+               let otherOpt = curPq.options.first(where: { $0.isOther }), !otherOpt.selected {
+                _ = pressOrClickElement(
+                    app: app, window: win, element: otherOpt.clickableElement,
+                    pressable: curPq.pressableOptions,
+                    restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+                )
+                Thread.sleep(forTimeInterval: 0.18)
+                curSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+            }
+            var inputEl = curSnap.pendingQuestion?.freeformElement
+            if inputEl == nil {
+                let deadline = Date().addingTimeInterval(1.5)
+                while Date() < deadline && inputEl == nil {
+                    Thread.sleep(forTimeInterval: 0.15)
+                    curSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+                    inputEl = curSnap.pendingQuestion?.freeformElement
+                }
+            }
+            guard let targetInput = inputEl else {
+                restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+                fail(
+                    "No freeform / 'Other' text input found on active question card",
+                    hint: "Select one of the listed options with --option, or inspect the dialog with 'inspect'.",
+                    errorClass: "ui_drift",
+                    extra: ["available": pq.options.map { "\($0.id):\($0.label)" }]
+                )
+            }
+            _ = writeTextToInputElement(
+                appKey: snap.appKey, app: app, window: win, element: targetInput,
+                payload: payload, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+            )
+            selectedLabels.append("Other: \(String(payload.prefix(80)))")
+            Thread.sleep(forTimeInterval: 0.18)
+        }
+
+        if !noSubmit {
+            let subDeadline = Date().addingTimeInterval(1.6)
+            while Date() < subDeadline {
+                let postSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+                guard let postPq = postSnap.pendingQuestion else {
+                    // Card closed / auto-submitted after option click
+                    submitted = true
+                    break
+                }
+                if postPq.signature != pq.signature {
+                    // Card auto-advanced to next step
+                    submitted = true
+                    break
+                }
+                if let subAct = postPq.actions.first(where: { $0.kind == "submit" && $0.enabled }) {
+                    if pressOrClickElement(app: app, window: win, element: subAct.element, pressable: true, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus) {
+                        submitted = true
+                        Thread.sleep(forTimeInterval: 0.22)
+                    }
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            if !submitted {
+                restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+                fail(
+                    "Question submit button did not become enabled after selecting answer",
+                    hint: "Run 'status' to check whether all required selections were made, or pass --no-submit.",
+                    errorClass: "ui_drift"
+                )
+            }
+        }
+    }
+
+    // Observe immediate post-submit transition:
+    // - If a multi-step carousel already advanced to the next step, return exit 4 immediately with the new card.
+    // - If the old card closed, clear its blockingKeys from waitBeforeSignal so a subsequent identical question isn't masked.
+    var cardClosedAfterSubmit = false
+    if submitted {
+        let settleDeadline = Date().addingTimeInterval(0.65)
+        while Date() < settleDeadline {
+            let postSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+            guard let postPq = postSnap.pendingQuestion else {
+                cardClosedAfterSubmit = true
+                break
+            }
+            if postPq.signature != pq.signature {
+                restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+                var outNext: [String: Any] = [
+                    "ok": true,
+                    "answered": true,
+                    "selectedOptions": selectedLabels,
+                    "submitted": true,
+                    "waitingForAction": true,
+                    "app": snap.appKey,
+                    "window": snap.windowTitle,
+                    "pendingQuestion": postPq.toDict(),
+                    "pendingActions": postSnap.pendingActions.map { $0.toDict() },
+                ]
+                if !postSnap.latestReply.isEmpty { outNext["latestReply"] = postSnap.latestReply }
+                if chatRebound { outNext["chatRebound"] = true }
+                emitJson(outNext)
+                finish(4)
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+    }
+
+    if noSubmit || opts.waitSec <= 0 {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        let afterSnap = adapter.inspectWindow(app: app, window: win, index: snap.windowIndex)
+        var outNow: [String: Any] = [
+            "ok": true,
+            "answered": true,
+            "selectedOptions": selectedLabels,
+            "submitted": submitted,
+            "app": snap.appKey,
+            "window": snap.windowTitle
+        ]
+        if let nextPq = afterSnap.pendingQuestion {
+            outNow["waitingForAction"] = true
+            outNow["pendingQuestion"] = nextPq.toDict()
+            outNow["pendingActions"] = afterSnap.pendingActions.map { $0.toDict() }
+        }
+        if chatRebound { outNow["chatRebound"] = true }
+        emitJson(outNow)
+        finish(afterSnap.pendingQuestion != nil ? 4 : 0)
+    }
+
+    let waitBeforeSignal: TurnSignal = cardClosedAfterSubmit
+        ? TurnSignal(
+            busy: beforeSignal.busy,
+            promptReady: beforeSignal.promptReady,
+            hasActiveProgress: beforeSignal.hasActiveProgress,
+            hasBusyTail: beforeSignal.hasBusyTail,
+            assistantCount: beforeSignal.assistantCount,
+            completionAnchors: beforeSignal.completionAnchors,
+            tailSignature: beforeSignal.tailSignature,
+            pendingActions: [],
+            questionSignature: "",
+            chatTitle: beforeSignal.chatTitle
+        )
+        : beforeSignal
+
+    let outcome = waitForTurnCompletion(
+        adapter: adapter, app: app, window: win, windowIndex: snap.windowIndex,
+        beforeSignal: waitBeforeSignal, requireChange: true, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus,
+        waitSec: opts.waitSec, stallTimeoutSec: opts.stallSec, watchFile: opts.watchFile,
+        expectedChat: opts.expectedChat ?? snap.chatTitle
+    )
+    restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+    emitWaitOutcome(
+        outcome, app: app, window: win, maxTurns: 4, chatRebound: chatRebound,
+        driftMessage: "Window drifted away from bound chat while waiting after answering question.",
+        extra: ["answered": true, "selectedOptions": selectedLabels, "submitted": submitted]
+    )
+}
+
 func cmdSend() {
     guard let appKey = argVal("--app") else { fail("send requires --app cursor|vscode") }
     guard let filePath = argVal("--file") else { fail("send requires --file <path>") }
@@ -2716,7 +3354,34 @@ func cmdSend() {
         verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
     )
 
-    guard snap.hasChatPanel, let promptEl = snap.promptElement else {
+    guard snap.hasChatPanel else {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        fail("Chat panel not found in \(snap.appName) window '\(snap.windowTitle)'",
+             hint: "Open the Chat panel and make sure it is visible, or run 'inspect --target \(snap.appKey) --query Chat' to check for UI drift (scripts/adapters/\(snap.appKey).json).",
+             errorClass: "ui_drift")
+    }
+    if snap.hasBlockingCard {
+        restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
+        let isQ = snap.pendingQuestion != nil
+        var extra: [String: Any] = [
+            "waitingForAction": true,
+            "window": snap.windowTitle,
+            "pendingActions": snap.pendingActions.map { $0.toDict() }
+        ]
+        if let pq = snap.pendingQuestion {
+            extra["pendingQuestion"] = pq.toDict()
+        }
+        fail(
+            "\(snap.appName) is waiting on an interactive \(isQ ? "question" : "approval") card",
+            hint: isQ
+                ? "Answer the active question card with 'answer --session <session> --option ...' or '--text ...' instead of cancelling."
+                : "Inspect and respond to pendingActions with 'click' instead of cancelling.",
+            code: 4,
+            errorClass: "waiting_for_action",
+            extra: extra
+        )
+    }
+    guard let promptEl = snap.promptElement else {
         restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         fail("Prompt input not found in \(snap.appName) window '\(snap.windowTitle)'",
              hint: "Open the Chat panel and make sure the input box is visible, or run 'inspect --target \(snap.appKey) --query Prompt' to check for UI drift (scripts/adapters/\(snap.appKey).json).",
@@ -2810,7 +3475,7 @@ func cmdWait() {
         emitJson(out)
         finish(0)
     }
-    if !sig0.blockingKeys.isEmpty && !sig0.busy {
+    if !sig0.blockingKeys.isEmpty {
         restoreWindowStateIfNeeded(restoreCtx, window: win, restoreFocus: opts.restoreFocus)
         let geom = inspectWindowGeometry(app: app, window: win)
         var out = snapshotSummaryDict(snap, geometry: geom, maxTurns: 2)
@@ -3167,6 +3832,7 @@ let commandRegistry: [String: () -> Void] = [
     "new-chat": cmdNewChat,
     "cancel": cmdCancel,
     "click": cmdClick,
+    "answer": cmdAnswer,
     "send": cmdSend,
     "wait": cmdWait,
     "inspect": cmdInspect,

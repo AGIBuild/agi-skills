@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,7 @@ class DesktopSessionTransport(SessionTransport):
                     "mode": snap.get("mode"),
                     "model": snap.get("model"),
                     "busy": True if snap.get("busy") else None,
+                    "pendingQuestion": snap.get("pendingQuestion"),
                     "pendingActions": snap.get("pendingActions"),
                 },
                 keep_keys=("ok", "session", "target", "window"),
@@ -437,6 +439,8 @@ class DesktopSessionTransport(SessionTransport):
             out["state"] = res["windowStateBefore"]
         if res.get("waitingForAction"):
             out["waiting_for_action"] = True
+            if res.get("pendingQuestion"):
+                out["pendingQuestion"] = res["pendingQuestion"]
             out["pendingActions"] = res.get("pendingActions", [])
         elif res.get("pendingActions"):
             non_stop = [a for a in res["pendingActions"] if a.get("category") != "stop"]
@@ -478,6 +482,7 @@ class DesktopSessionTransport(SessionTransport):
             "max_turns": rec.get("max_turns") if rec.get("max_turns") is not None else DEFAULT_MAX_TURNS,
             "mode": res.get("mode"),
             "model": res.get("model"),
+            "pendingQuestion": res.get("pendingQuestion"),
             "pendingActions": res.get("pendingActions"),
         }
         emit_json(prune_empty(out, keep_keys=("ok", "session", "busy", "turns")), pretty=pretty)
@@ -554,6 +559,8 @@ class DesktopSessionTransport(SessionTransport):
             out["subagents_spawned"] = outcome.subagents_spawned
         if res.get("waitingForAction"):
             out["waiting_for_action"] = True
+            if res.get("pendingQuestion"):
+                out["pendingQuestion"] = res["pendingQuestion"]
             out["pendingActions"] = res.get("pendingActions", [])
         if truncated:
             out["truncated"] = True
@@ -624,6 +631,8 @@ class DesktopSessionTransport(SessionTransport):
             out["sticky_stop"] = True
         if res.get("waitingForAction"):
             out["waiting_for_action"] = True
+            if res.get("pendingQuestion"):
+                out["pendingQuestion"] = res["pendingQuestion"]
             out["pendingActions"] = res.get("pendingActions", [])
         self._reconciler.attach_error_diagnostics(
             out, rc=rc, res=res, turn_error=turn_error, include_stalled=False, include_drifted_flag=True
@@ -632,6 +641,164 @@ class DesktopSessionTransport(SessionTransport):
             out["ok"] = False
         emit_json(prune_empty(out, keep_keys=("ok", "session")), pretty=pretty)
         return rc
+
+    _MAX_ANSWER_TEXT_BYTES = 256 * 1024
+
+    def answer(self, rec: dict[str, Any], args: argparse.Namespace, *, pretty: bool) -> int:
+        options = [str(o).strip() for o in (getattr(args, "option", None) or []) if str(o).strip()]
+        skip = bool(getattr(args, "skip", False))
+        no_submit = bool(getattr(args, "no_submit", False))
+        text_arg = getattr(args, "text", None)
+        text_file_arg = getattr(args, "text_file", None)
+
+        if text_arg is not None and text_file_arg is not None:
+            return emit_error("Provide either --text or --text-file, not both.", error_class="config", pretty=pretty)
+        custom_text: str | None = None
+        if text_file_arg is not None:
+            path = Path(text_file_arg).expanduser()
+            if not path.is_file():
+                return emit_error(f"Answer text file not found: {path}", error_class="config", pretty=pretty)
+            if path.stat().st_size > self._MAX_ANSWER_TEXT_BYTES:
+                return emit_error(
+                    f"Answer text file exceeds maximum size ({self._MAX_ANSWER_TEXT_BYTES} bytes): {path}",
+                    error_class="config",
+                    pretty=pretty,
+                )
+            raw = path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return emit_error(f"Answer text file is empty: {path}", error_class="config", pretty=pretty)
+            custom_text = raw
+        elif text_arg == "-":
+            raw = sys.stdin.read(self._MAX_ANSWER_TEXT_BYTES + 1)
+            if len(raw.encode("utf-8")) > self._MAX_ANSWER_TEXT_BYTES:
+                return emit_error(
+                    f"Stdin answer text exceeds maximum size ({self._MAX_ANSWER_TEXT_BYTES} bytes).",
+                    error_class="config",
+                    pretty=pretty,
+                )
+            raw = raw.strip()
+            if not raw:
+                return emit_error("Stdin answer text ('--text -') was empty.", error_class="config", pretty=pretty)
+            custom_text = raw
+        elif text_arg is not None:
+            raw = str(text_arg).strip()
+            if not raw:
+                return emit_error("--text must be non-empty.", error_class="config", pretty=pretty)
+            if len(raw.encode("utf-8")) > self._MAX_ANSWER_TEXT_BYTES:
+                return emit_error(
+                    f"--text exceeds maximum size ({self._MAX_ANSWER_TEXT_BYTES} bytes).",
+                    error_class="config",
+                    pretty=pretty,
+                )
+            custom_text = raw
+
+        if skip and (options or custom_text is not None):
+            return emit_error("--skip cannot be combined with --option or --text/--text-file.", error_class="config", pretty=pretty)
+        if not skip and not options and custom_text is None:
+            return emit_error(
+                "answer requires --option <id|idx|label>, --text/--text-file <answer>, or --skip.",
+                error_class="config",
+                pretty=pretty,
+            )
+
+        wait_arg = getattr(args, "wait", None)
+        wait_sec = 0 if no_submit else (wait_arg if wait_arg is not None else DEFAULT_DESKTOP_TIMEOUT_SEC)
+        stall_arg = getattr(args, "stall_timeout", None)
+        stall_sec = stall_arg if stall_arg is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
+        watch_path = self._store().native_watch_path(rec["target"], rec.get("target_session_id"))
+        guard = self._reconciler.resolve_guard(rec, include_verify_turn=True)
+
+        rc, res = self._drv().desktop_answer(
+            target=rec["target"],
+            window=rec.get("window"),
+            options=options,
+            text=custom_text,
+            skip=skip,
+            no_submit=no_submit,
+            expected_chat=guard.expected_chat,
+            expected_workspace=guard.expected_workspace,
+            chat_rank=guard.chat_rank,
+            verify_turn=guard.verify_turn,
+            wait_sec=wait_sec,
+            stall_timeout_sec=stall_sec,
+            watch_file=str(watch_path) if watch_path else None,
+            restore_focus=bool(rec.get("restore_focus", True)),
+        )
+
+        out: dict[str, Any] = {
+            "ok": bool(res.get("ok")),
+            "session": rec["session"],
+            "answered": bool(res.get("answered")),
+            "selected_options": res.get("selectedOptions"),
+            "submitted": res.get("submitted"),
+        }
+        turn_error = ""
+        bounded = ""
+        if "latestReply" in res or res.get("driftedWhileWaiting"):
+            outcome = self._reconciler.finalize_turn(rec, res, rc)
+            rc, res, turn_error = outcome.exit_code, outcome.driver_res, outcome.turn_error
+            self._repo.save(rec)
+            max_chars = resolve_max_reply_chars(rec, args)
+            bounded, truncated, reply_file = self.bound_reply(
+                outcome.reply,
+                tag=f"answer-{rec['target']}",
+                max_chars=max_chars,
+                output_file=getattr(args, "output_file", None),
+            )
+            out["ok"] = rc in (EXIT_OK, EXIT_WAITING_FOR_ACTION)
+            out["reply"] = bounded
+            out["reply_source"] = outcome.reply_source
+            if outcome.subagents_spawned:
+                out["subagents_spawned"] = outcome.subagents_spawned
+            if truncated:
+                out["truncated"] = True
+            if reply_file:
+                out["reply_file"] = reply_file
+
+        native_sid = rec.get("target_session_id")
+        store_file = self._store().native_store_path(rec["target"], native_sid)
+        out["target_session_id"] = native_sid
+        if store_file:
+            out["store_path"] = str(store_file)
+        if res.get("stickyStop"):
+            out["sticky_stop"] = True
+        if res.get("waitingForAction"):
+            out["waiting_for_action"] = True
+            if res.get("pendingQuestion"):
+                out["pendingQuestion"] = res["pendingQuestion"]
+            out["pendingActions"] = res.get("pendingActions", [])
+        elif res.get("pendingQuestion"):
+            out["pendingQuestion"] = res["pendingQuestion"]
+        self._reconciler.attach_error_diagnostics(
+            out, rc=rc, res=res, turn_error=turn_error, include_stalled=True, include_drifted_flag=True
+        )
+        if turn_error:
+            out["ok"] = False
+        self._repo.append_ledger(
+            rec.get("ledger"),
+            {
+                "session": rec["session"],
+                "action": "answer",
+                "transport": "desktop",
+                "target": rec["target"],
+                "target_session_id": native_sid,
+                "ok": bool(out.get("ok")),
+                "exit_code": rc,
+                "selected_options": res.get("selectedOptions"),
+                "submitted": bool(res.get("submitted", False)),
+                "waiting_for_action": bool(res.get("waitingForAction", False)),
+                "reply_source": out.get("reply_source"),
+                "reply_preview": bounded[:300],
+            },
+        )
+        return self.emit_bounded_or_json(
+            rc=rc,
+            bounded_reply=bounded,
+            reply_only=bool(getattr(args, "reply_only", False)),
+            payload=out,
+            keep_keys=("ok", "session"),
+            pretty=pretty,
+        )
 
     def cancel(self, rec: dict[str, Any], *, pretty: bool) -> int:
         guard = self._reconciler.resolve_guard(rec, include_verify_turn=False)
