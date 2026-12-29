@@ -1,0 +1,26 @@
+skills/agent-controller/scripts/controller/updater.py
+  s_3061de60e8788a::t_f500849d81d6c7 1-680
+skills/agent-controller/scripts/agent_controller.py
+  s_3061de60e8788a::t_21bb4d6de7aee5 1534,1536,1541,1547,1549,1554
+  s_3061de60e8788a::t_260ccc40efed63 33
+  s_3061de60e8788a::t_af6a52c10ce904 1953,1972-1978,1985-2025,2027-2032,2034-2038,2042-2047,2050-2055,2057-2065,2068-2075,2078-2079,2082-2083,2085-2086,2088-2089,2091,2093,2097,2107-2109,2112,2114-2118,2121-2122,2125-2129,2139-2157
+  s_3061de60e8788a::t_6f427cbe8b90f0 2158
+skills/agent-controller/scripts/controller/desktop_transport.py
+  s_3061de60e8788a::t_9af75468379eda 593-599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d59505b142ab535b7429089059fd1350d0fad974",
+  "prompts": {},
+  "sessions": {
+    "s_3061de60e8788a": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "d4acea12-9768-4736-b90c-2b7326103540",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
