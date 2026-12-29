@@ -449,7 +449,7 @@ class UpdaterAndMatrixStrategyTests(unittest.TestCase):
             self.assertTrue(chk_ro.get("hint"))
             self.assertGreaterEqual(len(chk_ro.get("manual_update_options", [])), 3)
             opt_ids_chk = [o["id"] for o in chk_ro["manual_update_options"]]
-            self.assertIn("manual_npx_update", opt_ids_chk)
+            self.assertEqual(opt_ids_chk[0], "manual_npx_update")
             self.assertIn("manual_git_clone", opt_ids_chk)
             self.assertIn("use_installed", opt_ids_chk)
             self.assertIn(updater.INSTALL_COMMAND, chk_ro["update_command"])
