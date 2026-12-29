@@ -30,7 +30,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from controller import cli_fallback, desktop_transport, matrix_verify, session_reader, session_store
+from controller import cli_fallback, desktop_transport, matrix_verify, session_reader, session_store, updater
 from controller.models import (
     ALL_CLI_TARGETS,
     DEFAULT_CLI_TIMEOUT_SEC,
@@ -1529,6 +1529,39 @@ def cmd_verify_matrix(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def cmd_check_version(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    if args.timeout < updater.CHECK_VERSION_MIN_TIMEOUT or args.timeout > updater.CHECK_VERSION_MAX_TIMEOUT:
+        return emit_error(
+            f"--timeout must be between {updater.CHECK_VERSION_MIN_TIMEOUT} and {updater.CHECK_VERSION_MAX_TIMEOUT} seconds (got {args.timeout}).",
+            error_class="config",
+            code=EXIT_ERROR,
+            pretty=pretty,
+        )
+    emit_json(updater.build_version_report(args.timeout), pretty=pretty)
+    return EXIT_OK
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    pretty = _is_pretty(args)
+    if args.timeout < updater.UPDATE_MIN_TIMEOUT or args.timeout > updater.UPDATE_MAX_TIMEOUT:
+        return emit_error(
+            f"--timeout must be between {updater.UPDATE_MIN_TIMEOUT} and {updater.UPDATE_MAX_TIMEOUT} seconds (got {args.timeout}).",
+            error_class="config",
+            code=EXIT_ERROR,
+            pretty=pretty,
+        )
+    code, payload = updater.execute_update(
+        check_only=args.check,
+        force=args.force,
+        rebuild_driver=not args.no_rebuild,
+        run_self_test=args.self_test,
+        timeout=args.timeout,
+    )
+    emit_json(payload, pretty=pretty)
+    return code
+
+
 def cmd_self_test(args: argparse.Namespace) -> int:
     checks: list[dict[str, Any]] = []
 
@@ -1917,6 +1950,269 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         and a_rebind.chat_title == "Product Harness run",
     )
 
+    # 11d. check-version & update: single source of truth, anti-loop monorepo guard, active-session guard, sparse JSON
+    sha_a = "7060f845c930c138626ee569fe37a5dde0718c5a"
+    sha_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    fake_driver = {"platform": "darwin", "built": True, "needs_rebuild": False, "swiftc_available": True, "app_path": "/tmp/fake.app"}
+    with tempfile.TemporaryDirectory(prefix="ac_ver_test_") as td:
+        base = Path(td)
+        # Mode A: git checkout
+        git_repo = base / "repo"
+        (git_repo / ".git").mkdir(parents=True)
+        git_script = git_repo / "skills" / "agent-controller" / "scripts" / "agent_controller.py"
+        git_script.parent.mkdir(parents=True)
+        git_script.write_text("# stub", encoding="utf-8")
+        no_lock = base / "missing.json"
+
+        # Mode B: skills_cli managed
+        cli_skill = base / "agents" / "skills" / "agent-controller" / "scripts" / "agent_controller.py"
+        cli_skill.parent.mkdir(parents=True)
+        cli_skill.write_text("# stub", encoding="utf-8")
+        cli_lock = base / "agents" / ".skill-lock.json"
+        cli_lock.write_text(
+            json.dumps({"skills": {"agent-controller": {"commit": sha_a, "updatedAt": "2026-12-28T14:13:56.117Z", "source": updater.UPSTREAM_REPO}}}),
+            encoding="utf-8",
+        )
+        lock_empty = base / "empty_agents" / ".skill-lock.json"
+        lock_empty.parent.mkdir(parents=True)
+        lock_empty.write_text(json.dumps({"skills": {}}), encoding="utf-8")
+
+        # Mode C: unmanaged copy
+        unm_script = base / "random" / "agent-controller" / "scripts" / "agent_controller.py"
+        unm_script.parent.mkdir(parents=True)
+        unm_script.write_text("# stub", encoding="utf-8")
+
+        # check-version & update --check share exact same logic in both skills_cli and git modes
+        rep_up = updater.build_version_report(
+            10, script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+        )
+        rep_upd = updater.build_version_report(
+            10, script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+        )
+        rep_git = updater.build_version_report(
+            10, script_path=git_script, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": False, "error": None},
+        )
+        rep_net_fail = updater.build_version_report(
+            10, script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "timeout", "branch": "main", "commit": None, "error": "timed out"},
+            driver_probe=lambda: fake_driver,
+        )
+        rep_no_entry = updater.build_version_report(
+            10, script_path=unm_script, lock_path=lock_empty,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+        )
+        check(
+            "check_version_status_matrix",
+            rep_up["status"] == "up_to_date"
+            and rep_up["install_mode"] == "skills_cli"
+            and rep_up["installed"]["commit"] == sha_a
+            and "unwritable_paths" not in rep_up  # sparse JSON: no null keys
+            and rep_up["update_command"].endswith("update")
+            and rep_upd["status"] == "update_available"
+            and rep_git["install_mode"] == "git"
+            and rep_git["status"] == "up_to_date"
+            and rep_net_fail["status"] == "unverified"
+            and rep_no_entry["status"] == "unverified"
+            and rep_no_entry["update_command"] == updater.INSTALL_COMMAND,
+        )
+
+        # Install-mode detection (unmanaged stays unmanaged even when global lock exists)
+        m_git = updater.detect_install_mode(git_script, no_lock)
+        m_cli = updater.detect_install_mode(cli_skill, cli_lock)
+        m_unm = updater.detect_install_mode(unm_script, cli_lock)
+
+        # Non-main feature branch in check mode reports non_main_branch (not misleading update_available)
+        rep_feat = updater.build_version_report(
+            10, script_path=git_script, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": sha_b, "branch": "feat/x", "dirty": False, "error": None},
+        )
+        # Fast-skip when up to date must succeed idempotently EVEN when an active desktop session exists
+        runner_calls: list[list[str]] = []
+        rc_skip, res_skip = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            active_sessions_probe=lambda: ["sess-live123"],
+            command_runner=lambda argv, _t, _e: (runner_calls.append(argv) or (0, "", "")),
+        )
+
+        # Active desktop session guard fails closed (retryable) when an actual update is needed
+        rc_active, res_active = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            active_sessions_probe=lambda: ["sess-live123"],
+        )
+
+        # Git dirty worktree takes priority over transient active_session; non-main & None branch also fail closed
+        rc_dirty, res_dirty = updater.execute_update(
+            script_path=git_script, lock_path=no_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": True, "error": None},
+            git_finder=lambda: "/usr/bin/git",
+            active_sessions_probe=lambda: ["sess-live123"],
+        )
+        rc_branch, res_branch = updater.execute_update(
+            script_path=git_script, lock_path=no_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": sha_a, "branch": "feat/x", "dirty": False, "error": None},
+            git_finder=lambda: "/usr/bin/git",
+            active_sessions_probe=lambda: [],
+        )
+        rc_none_br, res_none_br = updater.execute_update(
+            script_path=git_script, lock_path=no_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            git_probe=lambda _r: {"commit": None, "branch": None, "dirty": False, "error": "git status exited with 128"},
+            git_finder=lambda: "/usr/bin/git",
+            active_sessions_probe=lambda: [],
+        )
+
+        # Monorepo anti-loop with nested JSON & prose prefix; malformed output must NOT falsely claim up_to_date
+        nested_json_out = 'Fetching 1 source...\n{"updated": [], "skipped": [{"name": "other", "status": "up_to_date"}, {"name": "agent-controller", "status": "up_to_date"}]}'
+        rc_other, res_other = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda _argv, _t, _e: (0, nested_json_out, ""),
+        )
+        rc_bad_json, res_bad_json = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda _argv, _t, _e: (0, "unexpected non-json output", ""),
+        )
+        # skills update exiting 0 with "Failed to update 1 skill(s)" must fail closed!
+        rc_silent_fail, res_silent_fail = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda _argv, _t, _e: (0, "Failed to update 1 skill(s)\n", ""),
+        )
+        # --force uses valid `skills add ... -g -y` (no undocumented --force) and forces driver rebuild
+        force_calls: list[list[str]] = []
+        force_rebuilds: list[bool] = []
+        rc_force, res_force = updater.execute_update(
+            force=True,
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda argv, _t, _e: (force_calls.append(argv) or (0, "installed", "")),
+            driver_rebuilder=lambda _p, _t, f: (force_rebuilds.append(f) or {"attempted": True, "ok": True, "rebuilt": True, "detail": "ok"}),
+        )
+
+        # Real skills CLI update advances commit + --force propagates to driver rebuild + self-test
+        rebuild_forces: list[bool] = []
+        def _fake_skills_runner(argv: list[str], _t: int, _e: dict[str, str] | None) -> tuple[int, str, str]:
+            runner_calls.append(argv)
+            cli_lock.write_text(json.dumps({"skills": {"agent-controller": {"commit": sha_b, "source": updater.UPSTREAM_REPO}}}), encoding="utf-8")
+            return 0, '[{"name":"agent-controller","status":"updated"}]', ""
+
+        rc_upd, res_upd = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            run_self_test=True,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=_fake_skills_runner,
+            driver_rebuilder=lambda _p, _t, f: (rebuild_forces.append(f) or {"attempted": True, "ok": True, "rebuilt": True, "detail": "ok"}),
+            self_tester=lambda _p, _t: {"ok": True, "passed": 29, "total": 29},
+        )
+
+        a_chk = p_test_parser.parse_args(["check-version", "--timeout", "15", "--pretty"])
+        a_upd = p_test_parser.parse_args(["update", "--check", "--force", "--no-rebuild", "--self-test", "--timeout", "90", "--pretty"])
+        check(
+            "update_modes_guards_and_delegation",
+            m_git["mode"] == "git"
+            and m_cli["mode"] == "skills_cli"
+            and m_unm["mode"] == "unmanaged"
+            and rc_skip == EXIT_OK
+            and res_skip["updated"] is False
+            and res_skip["method"] == "skipped_up_to_date"
+            and rc_active == EXIT_ERROR
+            and res_active.get("error_class") == "active_session"
+            and res_active.get("retryable") is True
+            and rc_dirty == EXIT_ERROR
+            and res_dirty.get("error_class") == "dirty_worktree"
+            and res_dirty.get("requires_human") is True
+            and rc_branch == EXIT_ERROR
+            and res_branch.get("requires_human") is True
+            and rc_none_br == EXIT_ERROR
+            and res_none_br.get("requires_human") is True
+            and rep_feat["status"] == "non_main_branch"
+            and "update_command" not in rep_feat
+            and rc_other == EXIT_OK
+            and res_other["updated"] is False
+            and res_other["status"] == "up_to_date"
+            and res_other.get("repo_head_ahead_other_skills") is True
+            and rc_bad_json == EXIT_OK
+            and res_bad_json["status"] == "update_available"
+            and rc_silent_fail == EXIT_ERROR
+            and res_silent_fail.get("error_class") == "update_failed"
+            and rc_force == EXIT_OK
+            and force_calls == [["/usr/local/bin/skills", "add", updater.UPSTREAM_REPO, "--skill", updater.SKILL_NAME, "-g", "-y"]]
+            and force_rebuilds == [True]
+            and rc_upd == EXIT_OK
+            and res_upd["updated"] is True
+            and res_upd["before_commit"] == sha_a
+            and res_upd["after_commit"] == sha_b
+            and res_upd["driver_rebuilt"] is True
+            and res_upd["self_test"]["ok"] is True
+            and rebuild_forces == [False]
+            and runner_calls == [["/usr/local/bin/skills", "update", "agent-controller", "-g", "-y", "--json"]]
+            and a_chk.command == "check-version"
+            and a_chk.timeout == 15
+            and _is_pretty(a_chk)
+            and a_upd.command == "update"
+            and a_upd.check is True
+            and a_upd.force is True
+            and a_upd.no_rebuild is True
+            and a_upd.self_test is True
+            and a_upd.timeout == 90
+            and _is_pretty(a_upd),
+        )
+
+    old_cache_env = os.environ.get("AGENT_CONTROLLER_CACHE_DIR")
+    with tempfile.TemporaryDirectory(prefix="ac_drv_status_") as td:
+        os.environ["AGENT_CONTROLLER_CACHE_DIR"] = td
+        try:
+            drv_st = desktop_transport.driver_build_status()
+            is_darwin = platform.system() == "Darwin"
+            check(
+                "driver_build_status_readonly_probe",
+                drv_st["platform"] == platform.system().lower()
+                and drv_st["built"] is False
+                and drv_st["needs_rebuild"] is is_darwin
+                and isinstance(drv_st["swiftc_available"], bool)
+                and not list(Path(td).iterdir()),
+            )
+        finally:
+            if old_cache_env is None:
+                os.environ.pop("AGENT_CONTROLLER_CACHE_DIR", None)
+            else:
+                os.environ["AGENT_CONTROLLER_CACHE_DIR"] = old_cache_env
+
     # 12. Optional live macOS desktop engine check
     if args.live and platform.system() == "Darwin":
         rc, res = desktop_transport.desktop_discover()
@@ -2108,6 +2404,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_mat.add_argument("--no-new-chat", action="store_true", help="Keep current chat instead of clicking New Chat before matrix.")
     p_mat.add_argument("--timeout", type=int, default=90, help="Per-scenario wait timeout in seconds (default: 90).")
     p_mat.set_defaults(func=cmd_verify_matrix)
+
+    p_ver = sub.add_parser("check-version", parents=[common], help="Read-only check comparing installed skill commit against GitHub main plus macOS driver build status.")
+    p_ver.add_argument("--timeout", type=int, default=10, help="Remote git ls-remote timeout in seconds (1..30, default: 10).")
+    p_ver.set_defaults(func=cmd_check_version)
+
+    p_upd = sub.add_parser("update", parents=[common], help="Update agent-controller in one call (delegates to git pull --ff-only or skills CLI, then pre-builds macOS driver).")
+    p_upd.add_argument("--check", action="store_true", help="Read-only check (detects install mode, writability, and remote HEAD without modifying files).")
+    p_upd.add_argument("--force", action="store_true", help="Run upstream update even when already at remote HEAD.")
+    p_upd.add_argument("--no-rebuild", action="store_true", help="Skip pre-compiling macOS AgentControllerDriver.app after update.")
+    p_upd.add_argument("--self-test", action="store_true", help="Run fresh-process offline self-test after update.")
+    p_upd.add_argument("--timeout", type=int, default=120, help="Subprocess timeout in seconds (10..600, default: 120).")
+    p_upd.set_defaults(func=cmd_update)
 
     p_test = sub.add_parser("self-test", parents=[common], help="Run deterministic offline unit checks (add --live to probe macOS desktop apps).")
     p_test.add_argument("--live", action="store_true", help="Also run live read-only desktop discovery on macOS.")

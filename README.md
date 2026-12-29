@@ -32,7 +32,12 @@ To target specific clients, update, or uninstall:
 # Link into Codex and Copilot explicitly (creates dirs if missing)
 ~/projects/agi-skills/install.sh --targets codex,copilot
 
-# Update to latest skills from GitHub
+# Update a single skill via skills CLI
+npx -y skills update agent-controller -g -y --json
+# Or invoke agent-controller's built-in updater (works for both skills CLI and git-symlink installs)
+python3 ~/.agents/skills/agent-controller/scripts/agent_controller.py update --self-test --pretty
+
+# Update to latest skills from GitHub (git-symlink install)
 git -C ~/projects/agi-skills pull --ff-only && ~/projects/agi-skills/install.sh
 
 # Uninstall symlinks created by this repo

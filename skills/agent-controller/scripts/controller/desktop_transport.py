@@ -83,7 +83,17 @@ _STABLE_REQUIREMENT = f'designated => identifier "{_DRIVER_ID}"'
 
 
 def _has_stable_requirement(app: Path) -> bool:
-    out = subprocess.run(["codesign", "-d", "-r-", str(app)], capture_output=True, text=True, check=False)
+    try:
+        out = subprocess.run(
+            ["codesign", "-d", "-r-", str(app)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return _DRIVER_ID in (out.stdout + out.stderr) and "cdhash" not in (out.stdout + out.stderr)
 
 
@@ -138,6 +148,38 @@ def _driver_needs_build(src_hash: str, bin_path: Path, hash_path: Path, app_path
     if stored != src_hash:
         return True
     return not _has_stable_requirement(app_path)
+
+
+def driver_build_status() -> dict[str, Any]:
+    """Read-only probe of macOS Swift desktop driver build state (never compiles or modifies files)."""
+    sys_name = platform.system()
+    plat = sys_name.lower()
+    if sys_name != "Darwin":
+        return {
+            "platform": plat,
+            "built": False,
+            "needs_rebuild": False,
+            "swiftc_available": False,
+            "app_path": None,
+        }
+
+    app = driver_app_path()
+    bin_path = driver_binary_path()
+    hash_path = driver_hash_path()
+    src = swift_source_path()
+    built = bin_path.is_file()
+    if src.is_file():
+        src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+        needs_rebuild = _driver_needs_build(src_hash, bin_path, hash_path, app)
+    else:
+        needs_rebuild = True
+    return {
+        "platform": plat,
+        "built": built,
+        "needs_rebuild": needs_rebuild,
+        "swiftc_available": find_swiftc() is not None,
+        "app_path": str(app),
+    }
 
 
 def ensure_desktop_driver(*, force_rebuild: bool = False) -> tuple[Path | None, str | None]:
@@ -548,3 +590,10 @@ def desktop_window_op(
     if mode:
         args += ["--mode", mode]
     return invoke_driver(args, timeout=25)
+
+
+if __name__ == "__main__":
+    if "--ensure-driver" in sys.argv[1:]:
+        p, err = ensure_desktop_driver(force_rebuild="--force" in sys.argv[1:])
+        print(str(p) if p else (err or "driver build failed"))
+        sys.exit(0 if p else EXIT_ERROR)

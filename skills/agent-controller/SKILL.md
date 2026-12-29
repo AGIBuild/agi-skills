@@ -30,6 +30,8 @@ Run from this skill's directory with `python3` (3.11+, stdlib only).
 ```bash
 python3 scripts/agent_controller.py discover            # running desktop windows
 python3 scripts/agent_controller.py sessions --limit 10 # native session_ids + subagent counts on disk
+python3 scripts/agent_controller.py check-version       # read-only installed vs GitHub main + driver build status
+python3 scripts/agent-controller.py update              # one-call update (git pull --ff-only or skills CLI) + pre-build driver (add --check / --self-test)
 ```
 
 ### 2. Start & Send Turn 1 in One Call (`start --prompt`)
