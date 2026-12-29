@@ -1,0 +1,27 @@
+skills/agent-controller/scripts/controller/updater.py
+  s_9a92f3fbd01622::t_ad8237b06d9e1a 14,21,25-26,40,44-45,47,49-52,167-242,255,260,275-308,312-323,325-326,329-353,880-881,895,897,914-915
+  s_9a92f3fbd01622::t_e8e811fb8abc29 309-311,324,327-328
+  s_9a92f3fbd01622::t_08920886d118ab 1089,1100
+skills/agent-controller/scripts/controller/commands.py
+  s_9a92f3fbd01622::t_a857de217d9bbf 882,901
+skills/agent-controller/scripts/agent_controller.py
+  s_9a92f3fbd01622::t_e9c1b99c79ca2e 285-286,291,295
+skills/agent-controller/tests/test_agent_controller.py
+  s_9a92f3fbd01622::t_1e38364e07f850 297-392
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fa9e8aa1c77b5fd313a6d957229a5489baf230e7",
+  "prompts": {},
+  "sessions": {
+    "s_9a92f3fbd01622": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ea0befce-2166-47c1-8d82-df61c7b527e8",
+        "model": "unknown"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
