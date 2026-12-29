@@ -282,15 +282,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_mat.set_defaults(func=cmd_verify_matrix)
 
     p_ver = sub.add_parser("check-version", parents=[common], help="Read-only check comparing installed skill commit against GitHub main plus macOS driver build status.")
-    p_ver.add_argument("--timeout", type=int, default=10, help="Remote git ls-remote timeout in seconds (1..30, default: 10).")
+    p_ver.add_argument("--timeout", type=int, default=20, help="Remote version probe timeout in seconds (1..120, default: 20).")
+    p_ver.add_argument("--no-cache", action="store_true", help="Bypass the 30-minute local remote-head cache and query GitHub live.")
     p_ver.set_defaults(func=cmd_check_version)
 
     p_upd = sub.add_parser("update", parents=[common], help="Update agent-controller in one call (delegates to git pull --ff-only or skills CLI, then pre-builds macOS driver).")
     p_upd.add_argument("--check", action="store_true", help="Read-only check (detects install mode, writability, and remote HEAD without modifying files).")
+    p_upd.add_argument("--no-cache", action="store_true", help="Bypass the 30-minute local remote-head cache when used with --check.")
     p_upd.add_argument("--force", action="store_true", help="Run upstream update even when already at remote HEAD.")
     p_upd.add_argument("--no-rebuild", action="store_true", help="Skip pre-compiling macOS AgentControllerDriver.app after update.")
     p_upd.add_argument("--self-test", action="store_true", help="Run fresh-process offline self-test after update.")
-    p_upd.add_argument("--timeout", type=int, default=120, help="Subprocess timeout in seconds (10..600, default: 120).")
+    p_upd.add_argument("--timeout", type=int, default=180, help="Subprocess timeout in seconds (10..600, default: 180).")
     p_upd.set_defaults(func=cmd_update)
 
     p_test = sub.add_parser("self-test", parents=[common], help="Run deterministic offline unit checks (add --live to probe macOS desktop apps).")

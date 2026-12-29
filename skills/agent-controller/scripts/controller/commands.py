@@ -879,7 +879,7 @@ def cmd_check_version(args: argparse.Namespace) -> int:
             code=EXIT_ERROR,
             pretty=pretty,
         )
-    emit_json(updater.build_version_report(args.timeout), pretty=pretty)
+    emit_json(updater.build_version_report(args.timeout, use_cache=not getattr(args, "no_cache", False)), pretty=pretty)
     return EXIT_OK
 
 
@@ -898,6 +898,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         rebuild_driver=not args.no_rebuild,
         run_self_test=args.self_test,
         timeout=args.timeout,
+        use_cache=not getattr(args, "no_cache", False),
     )
     emit_json(payload, pretty=pretty)
     return code
