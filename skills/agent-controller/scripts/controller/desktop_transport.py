@@ -590,3 +590,10 @@ def desktop_window_op(
     if mode:
         args += ["--mode", mode]
     return invoke_driver(args, timeout=25)
+
+
+if __name__ == "__main__":
+    if "--ensure-driver" in sys.argv[1:]:
+        p, err = ensure_desktop_driver(force_rebuild="--force" in sys.argv[1:])
+        print(str(p) if p else (err or "driver build failed"))
+        sys.exit(0 if p else EXIT_ERROR)
