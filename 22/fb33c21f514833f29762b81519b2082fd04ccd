@@ -1,0 +1,46 @@
+skills/agent-controller/scripts/agent_controller.py
+  s_3061de60e8788a::t_6c466924402e38 2622-2623
+  s_3061de60e8788a::t_857a0637f9823a 22
+  s_3061de60e8788a::t_13ffd379158cf7 1537-1538,1540,1544-1545
+  s_3061de60e8788a::t_653b06dcef7cbd 2593-2621,2624-2711
+  s_3061de60e8788a::t_4424200633877c 1714-1754,1756,1758-1816,1818-1828,1830-2112
+  s_3061de60e8788a::t_bbdda44d5de814 1817,1829
+  s_0af2ce00279ea5::t_85c69fe88c606c 1536,1539,1541-1543,1546-1713
+  s_3061de60e8788a::t_e83fc35829b34d 1755,1757
+  s_0af2ce00279ea5::t_11dda77323d9f5 2904-2907
+  s_3061de60e8788a::t_55a0fa30591eb6 2908-2915
+  s_3061de60e8788a::t_3acfc81e21d5e4 2501-2592
+  s_0af2ce00279ea5::t_d1f1b8d580393a 21,23,28
+skills/agent-controller/SKILL.md
+  s_3061de60e8788a::t_61bae119b98ca4 34
+  s_0af2ce00279ea5::t_d476957d88a8c5 33
+README.md
+  s_3061de60e8788a::t_bce065194cc4b3 35-40
+skills/agent-controller/scripts/controller/desktop_transport.py
+  s_0af2ce00279ea5::t_5f02d534d0e53f 86-96
+  s_0af2ce00279ea5::t_6c56d1a6085558 153-184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22fb33c21f514833f29762b81519b2082fd04ccd",
+  "prompts": {},
+  "sessions": {
+    "s_0af2ce00279ea5": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "24ef3373-3630-4cc3-a538-ae44522977a0",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    },
+    "s_3061de60e8788a": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "d4acea12-9768-4736-b90c-2b7326103540",
+        "model": "headless"
+      },
+      "human_author": "Hongwei Xi <hongwei.xi@myob.com>"
+    }
+  }
+}
