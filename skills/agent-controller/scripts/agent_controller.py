@@ -1791,13 +1791,28 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         and not desktop_transport.validate_ax_path("0.-1"),
     )
     with tempfile.TemporaryDirectory(prefix="ac_hash_gate_") as td:
-        fake_bin = Path(td) / "bin"
+        fake_app = Path(td) / "AgentControllerDriver.app"
+        fake_bin = fake_app / "Contents" / "MacOS" / "desktop-ax-driver"
+        fake_bin.parent.mkdir(parents=True)
         fake_bin.write_bytes(b"bin")
         fake_hash = Path(td) / "driver.sha256"
         fake_hash.write_text("old_hash\n", encoding="utf-8")
         check(
             "sha256_rebuild_ignores_preserved_mtime",
-            desktop_transport._driver_needs_build("new_hash", fake_bin, fake_hash, Path(td)),
+            desktop_transport._driver_needs_build("new_hash", fake_bin, fake_hash, fake_app),
+        )
+        same_hash = "0123456789abcdef" * 4
+        fake_hash.write_text(same_hash + "\n", encoding="utf-8")
+        check(
+            "missing_bundle_version_triggers_rebuild",
+            desktop_transport._driver_needs_build(same_hash, fake_bin, fake_hash, fake_app),
+        )
+        with (fake_app / "Contents" / "Info.plist").open("wb") as fh:
+            import plistlib as _plistlib
+            _plistlib.dump({"CFBundleVersion": same_hash[:12]}, fh)
+        check(
+            "bundle_version_reader_extracts_version",
+            desktop_transport._read_bundle_version(fake_app) == same_hash[:12],
         )
     old_cop_bad = os.environ.get("COPILOT_SESSION_STATE_DIR")
     with tempfile.TemporaryDirectory(prefix="ac_bad_store_") as td:
