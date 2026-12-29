@@ -2054,14 +2054,14 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             active_sessions_probe=lambda: ["sess-live123"],
         )
 
-        # Git dirty worktree, non-main branch, and unknown/None branch all fail closed with requires_human=True
+        # Git dirty worktree takes priority over transient active_session; non-main & None branch also fail closed
         rc_dirty, res_dirty = updater.execute_update(
             script_path=git_script, lock_path=no_lock,
             remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
             driver_probe=lambda: fake_driver,
             git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": True, "error": None},
             git_finder=lambda: "/usr/bin/git",
-            active_sessions_probe=lambda: [],
+            active_sessions_probe=lambda: ["sess-live123"],
         )
         rc_branch, res_branch = updater.execute_update(
             script_path=git_script, lock_path=no_lock,
@@ -2097,6 +2097,28 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             skills_runner_finder=lambda: ["/usr/local/bin/skills"],
             active_sessions_probe=lambda: [],
             command_runner=lambda _argv, _t, _e: (0, "unexpected non-json output", ""),
+        )
+        # skills update exiting 0 with "Failed to update 1 skill(s)" must fail closed!
+        rc_silent_fail, res_silent_fail = updater.execute_update(
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda _argv, _t, _e: (0, "Failed to update 1 skill(s)\n", ""),
+        )
+        # --force uses valid `skills add ... -g -y` (no undocumented --force) and forces driver rebuild
+        force_calls: list[list[str]] = []
+        force_rebuilds: list[bool] = []
+        rc_force, res_force = updater.execute_update(
+            force=True,
+            script_path=cli_skill, lock_path=cli_lock,
+            remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+            driver_probe=lambda: fake_driver,
+            skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+            active_sessions_probe=lambda: [],
+            command_runner=lambda argv, _t, _e: (force_calls.append(argv) or (0, "installed", "")),
+            driver_rebuilder=lambda _p, _t, f: (force_rebuilds.append(f) or {"attempted": True, "ok": True, "rebuilt": True, "detail": "ok"}),
         )
 
         # Real skills CLI update advances commit + --force propagates to driver rebuild + self-test
@@ -2146,6 +2168,11 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             and res_other.get("repo_head_ahead_other_skills") is True
             and rc_bad_json == EXIT_OK
             and res_bad_json["status"] == "update_available"
+            and rc_silent_fail == EXIT_ERROR
+            and res_silent_fail.get("error_class") == "update_failed"
+            and rc_force == EXIT_OK
+            and force_calls == [["/usr/local/bin/skills", "add", updater.UPSTREAM_REPO, "--skill", updater.SKILL_NAME, "-g", "-y"]]
+            and force_rebuilds == [True]
             and rc_upd == EXIT_OK
             and res_upd["updated"] is True
             and res_upd["before_commit"] == sha_a

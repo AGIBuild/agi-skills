@@ -389,9 +389,10 @@ def execute_update(
     deadline = time.monotonic() + timeout
 
     def _remaining(cap: int | None = None) -> int | None:
-        left = int(deadline - time.monotonic())
-        if left <= 0:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
             return None
+        left = max(1, int(rem))
         return min(left, cap) if cap is not None else left
 
     default_script = Path(__file__).resolve().parent.parent / "agent_controller.py"
@@ -487,6 +488,37 @@ def execute_update(
 
     need_pull = force or status != "up_to_date"
     pre_needs_rebuild = rebuild_driver and (force or bool(driver_before.get("needs_rebuild")))
+
+    # Validate static human-blocking git preconditions before transient active_session checks.
+    gbin: str | None = None
+    if need_pull and mode == "git" and repo_root is not None:
+        gbin = (git_finder or find_git)()
+        if not gbin:
+            return EXIT_ERROR, _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": mode})
+        if git_state and git_state.get("dirty"):
+            return EXIT_ERROR, _sparse(
+                {
+                    "ok": False,
+                    "error": f"Git working tree at '{repo_root}' has uncommitted changes; refusing to auto-pull.",
+                    "error_class": "dirty_worktree",
+                    "requires_human": True,
+                    "install_mode": mode,
+                    "hint": "Commit or clean local changes before running update.",
+                }
+            )
+        cur_branch = (git_state or {}).get("branch")
+        if cur_branch != UPSTREAM_BRANCH:
+            return EXIT_ERROR, _sparse(
+                {
+                    "ok": False,
+                    "error": f"Git checkout at '{repo_root}' is on branch '{cur_branch or 'unknown'}' (expected '{UPSTREAM_BRANCH}').",
+                    "error_class": "config",
+                    "requires_human": True,
+                    "install_mode": mode,
+                    "hint": f"Switch to '{UPSTREAM_BRANCH}' before running update.",
+                }
+            )
+
     if (need_pull or pre_needs_rebuild) and not force:
         active_desktop = (active_sessions_probe or _default_active_desktop_sessions)()
         if active_desktop:
@@ -506,33 +538,7 @@ def execute_update(
         if pull_budget is None:
             return EXIT_ERROR, _sparse({"ok": False, "error": f"Update timed out after {timeout}s.", "error_class": "timeout", "retryable": True})
 
-        if mode == "git" and repo_root is not None:
-            gbin = (git_finder or find_git)()
-            if not gbin:
-                return EXIT_ERROR, _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": mode})
-            if git_state and git_state.get("dirty"):
-                return EXIT_ERROR, _sparse(
-                    {
-                        "ok": False,
-                        "error": f"Git working tree at '{repo_root}' has uncommitted changes; refusing to auto-pull.",
-                        "error_class": "dirty_worktree",
-                        "requires_human": True,
-                        "install_mode": mode,
-                        "hint": "Commit or clean local changes before running update.",
-                    }
-                )
-            cur_branch = (git_state or {}).get("branch")
-            if cur_branch != UPSTREAM_BRANCH:
-                return EXIT_ERROR, _sparse(
-                    {
-                        "ok": False,
-                        "error": f"Git checkout at '{repo_root}' is on branch '{cur_branch or 'unknown'}' (expected '{UPSTREAM_BRANCH}').",
-                        "error_class": "config",
-                        "requires_human": True,
-                        "install_mode": mode,
-                        "hint": f"Switch to '{UPSTREAM_BRANCH}' before running update.",
-                    }
-                )
+        if mode == "git" and repo_root is not None and gbin is not None:
             argv = [gbin, "-C", str(repo_root), "pull", "--ff-only", "origin", UPSTREAM_BRANCH]
             rc, out, err = runner(argv, pull_budget, _git_env())
             if rc != 0:
@@ -564,13 +570,16 @@ def execute_update(
                     }
                 )
             if force:
-                argv = [*srun, "add", UPSTREAM_REPO, "--skill", SKILL_NAME, "-g", "-y", "--force"]
-                update_method = "skills_add_force"
+                argv = [*srun, "add", UPSTREAM_REPO, "--skill", SKILL_NAME, "-g", "-y"]
+                update_method = "skills_add_reinstall"
             else:
                 argv = [*srun, "update", SKILL_NAME, "-g", "-y", "--json"]
                 update_method = "skills_update"
             rc, out, err = runner(argv, pull_budget, None)
-            if rc != 0:
+            cli_status = _parse_skills_cli_json_status(out)
+            combined_low = f"{out}\n{err}".lower()
+            # `skills update` may exit 0 even when printing "Failed to update N skill(s)"; fail closed.
+            if rc != 0 or cli_status in ("failed", "error") or "failed to update" in combined_low:
                 return EXIT_ERROR, _sparse(
                     {
                         "ok": False,
@@ -583,7 +592,6 @@ def execute_update(
                 )
             after_info = read_installed_skill_info(resolved_lock)
             after_commit = after_info.get("commit")
-            cli_status = _parse_skills_cli_json_status(out)
             if before_commit and after_commit and after_commit == before_commit:
                 updated = False
                 # Only treat as confirmed current when skills CLI explicitly reports up_to_date/skipped (never on parse failure).
@@ -615,7 +623,7 @@ def execute_update(
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
-                    "error": f"Skill updated but driver rebuild failed: {driver_result.get('detail', '')}",
+                    "error": f"Driver rebuild failed: {driver_result.get('detail', '')}",
                     "error_class": "driver_build_failed",
                     "install_mode": mode,
                     "updated": updated,
