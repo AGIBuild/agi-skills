@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -390,6 +391,173 @@ class UpdaterAndMatrixStrategyTests(unittest.TestCase):
         default_args = parser.parse_args(["check-version"])
         self.assertEqual(default_args.timeout, 20)
         self.assertFalse(default_args.no_cache)
+
+    def test_manual_update_guidance_on_unwritable_and_all_update_failure_paths(self) -> None:
+        sha_a = "7060f845c930c138626ee569fe37a5dde0718c5a"
+        sha_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        fake_driver = {"platform": "darwin", "built": True, "needs_rebuild": False, "swiftc_available": True}
+        with tempfile.TemporaryDirectory(prefix="ac_upd_manual_") as td:
+            base = Path(td)
+            cli_script = base / "agents" / "skills" / "agent-controller" / "scripts" / "agent_controller.py"
+            cli_script.parent.mkdir(parents=True)
+            cli_script.write_text("# stub", encoding="utf-8")
+            cli_lock = base / "agents" / ".skill-lock.json"
+            cli_lock.write_text(
+                json.dumps({"skills": {"agent-controller": {"commit": sha_a, "source": updater.UPSTREAM_REPO}}}),
+                encoding="utf-8",
+            )
+            git_repo = base / "repo"
+            (git_repo / ".git").mkdir(parents=True)
+            git_script = git_repo / "skills" / "agent-controller" / "scripts" / "agent_controller.py"
+            git_script.parent.mkdir(parents=True)
+            git_script.write_text("# stub", encoding="utf-8")
+            unm_script = base / "unmanaged" / "agent-controller" / "scripts" / "agent_controller.py"
+            unm_script.parent.mkdir(parents=True)
+            unm_script.write_text("# stub", encoding="utf-8")
+
+            # 1. Writable healthy check-version stays minimal (no hint / manual_update_options noise)
+            healthy = updater.build_version_report(
+                10,
+                script_path=cli_script,
+                lock_path=cli_lock,
+                remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                driver_probe=lambda: fake_driver,
+            )
+            self.assertTrue(healthy["writable"])
+            self.assertNotIn("hint", healthy)
+            self.assertNotIn("manual_update_options", healthy)
+
+            # 2. Unwritable skills_cli: BOTH check-version AND update must return hint + multiple actionable alternatives
+            unwritable_list = [str(cli_script.parent.parent), str(cli_lock)]
+            with mock.patch.object(updater, "_unwritable_paths", return_value=unwritable_list):
+                chk_ro = updater.build_version_report(
+                    10,
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                )
+                rc_ro, upd_ro = updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                )
+
+            self.assertFalse(chk_ro["writable"])
+            self.assertEqual(chk_ro["unwritable_paths"], unwritable_list)
+            self.assertTrue(chk_ro.get("hint"))
+            self.assertGreaterEqual(len(chk_ro.get("manual_update_options", [])), 3)
+            opt_ids_chk = [o["id"] for o in chk_ro["manual_update_options"]]
+            self.assertIn("manual_npx_update", opt_ids_chk)
+            self.assertIn("manual_git_clone", opt_ids_chk)
+            self.assertIn("use_installed", opt_ids_chk)
+            self.assertIn(updater.INSTALL_COMMAND, chk_ro["update_command"])
+            if os.name == "posix":
+                self.assertIn("sudo chown", chk_ro["update_command"])
+                self.assertNotIn("sudo npx", json.dumps(chk_ro["manual_update_options"]))
+
+            self.assertEqual(rc_ro, EXIT_ERROR)
+            self.assertEqual(upd_ro["error_class"], "permission")
+            self.assertTrue(upd_ro.get("requires_human"))
+            self.assertEqual(upd_ro.get("manual_update_options"), chk_ro.get("manual_update_options"))
+
+            # 3. Every other update failure path also returns non-empty hint + >=2 manual_update_options
+            failure_cases = [
+                updater.execute_update(
+                    script_path=unm_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                ),
+                updater.execute_update(
+                    script_path=git_script,
+                    lock_path=base / "missing.json",
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": True, "error": None},
+                    git_finder=lambda: "/usr/bin/git",
+                    active_sessions_probe=lambda: [],
+                ),
+                updater.execute_update(
+                    script_path=git_script,
+                    lock_path=base / "missing.json",
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    git_probe=lambda _r: {"commit": sha_a, "branch": "feat/x", "dirty": False, "error": None},
+                    git_finder=lambda: "/usr/bin/git",
+                    active_sessions_probe=lambda: [],
+                ),
+                updater.execute_update(
+                    script_path=git_script,
+                    lock_path=base / "missing.json",
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": False, "error": None},
+                    git_finder=lambda: None,
+                    active_sessions_probe=lambda: [],
+                ),
+                updater.execute_update(
+                    script_path=git_script,
+                    lock_path=base / "missing.json",
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    git_probe=lambda _r: {"commit": sha_a, "branch": "main", "dirty": False, "error": None},
+                    git_finder=lambda: "/usr/bin/git",
+                    active_sessions_probe=lambda: [],
+                    command_runner=lambda _a, _t, _e: (1, "", "diverged"),
+                ),
+                updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    skills_runner_finder=lambda: None,
+                    active_sessions_probe=lambda: [],
+                ),
+                updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    skills_runner_finder=lambda: ["/usr/local/bin/skills"],
+                    active_sessions_probe=lambda: [],
+                    command_runner=lambda _a, _t, _e: (1, "", "network error"),
+                ),
+                updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_b},
+                    driver_probe=lambda: fake_driver,
+                    active_sessions_probe=lambda: ["sess-live123"],
+                ),
+                updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+                    driver_probe=lambda: {**fake_driver, "needs_rebuild": True},
+                    active_sessions_probe=lambda: [],
+                    driver_rebuilder=lambda _p, _t, _f: {"attempted": True, "ok": False, "rebuilt": False, "detail": "swiftc missing"},
+                ),
+                updater.execute_update(
+                    script_path=cli_script,
+                    lock_path=cli_lock,
+                    run_self_test=True,
+                    remote_fetcher=lambda _t: {"status": "checked", "branch": "main", "commit": sha_a},
+                    driver_probe=lambda: fake_driver,
+                    active_sessions_probe=lambda: [],
+                    self_tester=lambda _p, _t: {"ok": False, "error": "1 check failed"},
+                ),
+            ]
+            for rc_err, payload in failure_cases:
+                self.assertEqual(rc_err, EXIT_ERROR, payload)
+                self.assertFalse(payload["ok"], payload)
+                self.assertTrue(payload.get("hint"), payload)
+                opts = payload.get("manual_update_options")
+                self.assertIsInstance(opts, list, payload)
+                self.assertGreaterEqual(len(opts), 2, payload)
+                for opt in opts:
+                    self.assertTrue(opt.get("id") and opt.get("label"), opt)
 
     def test_matrix_scenario_verify_predicates(self) -> None:
         self.assertEqual(tuple(matrix_verify.SCENARIO_REGISTRY.keys()), matrix_verify.ALL_SCENARIOS)

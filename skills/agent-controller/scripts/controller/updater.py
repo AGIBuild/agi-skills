@@ -39,6 +39,7 @@ UPSTREAM_GIT_URL = f"https://github.com/{UPSTREAM_REPO}.git"
 UPSTREAM_BRANCH = "main"
 UPSTREAM_API_SHA_URL = f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/{UPSTREAM_BRANCH}"
 INSTALL_COMMAND = f"npx -y skills add {UPSTREAM_REPO} --skill {SKILL_NAME} -g -y"
+CLONE_COMMAND = f"git clone {UPSTREAM_GIT_URL} ~/agi-skills"
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 CHECK_VERSION_MIN_TIMEOUT = 1
 CHECK_VERSION_DEFAULT_TIMEOUT = 20
@@ -673,9 +674,21 @@ class GitInstallStrategy(InstallModeStrategy):
         if not need_pull or inspection.repo_root is None:
             return None
         if not deps.git_finder():
-            return _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": self.mode})
+            hint, options = _build_manual_update_guidance("git_missing", self, inspection)
+            return _sparse(
+                {
+                    "ok": False,
+                    "error": "git binary not available.",
+                    "error_class": "config",
+                    "requires_human": True,
+                    "install_mode": self.mode,
+                    "hint": hint,
+                    "manual_update_options": options,
+                }
+            )
         git_state = inspection.git_state or {}
         if git_state.get("dirty"):
+            hint, options = _build_manual_update_guidance("dirty_worktree", self, inspection)
             return _sparse(
                 {
                     "ok": False,
@@ -683,11 +696,13 @@ class GitInstallStrategy(InstallModeStrategy):
                     "error_class": "dirty_worktree",
                     "requires_human": True,
                     "install_mode": self.mode,
-                    "hint": "Commit or clean local changes before running update.",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
         cur_branch = git_state.get("branch")
         if cur_branch != UPSTREAM_BRANCH:
+            hint, options = _build_manual_update_guidance("non_main_branch", self, inspection)
             return _sparse(
                 {
                     "ok": False,
@@ -695,7 +710,8 @@ class GitInstallStrategy(InstallModeStrategy):
                     "error_class": "config",
                     "requires_human": True,
                     "install_mode": self.mode,
-                    "hint": f"Switch to '{UPSTREAM_BRANCH}' before running update.",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
         return None
@@ -711,10 +727,22 @@ class GitInstallStrategy(InstallModeStrategy):
         assert inspection.repo_root is not None
         gbin = deps.git_finder()
         if not gbin:
-            return None, _sparse({"ok": False, "error": "git binary not available.", "error_class": "config", "requires_human": True, "install_mode": self.mode})
+            hint, options = _build_manual_update_guidance("git_missing", self, inspection)
+            return None, _sparse(
+                {
+                    "ok": False,
+                    "error": "git binary not available.",
+                    "error_class": "config",
+                    "requires_human": True,
+                    "install_mode": self.mode,
+                    "hint": hint,
+                    "manual_update_options": options,
+                }
+            )
         argv = [gbin, "-C", str(inspection.repo_root), "pull", "--ff-only", "origin", UPSTREAM_BRANCH]
         rc, out, err = deps.command_runner(argv, budget_sec, _git_env())
         if rc != 0:
+            hint, options = _build_manual_update_guidance("git_pull_failed", self, inspection)
             return None, _sparse(
                 {
                     "ok": False,
@@ -722,7 +750,8 @@ class GitInstallStrategy(InstallModeStrategy):
                     "error_class": "timeout" if rc == 124 else "update_failed",
                     "retryable": rc == 124,
                     "install_mode": self.mode,
-                    "hint": "Check network access or resolve diverged history manually.",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
         after_state = deps.git_probe(inspection.repo_root)
@@ -772,6 +801,7 @@ class SkillsCliInstallStrategy(InstallModeStrategy):
     ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
         srun = deps.skills_runner_finder()
         if not srun:
+            hint, options = _build_manual_update_guidance("skills_runner_missing", self, inspection)
             return None, _sparse(
                 {
                     "ok": False,
@@ -779,7 +809,8 @@ class SkillsCliInstallStrategy(InstallModeStrategy):
                     "error_class": "config",
                     "requires_human": True,
                     "install_mode": self.mode,
-                    "hint": f"Install Node.js/npm or update manually via: {INSTALL_COMMAND}",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
         if force:
@@ -792,6 +823,7 @@ class SkillsCliInstallStrategy(InstallModeStrategy):
         cli_status = _parse_skills_cli_json_status(out)
         combined_low = f"{out}\n{err}".lower()
         if rc != 0 or cli_status in ("failed", "error") or "failed to update" in combined_low:
+            hint, options = _build_manual_update_guidance("skills_update_failed", self, inspection)
             return None, _sparse(
                 {
                     "ok": False,
@@ -799,7 +831,8 @@ class SkillsCliInstallStrategy(InstallModeStrategy):
                     "error_class": "timeout" if rc == 124 else "update_failed",
                     "retryable": True,
                     "install_mode": self.mode,
-                    "hint": f"Retry manually: {INSTALL_COMMAND}",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
         before_commit = inspection.installed.get("commit")
@@ -852,6 +885,7 @@ class UnmanagedInstallStrategy(InstallModeStrategy):
         budget_sec: int,
         deps: UpdateDependencies,
     ) -> tuple[PullOutcome | None, dict[str, Any] | None]:
+        hint, options = _build_manual_update_guidance("unmanaged", self, inspection)
         return None, _sparse(
             {
                 "ok": False,
@@ -859,7 +893,8 @@ class UnmanagedInstallStrategy(InstallModeStrategy):
                 "error_class": "config",
                 "requires_human": True,
                 "install_mode": self.mode,
-                "hint": f"Reinstall via: {INSTALL_COMMAND}",
+                "hint": hint,
+                "manual_update_options": options,
             }
         )
 
@@ -869,6 +904,298 @@ INSTALL_STRATEGIES: dict[str, InstallModeStrategy] = {
     "skills_cli": SkillsCliInstallStrategy(),
     "unmanaged": UnmanagedInstallStrategy(),
 }
+
+
+def _manual_option(
+    opt_id: str,
+    label: str,
+    *,
+    command: str | None = None,
+    note: str | None = None,
+) -> dict[str, str]:
+    item: dict[str, str] = {"id": opt_id, "label": label}
+    if command:
+        item["command"] = command
+    if note:
+        item["note"] = note
+    return item
+
+
+def _build_manual_update_guidance(
+    reason: str,
+    strategy: InstallModeStrategy,
+    inspection: InstallInspection,
+    *,
+    active_sessions: list[str] | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Single source of truth for actionable manual update guidance & alternatives."""
+    quoted_script = shlex.quote(str(inspection.script_path))
+    update_cmd = f"python3 {quoted_script} update"
+    quoted_repo = shlex.quote(str(inspection.repo_root)) if inspection.repo_root else None
+    quoted_scripts_dir = shlex.quote(str(inspection.script_path.parent))
+    use_installed_opt = _manual_option(
+        "use_installed",
+        "Continue with the currently installed version",
+        note="Read-only execution works without updating if the latest upstream commit is not required right now.",
+    )
+    clone_opt = _manual_option(
+        "manual_git_clone",
+        "Clone a separate user-writable copy (no sudo or Node.js required)",
+        command=f"{CLONE_COMMAND} && python3 ~/agi-skills/skills/{SKILL_NAME}/scripts/agent_controller.py check-version",
+    )
+
+    if reason == "permission":
+        raw_fix_paths = list(dict.fromkeys(strategy.writable_fix_paths(inspection)))
+        fix_paths = " ".join(shlex.quote(p) for p in raw_fix_paths)
+        manual_cmd = (
+            f"git -C {quoted_repo} pull --ff-only origin {UPSTREAM_BRANCH}"
+            if (inspection.mode == "git" and quoted_repo)
+            else INSTALL_COMMAND
+        )
+        if os.name == "posix":
+            fix_and_manual = f'sudo chown -R "$(id -un):$(id -gn)" {fix_paths} && {manual_cmd}'
+            primary = _manual_option(
+                "fix_ownership_and_manual_update",
+                (
+                    "Restore directory ownership and pull manually (recommended)"
+                    if inspection.mode == "git"
+                    else "Restore directory ownership and update manually via npx (recommended)"
+                ),
+                command=fix_and_manual,
+            )
+            hint = (
+                f"Fix ownership then update manually: {fix_and_manual} — "
+                "or pick an alternative in manual_update_options (direct npx update, no-sudo clone, or keep using the installed version)."
+            )
+        else:
+            primary = _manual_option(
+                "fix_permissions_and_manual_update",
+                (
+                    "Grant write permissions and pull manually (recommended)"
+                    if inspection.mode == "git"
+                    else "Grant write permissions and update manually via npx (recommended)"
+                ),
+                command=manual_cmd,
+                note=f"Restore user write access on {', '.join(raw_fix_paths)} first, then run this command.",
+            )
+            hint = (
+                f"Restore write permissions on {', '.join(raw_fix_paths)} then update manually: {manual_cmd} — "
+                "or pick an alternative in manual_update_options."
+            )
+        npx_opt = _manual_option(
+            "manual_npx_update",
+            "Update manually via npx skills CLI",
+            command=INSTALL_COMMAND,
+            note="Requires write access to ~/.agents; avoid running npx with sudo so skill files stay user-owned.",
+        )
+        return hint, [primary, npx_opt, clone_opt, use_installed_opt]
+
+    if reason == "unmanaged":
+        options = [
+            _manual_option(
+                "reinstall_skills_cli",
+                "Install as a managed skill via skills CLI (recommended)",
+                command=INSTALL_COMMAND,
+            ),
+            clone_opt,
+            use_installed_opt,
+        ]
+        return f"Install as a managed skill via: {INSTALL_COMMAND} — or choose an alternative in manual_update_options.", options
+
+    if reason == "dirty_worktree" and quoted_repo:
+        stash_cmd = f"git -C {quoted_repo} stash push -u && {update_cmd} && git -C {quoted_repo} stash pop"
+        options = [
+            _manual_option(
+                "stash_and_update",
+                "Stash local changes, update, and re-apply",
+                command=stash_cmd,
+            ),
+            _manual_option(
+                "clean_and_update",
+                "Commit or clean local changes, then re-run update",
+                command=f"git -C {quoted_repo} status",
+                note=f"After committing or discarding changes, run: {update_cmd}",
+            ),
+            _manual_option(
+                "reinstall_skills_cli",
+                "Install a separate global copy without touching this checkout",
+                command=INSTALL_COMMAND,
+            ),
+            use_installed_opt,
+        ]
+        return f"Commit/stash local changes before updating (e.g. {stash_cmd}) — or choose an alternative in manual_update_options.", options
+
+    if reason == "non_main_branch" and quoted_repo:
+        switch_cmd = f"git -C {quoted_repo} switch {UPSTREAM_BRANCH} && {update_cmd}"
+        is_dirty = bool((inspection.git_state or {}).get("dirty"))
+        options = [
+            _manual_option(
+                "switch_main_and_update",
+                f"Switch to '{UPSTREAM_BRANCH}' and run auto-update",
+                command=switch_cmd,
+                note="Commit or stash local changes before switching branches." if is_dirty else None,
+            ),
+            _manual_option(
+                "manual_merge_origin_main",
+                f"Stay on this branch and merge origin/{UPSTREAM_BRANCH} manually",
+                command=f"git -C {quoted_repo} fetch origin {UPSTREAM_BRANCH} && git -C {quoted_repo} merge origin/{UPSTREAM_BRANCH}",
+            ),
+            _manual_option(
+                "reinstall_skills_cli",
+                "Install a separate global copy without leaving your branch",
+                command=INSTALL_COMMAND,
+            ),
+            use_installed_opt,
+        ]
+        return f"Switch to '{UPSTREAM_BRANCH}' to auto-update ({switch_cmd}) — or choose an alternative in manual_update_options.", options
+
+    if reason == "git_missing":
+        options = [
+            _manual_option(
+                "install_git_and_update",
+                "Install Git, then re-run auto-update",
+                command=f"xcode-select --install && {update_cmd}" if platform.system() == "Darwin" else update_cmd,
+                note="Ensure `git` is installed and on PATH before running update.",
+            ),
+            _manual_option(
+                "reinstall_skills_cli",
+                "Update via skills CLI instead of git",
+                command=INSTALL_COMMAND,
+            ),
+            use_installed_opt,
+        ]
+        return f"Install git or update via skills CLI: {INSTALL_COMMAND}", options
+
+    if reason == "git_pull_failed" and quoted_repo:
+        manual_pull = f"git -C {quoted_repo} fetch origin {UPSTREAM_BRANCH} && git -C {quoted_repo} pull --ff-only origin {UPSTREAM_BRANCH}"
+        options = [
+            _manual_option(
+                "retry_update",
+                "Retry auto-update with an extended timeout",
+                command=f"{update_cmd} --timeout 300",
+            ),
+            _manual_option(
+                "manual_git_pull",
+                "Fetch and pull manually to inspect network or diverged history",
+                command=manual_pull,
+            ),
+            _manual_option(
+                "reinstall_skills_cli",
+                "Install a fresh global copy via skills CLI",
+                command=INSTALL_COMMAND,
+            ),
+            use_installed_opt,
+        ]
+        return f"Pull manually ({manual_pull}) or reinstall via {INSTALL_COMMAND}.", options
+
+    if reason == "skills_runner_missing":
+        options = [
+            _manual_option(
+                "install_node_and_update",
+                "Install Node.js/npm so npx is available, then reinstall via skills CLI",
+                command=INSTALL_COMMAND,
+            ),
+            clone_opt,
+            use_installed_opt,
+        ]
+        return f"Install Node.js/npm and run: {INSTALL_COMMAND} — or clone directly without Node.js ({CLONE_COMMAND}).", options
+
+    if reason == "skills_update_failed":
+        options = [
+            _manual_option(
+                "reinstall_skills_cli",
+                "Reinstall directly via skills CLI (recommended)",
+                command=INSTALL_COMMAND,
+            ),
+            _manual_option(
+                "retry_update_force",
+                "Retry one-call update with --force and extended timeout",
+                command=f"{update_cmd} --force --timeout 300",
+            ),
+            clone_opt,
+            use_installed_opt,
+        ]
+        return f"Retry manually via: {INSTALL_COMMAND} — or choose an alternative in manual_update_options.", options
+
+    if reason == "active_session":
+        stop_cmd = (
+            f"python3 {quoted_script} stop --session {shlex.quote(active_sessions[0])} && {update_cmd}"
+            if active_sessions
+            else update_cmd
+        )
+        options = [
+            _manual_option(
+                "stop_sessions_and_update",
+                "Stop active desktop session(s) cleanly, then re-run update (recommended)",
+                command=stop_cmd,
+            ),
+            _manual_option(
+                "force_update",
+                "Force update immediately while sessions remain open",
+                command=f"{update_cmd} --force",
+            ),
+        ]
+        return f"Stop active desktop sessions first (e.g. {stop_cmd}), or force with: {update_cmd} --force", options
+
+    if reason == "driver_build_failed":
+        rebuild_cmd = f"cd {quoted_scripts_dir} && python3 -m controller.desktop_transport --ensure-driver --force"
+        options = [
+            _manual_option(
+                "rebuild_driver_manually",
+                "Ensure Xcode CLT is installed and rebuild AgentControllerDriver.app manually",
+                command=rebuild_cmd,
+                note="Run `xcode-select --install` first if swiftc is missing.",
+            ),
+            _manual_option(
+                "update_without_rebuild",
+                "Finish update without driver rebuild or temporarily use CLI transport",
+                command=f"{update_cmd} --no-rebuild",
+                note="Desktop control needs a working Swift driver; pass `--transport cli` as a fallback.",
+            ),
+        ]
+        return f"Rebuild the macOS driver manually ({rebuild_cmd}) or pass --no-rebuild / use --transport cli.", options
+
+    if reason == "self_test_failed":
+        test_cmd = f"python3 {quoted_script} self-test --pretty"
+        reinstall_cmd = f"git -C {quoted_repo} status" if (inspection.mode == "git" and quoted_repo) else INSTALL_COMMAND
+        options = [
+            _manual_option(
+                "inspect_self_test",
+                "Run self-test with pretty JSON to inspect failing checks",
+                command=test_cmd,
+            ),
+            _manual_option(
+                "reinstall_clean",
+                "Verify checkout or reinstall a clean copy",
+                command=reinstall_cmd,
+            ),
+        ]
+        return f"Inspect failures with: {test_cmd} — or reinstall cleanly via: {reinstall_cmd}", options
+
+    # Default / timeout
+    direct_cmd = (
+        f"git -C {quoted_repo} pull --ff-only origin {UPSTREAM_BRANCH}"
+        if (inspection.mode == "git" and quoted_repo)
+        else INSTALL_COMMAND
+    )
+    options = [
+        _manual_option(
+            "manual_update_direct",
+            "Update manually via git pull" if (inspection.mode == "git" and quoted_repo) else "Update manually via npx skills CLI (recommended)",
+            command=direct_cmd,
+        ),
+        _manual_option(
+            "retry_longer_timeout",
+            "Retry auto-update with a larger timeout",
+            command=f"{update_cmd} --timeout 300",
+        ),
+        _manual_option(
+            "update_without_rebuild",
+            "Update files first without rebuilding the macOS driver",
+            command=f"{update_cmd} --no-rebuild",
+        ),
+    ]
+    return f"Update manually via: {direct_cmd} — or retry with a longer timeout ({update_cmd} --timeout 300).", options
 
 
 def execute_update(
@@ -925,6 +1252,24 @@ def execute_update(
     unwritable = _unwritable_paths(inspection.write_targets)
 
     if check_only:
+        blocked_reason: str | None = None
+        if inspection.mode == "unmanaged":
+            blocked_reason = "unmanaged"
+        elif unwritable:
+            blocked_reason = "permission"
+        elif inspection.mode == "git" and inspection.status == "non_main_branch":
+            blocked_reason = "non_main_branch"
+        elif inspection.mode == "git" and (inspection.git_state or {}).get("dirty"):
+            blocked_reason = "dirty_worktree"
+
+        check_hint: str | None = None
+        manual_options: list[dict[str, str]] | None = None
+        effective_update_command = inspection.update_command
+        if blocked_reason:
+            check_hint, manual_options = _build_manual_update_guidance(blocked_reason, strategy, inspection)
+            if blocked_reason == "permission" and manual_options and manual_options[0].get("command"):
+                effective_update_command = manual_options[0]["command"]
+
         return EXIT_OK, _sparse(
             {
                 "ok": True,
@@ -936,7 +1281,9 @@ def execute_update(
                 "remote": remote,
                 "status": inspection.status,
                 "driver": driver_before,
-                "update_command": inspection.update_command,
+                "update_command": effective_update_command,
+                "hint": check_hint,
+                "manual_update_options": manual_options,
             },
             keep=("ok", "writable"),
         )
@@ -946,7 +1293,7 @@ def execute_update(
         return EXIT_ERROR, err_payload or _sparse({"ok": False, "error": "Unmanaged installation."})
 
     if unwritable:
-        fix_paths = " ".join(shlex.quote(p) for p in dict.fromkeys(strategy.writable_fix_paths(inspection)))
+        hint, options = _build_manual_update_guidance("permission", strategy, inspection)
         return EXIT_ERROR, _sparse(
             {
                 "ok": False,
@@ -955,7 +1302,8 @@ def execute_update(
                 "requires_human": True,
                 "install_mode": inspection.mode,
                 "unwritable_paths": unwritable,
-                "hint": f'Fix ownership first: sudo chown -R "$(id -un):$(id -gn)" {fix_paths}',
+                "hint": hint,
+                "manual_update_options": options,
             }
         )
 
@@ -970,6 +1318,9 @@ def execute_update(
     if (need_pull or pre_needs_rebuild) and not force:
         active_desktop = deps.active_sessions_probe()
         if active_desktop:
+            hint, options = _build_manual_update_guidance(
+                "active_session", strategy, inspection, active_sessions=active_desktop
+            )
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
@@ -977,7 +1328,8 @@ def execute_update(
                     "error_class": "active_session",
                     "retryable": True,
                     "active_sessions": active_desktop,
-                    "hint": "Stop or finish active desktop sessions first, or pass --force.",
+                    "hint": hint,
+                    "manual_update_options": options,
                 }
             )
 
@@ -985,7 +1337,17 @@ def execute_update(
     if need_pull:
         pull_budget = budget.remaining()
         if pull_budget is None:
-            return EXIT_ERROR, _sparse({"ok": False, "error": f"Update timed out after {timeout}s.", "error_class": "timeout", "retryable": True})
+            hint, options = _build_manual_update_guidance("timeout", strategy, inspection)
+            return EXIT_ERROR, _sparse(
+                {
+                    "ok": False,
+                    "error": f"Update timed out after {timeout}s.",
+                    "error_class": "timeout",
+                    "retryable": True,
+                    "hint": hint,
+                    "manual_update_options": options,
+                }
+            )
         res_outcome, pull_err = strategy.pull(inspection, force=force, budget_sec=pull_budget, deps=deps)
         if pull_err is not None or res_outcome is None:
             return EXIT_ERROR, pull_err or _sparse({"ok": False, "error": "Update pull failed."})
@@ -995,6 +1357,7 @@ def execute_update(
     if rebuild_driver and (pull_outcome.updated or force or bool(driver_before.get("needs_rebuild"))):
         drv_budget = budget.remaining(180)
         if drv_budget is None:
+            hint, options = _build_manual_update_guidance("timeout", strategy, inspection)
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
@@ -1004,11 +1367,14 @@ def execute_update(
                     "updated": pull_outcome.updated,
                     "before_commit": before_commit,
                     "after_commit": pull_outcome.after_commit,
+                    "hint": hint,
+                    "manual_update_options": options,
                 },
                 keep=("ok", "updated"),
             )
         driver_result = deps.driver_rebuilder(resolved_script, drv_budget, force)
         if not driver_result.get("ok"):
+            hint, options = _build_manual_update_guidance("driver_build_failed", strategy, inspection)
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
@@ -1019,6 +1385,8 @@ def execute_update(
                     "before_commit": before_commit,
                     "after_commit": pull_outcome.after_commit,
                     "driver_rebuild": driver_result,
+                    "hint": hint,
+                    "manual_update_options": options,
                 },
                 keep=("ok", "updated"),
             )
@@ -1027,6 +1395,7 @@ def execute_update(
     if run_self_test:
         st_budget = budget.remaining(120)
         if st_budget is None:
+            hint, options = _build_manual_update_guidance("timeout", strategy, inspection)
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
@@ -1036,11 +1405,14 @@ def execute_update(
                     "updated": pull_outcome.updated,
                     "before_commit": before_commit,
                     "after_commit": pull_outcome.after_commit,
+                    "hint": hint,
+                    "manual_update_options": options,
                 },
                 keep=("ok", "updated"),
             )
         self_test_result = deps.self_tester(resolved_script, st_budget)
         if not self_test_result.get("ok"):
+            hint, options = _build_manual_update_guidance("self_test_failed", strategy, inspection)
             return EXIT_ERROR, _sparse(
                 {
                     "ok": False,
@@ -1051,6 +1423,8 @@ def execute_update(
                     "before_commit": before_commit,
                     "after_commit": pull_outcome.after_commit,
                     "self_test": self_test_result,
+                    "hint": hint,
+                    "manual_update_options": options,
                 },
                 keep=("ok", "updated"),
             )

@@ -34,8 +34,10 @@ Run with `python3` (3.11+, stdlib only) pointing at `<skill-dir>/scripts/agent_c
 python3 scripts/agent_controller.py discover            # running desktop windows
 python3 scripts/agent_controller.py sessions --limit 10 # native session_ids + subagent counts on disk
 python3 scripts/agent_controller.py check-version       # read-only installed vs GitHub main + driver build status
-python3 scripts/agent-controller.py update              # one-call update (git pull --ff-only or skills CLI) + pre-build driver (add --check / --self-test)
+python3 scripts/agent_controller.py update              # one-call update (git pull --ff-only or skills CLI) + pre-build driver (add --check / --self-test)
 ```
+
+If `check-version` reports `writable: false` / `manual_update_options` or `update` fails (exit `1`), **never stop at reporting the blocker** (e.g., "directory is not writable"). Always guide the user through the returned `hint` and `manual_update_options` (manual `npx -y skills add AGIBuild/agi-skills --skill agent-controller -g -y`—with `sudo chown` first if `~/.agents` is root-owned—plus concrete alternatives such as cloning a user-writable copy without `sudo` or continuing with the currently installed version).
 
 ### 2. Start & Send Turn 1 in One Call (`start --prompt`)
 
@@ -90,11 +92,11 @@ Act strictly on deterministic exit codes and `error_class`:
 - **`2`**: Stalled (`error_class: stalled`, no activity for `--stall-timeout`s) or hard `--timeout` reached—resume with `wait`, inspect with `read`/`inspect`, or `cancel`.
 - **`3`**: `max_turns` circuit breaker tripped—stop and report to the user.
 - **`1`**: Branch on `error_class`:
-  - `permission` → follow **Accessibility Consent** below (never silently switch transport).
+  - `permission` → on desktop control commands, follow **Accessibility Consent** below (never silently switch transport); on `update`, present `hint` + `manual_update_options` so the user can fix path ownership or pick an alternative manual update path.
   - `session_drifted` → window switched away from the session's chat and auto-rebind could not locate it in the sidebar; scroll/expand the sidebar and run `rebind --session "<session>"`.
   - `ui_drift` → run `inspect --target <app> --query <substr>` (and `act` / patch `scripts/adapters/<app>.json`); do not blindly retry L1.
   - `schema_unsupported` → read `store_path` directly or pass `--source ui`.
-  - `busy` / `ambiguous` / `target_error` / `config` → read `error` + `hint`.
+  - `busy` / `ambiguous` / `target_error` / `config` / `dirty_worktree` / `update_failed` / `driver_build_failed` / `self_test_failed` → read `error` + `hint` (and `manual_update_options` when present).
 
 ### Accessibility Consent (`error_class: permission`, `AXIsProcessTrusted=false`, or `CGPreflightPostEventAccess=false`)
 
