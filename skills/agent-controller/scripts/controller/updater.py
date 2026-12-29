@@ -947,48 +947,43 @@ def _build_manual_update_guidance(
     if reason == "permission":
         raw_fix_paths = list(dict.fromkeys(strategy.writable_fix_paths(inspection)))
         fix_paths = " ".join(shlex.quote(p) for p in raw_fix_paths)
-        manual_cmd = (
-            f"git -C {quoted_repo} pull --ff-only origin {UPSTREAM_BRANCH}"
-            if (inspection.mode == "git" and quoted_repo)
-            else INSTALL_COMMAND
+        is_git = inspection.mode == "git"
+        posix = os.name == "posix"
+        chown = f'sudo chown -R "$(id -un):$(id -gn)" {fix_paths}'
+        # skills_cli mode: npx writes into the very paths that are unwritable, so ownership must be restored first.
+        # git mode: npx installs a separate managed copy under ~/.agents and never touches the blocked checkout.
+        npx_cmd = f"{chown} && {INSTALL_COMMAND}" if (posix and not is_git) else INSTALL_COMMAND
+        npx_note = (
+            "Installs a managed copy via the skills CLI; the git checkout is left untouched. Never run npx with sudo."
+            if is_git
+            else None
+            if posix
+            else f"Restore user write access on {', '.join(raw_fix_paths)} first, then run this command."
         )
-        if os.name == "posix":
-            fix_and_manual = f'sudo chown -R "$(id -un):$(id -gn)" {fix_paths} && {manual_cmd}'
-            primary = _manual_option(
-                "fix_ownership_and_manual_update",
-                (
-                    "Restore directory ownership and pull manually (recommended)"
-                    if inspection.mode == "git"
-                    else "Restore directory ownership and update manually via npx (recommended)"
-                ),
-                command=fix_and_manual,
+        options = [
+            _manual_option(
+                "manual_npx_update",
+                "Update via npx skills CLI (recommended)",
+                command=npx_cmd,
+                note=npx_note,
             )
-            hint = (
-                f"Fix ownership then update manually: {fix_and_manual} — "
-                "or pick an alternative in manual_update_options (direct npx update, no-sudo clone, or keep using the installed version)."
+        ]
+        if is_git and quoted_repo:
+            pull_cmd = f"git -C {quoted_repo} pull --ff-only origin {UPSTREAM_BRANCH}"
+            options.append(
+                _manual_option(
+                    "fix_ownership_and_manual_update" if posix else "fix_permissions_and_manual_update",
+                    "Restore ownership and pull the existing checkout" if posix else "Grant write permissions and pull the existing checkout",
+                    command=f"{chown} && {pull_cmd}" if posix else pull_cmd,
+                    note=None if posix else f"Restore user write access on {', '.join(raw_fix_paths)} first.",
+                )
             )
-        else:
-            primary = _manual_option(
-                "fix_permissions_and_manual_update",
-                (
-                    "Grant write permissions and pull manually (recommended)"
-                    if inspection.mode == "git"
-                    else "Grant write permissions and update manually via npx (recommended)"
-                ),
-                command=manual_cmd,
-                note=f"Restore user write access on {', '.join(raw_fix_paths)} first, then run this command.",
-            )
-            hint = (
-                f"Restore write permissions on {', '.join(raw_fix_paths)} then update manually: {manual_cmd} — "
-                "or pick an alternative in manual_update_options."
-            )
-        npx_opt = _manual_option(
-            "manual_npx_update",
-            "Update manually via npx skills CLI",
-            command=INSTALL_COMMAND,
-            note="Requires write access to ~/.agents; avoid running npx with sudo so skill files stay user-owned.",
+        options += [clone_opt, use_installed_opt]
+        hint = (
+            f"Update via npx: {npx_cmd} — or pick an alternative in manual_update_options "
+            "(no-sudo clone, or keep using the installed version)."
         )
-        return hint, [primary, npx_opt, clone_opt, use_installed_opt]
+        return hint, options
 
     if reason == "unmanaged":
         options = [
