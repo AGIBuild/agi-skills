@@ -123,6 +123,45 @@
       "not": { "classAny": ["chat-confirmation-widget-title"] }
     }
   },
+  "questionCard": {
+    "container": {
+      "selector": {
+        "classAny": ["chat-question-carousel-container"],
+        "not": { "classAny": ["chat-question-carousel-used", "chat-question-carousel-collapsed"] }
+      },
+      "skipTranscript": false,
+      "maxDepth": 30,
+      "maxNodes": 5000
+    },
+    "titleSelector": { "classAny": ["chat-question-title"] },
+    "promptSelector": { "classAny": ["chat-question-message", "chat-question-description"] },
+    "stepSelector": { "classAny": ["chat-question-step-indicator"] },
+    "optionSelector": { "classAny": ["chat-question-list-item"] },
+    "optionLabelSelector": { "classAny": ["chat-question-list-label"] },
+    "otherOptionSelector": { "classAny": ["chat-question-freeform"] },
+    "textInputSelector": {
+      "roles": ["AXTextArea", "AXTextField"],
+      "anyOf": [
+        { "classAny": ["chat-question-answer-editor-input", "native-edit-context"] },
+        { "role": "AXTextArea" },
+        { "role": "AXTextField" }
+      ]
+    },
+    "multiSelectSelector": { "classAny": ["multi-select", "chat-question-list-checkbox"] },
+    "footerSelector": { "classAny": ["chat-question-footer-row"] },
+    "submitButtonSelector": {
+      "role": "AXButton",
+      "anyOf": [
+        { "classAny": ["chat-question-submit-button"] },
+        { "labelContainsAny": ["submit", "next", "continue", "send"] }
+      ]
+    },
+    "skipButtonSelector": {
+      "role": "AXButton",
+      "labelContainsAny": ["skip", "dismiss", "cancel"]
+    },
+    "pressableOptions": false
+  },
   "chats": {
     "rowSelector": {
       "role": "AXRow",

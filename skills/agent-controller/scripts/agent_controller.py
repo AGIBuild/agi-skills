@@ -31,6 +31,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from controller import commands
 from controller.commands import (
     cmd_act,
+    cmd_answer,
     cmd_cancel,
     cmd_chats,
     cmd_check_version,
@@ -235,6 +236,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_click.add_argument("--wait", type=int, default=0, help="Hard wait ceiling in seconds after clicking (default: 0).")
     p_click.add_argument("--stall-timeout", type=int, help=f"Abort wait if no activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}).")
     p_click.set_defaults(func=cmd_click)
+
+    p_ans = sub.add_parser("answer", parents=[common], help="Answer an active desktop AskQuestion / question carousel dialog (single/multi-select, Other freeform text, or skip).")
+    p_ans.add_argument("--session", required=True, help="Desktop session handle.")
+    p_ans.add_argument("--option", action="append", default=[], help="Option id (e.g. opt-1), 1-based index, or unique label substring (repeatable for multi-select).")
+    p_ans.add_argument("--text", help="Custom freeform / 'Other' answer text, or '-' to read UTF-8 text from stdin.")
+    p_ans.add_argument("--text-file", help="Path to UTF-8 text file containing custom freeform / 'Other' answer text.")
+    p_ans.add_argument("--skip", action="store_true", help="Explicitly click the question card's Skip button.")
+    p_ans.add_argument("--no-submit", action="store_true", help="Select options / fill text without clicking Continue/Next/Submit (forces --wait 0).")
+    p_ans.add_argument("--wait", type=int, help=f"Hard wait ceiling in seconds after answering (default: {DEFAULT_DESKTOP_TIMEOUT_SEC}; 0=return immediately).")
+    p_ans.add_argument("--stall-timeout", type=int, help=f"Abort wait if no activity for N seconds (default: {DEFAULT_DESKTOP_STALL_TIMEOUT_SEC}; 0=disable).")
+    p_ans.add_argument("--max-reply-chars", type=int, help="Override session stdout reply cap.")
+    p_ans.add_argument("--output-file", help="Write full untruncated reply to file.")
+    p_ans.add_argument("--reply-only", action="store_true", help="Output only the bounded reply text on exit 0.")
+    p_ans.set_defaults(func=cmd_answer)
 
     p_insp = sub.add_parser("inspect", parents=[common], help="L2 escape hatch: dump bounded AX tree nodes with dot-paths (for ui_drift diagnosis).")
     p_insp.add_argument("--target", required=True, help="Desktop adapter key or alias (e.g. cursor, vscode, copilot).")

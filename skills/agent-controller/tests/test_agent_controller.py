@@ -24,6 +24,7 @@ from controller.models import (
     EXIT_CIRCUIT_BREAKER,
     EXIT_ERROR,
     EXIT_OK,
+    EXIT_WAITING_FOR_ACTION,
     BaselineSignal,
     ChatGuard,
     PendingTurn,
@@ -846,6 +847,328 @@ class AiNativeContractTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["error_class"], "permission")
             self.assertNotIn("errorClass", payload)
+
+    def test_adapter_specs_define_valid_question_card_selectors(self) -> None:
+        adir = desktop_transport.adapters_dir()
+        for name in ("cursor.json", "vscode.json"):
+            spec = json.loads((adir / name).read_text(encoding="utf-8"))
+            qc = spec.get("questionCard")
+            self.assertIsInstance(qc, dict, f"{name} missing questionCard")
+            self.assertIn("container", qc)
+            self.assertIn("optionSelector", qc)
+            self.assertIn("textInputSelector", qc)
+            self.assertIn("submitButtonSelector", qc)
+            self.assertIn("skipButtonSelector", qc)
+        cursor_spec = json.loads((adir / "cursor.json").read_text(encoding="utf-8"))
+        # Must not use loose case-insensitive substring "Other" (which false-matches "another").
+        other_sel = json.dumps(cursor_spec["questionCard"].get("otherOptionSelector", {}))
+        self.assertNotIn("descContains", other_sel)
+        self.assertNotIn("titleContains", other_sel)
+        # Submit button must require ui-button so it never matches ui-icon-button stepper arrows ("Next step").
+        self.assertIn("ui-button", cursor_spec["questionCard"]["submitButtonSelector"].get("classAny", []))
+        # Grok Build exposes all toggle options as AXCheckBox; do not false-flag single-select cards as multiSelect.
+        self.assertNotIn("multiSelectSelector", cursor_spec["questionCard"])
+        vscode_spec = json.loads((adir / "vscode.json").read_text(encoding="utf-8"))
+        excl = vscode_spec["questionCard"]["container"]["selector"]["not"]["classAny"]
+        self.assertIn("chat-question-carousel-used", excl)
+
+    def test_answer_cli_parser_and_validation_guards(self) -> None:
+        parser = agent_controller.build_parser()
+        args = parser.parse_args(
+            ["answer", "--session", "sess-1", "--option", "opt-1", "--option", "opt-2", "--text", "Custom", "--wait", "90"]
+        )
+        self.assertEqual(args.command, "answer")
+        self.assertEqual(args.option, ["opt-1", "opt-2"])
+        self.assertEqual(args.text, "Custom")
+        self.assertEqual(args.wait, 90)
+
+        with tempfile.TemporaryDirectory(prefix="ac_ans_val_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create({"transport": "desktop", "target": "cursor", "window": "Cursor"})
+            transport = DesktopSessionTransport(repo=repo)
+            oversized = Path(td) / "huge.txt"
+            oversized.write_bytes(b"A" * (DesktopSessionTransport._MAX_ANSWER_TEXT_BYTES + 16))
+
+            for bad_argv in (
+                ["answer", "--session", rec["session"]],
+                ["answer", "--session", rec["session"], "--skip", "--option", "opt-1"],
+                ["answer", "--session", rec["session"], "--text", "hi", "--text-file", "/tmp/x"],
+                ["answer", "--session", rec["session"], "--text-file", str(oversized)],
+                ["answer", "--session", rec["session"], "--text", "B" * (DesktopSessionTransport._MAX_ANSWER_TEXT_BYTES + 16)],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = transport.answer(rec, parser.parse_args(bad_argv), pretty=False)
+                self.assertEqual(rc, EXIT_ERROR)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error_class"], "config")
+
+            # CLI transport rejects desktop-only answer cleanly
+            cli_rec = repo.create({"transport": "cli", "target": "cursor"})
+            buf_cli = io.StringIO()
+            with redirect_stdout(buf_cli):
+                rc_cli = CliSessionTransport(repo=repo).answer(
+                    cli_rec, parser.parse_args(["answer", "--session", cli_rec["session"], "--option", "opt-1"]), pretty=False
+                )
+            self.assertEqual(rc_cli, EXIT_ERROR)
+            self.assertEqual(json.loads(buf_cli.getvalue())["error_class"], "config")
+
+    def test_desktop_answer_multi_step_freeform_reconcile_and_temp_file_cleanup(self) -> None:
+        parser = agent_controller.build_parser()
+        q2_card = {
+            "title": "Confirm storage",
+            "prompt": "Where should the draft live?",
+            "step": "2 / 2",
+            "options": [
+                {"id": "opt-1", "label": "Keep local", "selected": False},
+                {"id": "opt-2", "label": "Other...", "selected": False, "isOther": True},
+            ],
+            "actions": [{"id": "submit", "label": "Continue", "kind": "submit", "enabled": False}],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="ac_ans_flow_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create(
+                {
+                    "transport": "desktop",
+                    "target": "cursor",
+                    "target_session_id": "sid-q1",
+                    "window": "Cursor",
+                    "chat_title": "Test Chat",
+                    "ledger": str(Path(td) / "ledger.jsonl"),
+                    "pending": {"needle": "Initiative name", "before_turns": 1},
+                }
+            )
+            calls: list[dict[str, Any]] = []
+
+            class FakeDriver:
+                @staticmethod
+                def desktop_answer(**kw: Any) -> tuple[int, dict[str, Any]]:
+                    calls.append(kw)
+                    if kw.get("no_submit"):
+                        return EXIT_WAITING_FOR_ACTION, {
+                            "ok": True,
+                            "answered": True,
+                            "selectedOptions": ["Start with a different name"],
+                            "submitted": False,
+                            "waitingForAction": True,
+                            "pendingQuestion": q2_card,
+                        }
+                    if kw.get("text"):
+                        return EXIT_OK, {
+                            "ok": True,
+                            "answered": True,
+                            "selectedOptions": [f"Other: {kw['text']}"],
+                            "submitted": True,
+                            "latestReply": "Draft created for PayTo recurring collections.",
+                        }
+                    return EXIT_WAITING_FOR_ACTION, {
+                        "ok": True,
+                        "answered": True,
+                        "selectedOptions": ["Start with a different name"],
+                        "submitted": True,
+                        "waitingForAction": True,
+                        "latestReply": "Question step 1",
+                        "pendingQuestion": q2_card,
+                        "pendingActions": [{"id": "act-1", "label": "Skip", "category": "question"}],
+                    }
+
+            class FakeReader:
+                @staticmethod
+                def native_watch_path(_target: str, _sid: str | None) -> None:
+                    return None
+
+                @staticmethod
+                def native_store_path(_target: str, _sid: str | None) -> Path:
+                    return Path("/tmp/fake-cursor-store.jsonl")
+
+                @staticmethod
+                def resolve_session_locator(**_kw: Any) -> dict[str, Any]:
+                    return {"title": "Test Chat", "workspace_name": "ws"}
+
+                @staticmethod
+                def fetch_fresh_turn_from_store(**_kw: Any) -> dict[str, Any]:
+                    return {
+                        "fresh": True,
+                        "reply": "Authoritative store reply after AskQuestion.",
+                        "source": "store:cursor-transcript-jsonl",
+                        "subagents_spawned": [],
+                    }
+
+            transport = DesktopSessionTransport(repo=repo, driver=FakeDriver(), reader=FakeReader())
+
+            # 1) Multi-step Q1 -> Q2 returns exit 4 with next pendingQuestion
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = transport.answer(
+                    rec, parser.parse_args(["answer", "--session", rec["session"], "--option", "opt-1", "--wait", "60"]), pretty=False
+                )
+            self.assertEqual(rc1, EXIT_WAITING_FOR_ACTION)
+            out1 = json.loads(buf1.getvalue())
+            self.assertTrue(out1["ok"])
+            self.assertTrue(out1["waiting_for_action"])
+            self.assertEqual(out1["pendingQuestion"]["step"], "2 / 2")
+
+            # 2) --no-submit forces wait_sec=0
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = transport.answer(
+                    rec,
+                    parser.parse_args(["answer", "--session", rec["session"], "--option", "opt-1", "--no-submit", "--wait", "120"]),
+                    pretty=False,
+                )
+            self.assertEqual(rc2, EXIT_WAITING_FOR_ACTION)
+            self.assertEqual(calls[-1]["wait_sec"], 0)
+            self.assertTrue(calls[-1]["no_submit"])
+
+            # 3) Custom --text finishes turn, reconciles with authoritative store, exposes store_path, and logs ledger
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = transport.answer(
+                    rec,
+                    parser.parse_args(["answer", "--session", rec["session"], "--text", "PayTo recurring collections", "--wait", "60"]),
+                    pretty=False,
+                )
+            self.assertEqual(rc3, EXIT_OK)
+            out3 = json.loads(buf3.getvalue())
+            self.assertTrue(out3["ok"])
+            self.assertEqual(out3["reply"], "Authoritative store reply after AskQuestion.")
+            self.assertEqual(out3["reply_source"], "store:cursor-transcript-jsonl")
+            self.assertEqual(out3["store_path"], "/tmp/fake-cursor-store.jsonl")
+            ledger_lines = [json.loads(line) for line in Path(rec["ledger"]).read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(ledger_lines), 3)
+            self.assertEqual(ledger_lines[-1]["action"], "answer")
+            self.assertTrue(ledger_lines[-1]["submitted"])
+
+        # 4) DesktopDriverClient.answer passes repeatable --option, temp --file, and removes temp file afterward
+        captured_argv: list[str] = []
+        captured_text: list[str] = []
+
+        class StubClient(desktop_transport.DesktopDriverClient):
+            def invoke(self, driver_args: list[str], *, timeout: int = 45) -> tuple[int, dict[str, Any]]:
+                captured_argv.extend(driver_args)
+                if "--file" in driver_args:
+                    fpath = Path(driver_args[driver_args.index("--file") + 1])
+                    captured_text.append(fpath.read_text(encoding="utf-8"))
+                return EXIT_OK, {"ok": True}
+
+        client = StubClient()
+        rc_c, _ = client.answer(target="cursor", options=["opt-1", "opt-2"], text="Custom\nanswer", wait_sec=30)
+        self.assertEqual(rc_c, EXIT_OK)
+        self.assertEqual(captured_argv.count("--option"), 2)
+        self.assertEqual(captured_text, ["Custom\nanswer"])
+        temp_path = Path(captured_argv[captured_argv.index("--file") + 1])
+        self.assertFalse(temp_path.exists())
+
+    def test_send_wait_status_and_drift_recovery_surface_pending_question(self) -> None:
+        parser = agent_controller.build_parser()
+        pq = {
+            "title": "Name already in use",
+            "prompt": "How should I continue?",
+            "options": [
+                {"id": "opt-1", "label": "Start with a different name", "selected": False},
+                {"id": "opt-2", "label": "Resume existing folder", "selected": False},
+            ],
+            "actions": [
+                {"id": "submit", "label": "Continue", "kind": "submit", "enabled": False},
+                {"id": "skip", "label": "Skip", "kind": "skip", "enabled": True},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="ac_pq_prop_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create(
+                {
+                    "transport": "desktop",
+                    "target": "cursor",
+                    "target_session_id": "sid-pq",
+                    "window": "Cursor",
+                    "chat_title": "Test Chat",
+                }
+            )
+
+            class BlockingDriver:
+                @staticmethod
+                def desktop_send(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_WAITING_FOR_ACTION, {
+                        "ok": False,
+                        "waitingForAction": True,
+                        "errorClass": "waiting_for_action",
+                        "error": "Grok Build is waiting on an interactive question card",
+                        "hint": "Answer the active question card with 'answer' instead of cancelling.",
+                        "pendingQuestion": pq,
+                        "pendingActions": [{"id": "act-1", "label": "Skip", "category": "question"}],
+                    }
+
+                @staticmethod
+                def desktop_status(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {
+                        "ok": True,
+                        "window": "Cursor",
+                        "busy": True,
+                        "pendingQuestion": pq,
+                        "pendingActions": [{"id": "act-1", "label": "Skip", "category": "question"}],
+                    }
+
+                @staticmethod
+                def desktop_open_chat(**_kw: Any) -> tuple[int, dict[str, Any]]:
+                    return EXIT_OK, {
+                        "ok": True,
+                        "chatTitle": "Test Chat",
+                        "busy": True,
+                        "latestReply": "Clarify name collision",
+                        "pendingQuestion": pq,
+                        "pendingActions": [{"id": "stop", "label": "Stop generation", "category": "stop"}],
+                    }
+
+            class EmptyReader:
+                @staticmethod
+                def native_watch_path(_t: str, _s: str | None) -> None:
+                    return None
+
+                @staticmethod
+                def read_native_session(**_kw: Any) -> dict[str, Any]:
+                    return {"ok": False}
+
+                @staticmethod
+                def resolve_session_locator(**_kw: Any) -> dict[str, Any]:
+                    return {"title": "Test Chat"}
+
+                @staticmethod
+                def native_store_path(_t: str, _s: str | None) -> None:
+                    return None
+
+                @staticmethod
+                def fetch_fresh_turn_from_store(**_kw: Any) -> dict[str, Any]:
+                    return {"fresh": False}
+
+            transport = DesktopSessionTransport(repo=repo, driver=BlockingDriver(), reader=EmptyReader())
+
+            # send while question card is open returns exit 4 with pendingQuestion (never misleads with 'busy'/'cancel')
+            buf_s = io.StringIO()
+            with redirect_stdout(buf_s):
+                rc_s = transport.send(rec, "Try text bypass", parser.parse_args(["send", "--session", rec["session"], "--prompt", "Try text bypass"]))
+            self.assertEqual(rc_s, EXIT_WAITING_FOR_ACTION)
+            out_s = json.loads(buf_s.getvalue())
+            self.assertEqual(out_s["error_class"], "waiting_for_action")
+            self.assertEqual(out_s["pendingQuestion"]["title"], "Name already in use")
+            self.assertEqual(len(out_s["pendingQuestion"]["options"]), 2)
+
+            # status surfaces pendingQuestion
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                rc_st = transport.status(rec, pretty=False)
+            self.assertEqual(rc_st, EXIT_OK)
+            self.assertEqual(json.loads(buf_st.getvalue())["pendingQuestion"]["prompt"], "How should I continue?")
+
+            # drift recovery treats pendingQuestion (even with zero approval pendingActions) as EXIT_WAITING_FOR_ACTION
+            reconciler = DesktopTurnReconciler(repo=repo, driver=BlockingDriver(), reader=EmptyReader())
+            drift_out = reconciler.recover_from_wait_drift(
+                rec, {"ok": False, "driftedWhileWaiting": True, "errorClass": "session_drifted", "latestReply": ""}
+            )
+            self.assertEqual(drift_out.exit_code, EXIT_WAITING_FOR_ACTION)
+            self.assertEqual(drift_out.driver_res["pendingQuestion"]["title"], "Name already in use")
 
 
 if __name__ == "__main__":

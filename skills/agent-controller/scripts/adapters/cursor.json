@@ -118,6 +118,43 @@
     },
     "pendingActionButton": { "role": "AXButton", "enabled": true }
   },
+  "questionCard": {
+    "container": {
+      "selector": {
+        "classAny": ["ui-tray"],
+        "not": { "classAny": ["agent-transcript-ask-question-card"] }
+      },
+      "skipTranscript": true,
+      "maxDepth": 25,
+      "maxNodes": 3000
+    },
+    "promptSelector": { "classAny": ["ui-tray-step__title"] },
+    "stepSelector": { "classAny": ["ui-tray-footer__tertiary", "ui-tray-stepper"] },
+    "optionSelector": { "classAny": ["ui-tray-option"] },
+    "optionLabelSelector": { "classAny": ["ui-tray-option__label"] },
+    "otherOptionSelector": { "classAny": ["ui-tray-option__input"] },
+    "textInputSelector": {
+      "roles": ["AXTextArea", "AXTextField"],
+      "anyOf": [
+        { "desc": "Other answer" },
+        { "classAny": ["ui-tray-option__input", "ui-prompt-input-editor__input", "ProseMirror"] },
+        { "role": "AXTextField" },
+        { "role": "AXTextArea" }
+      ]
+    },
+    "footerSelector": { "classAny": ["ui-tray-footer"] },
+    "submitButtonSelector": {
+      "role": "AXButton",
+      "classAny": ["ui-button"],
+      "labelContainsAny": ["continue", "next", "submit", "send answer", "confirm"]
+    },
+    "skipButtonSelector": {
+      "role": "AXButton",
+      "classAny": ["ui-button"],
+      "labelContainsAny": ["skip"]
+    },
+    "pressableOptions": true
+  },
   "chats": {
     "sidebar": {
       "selector": { "role": "AXGroup", "desc": "Sidebar" },

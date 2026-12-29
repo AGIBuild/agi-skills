@@ -102,6 +102,9 @@ class SessionTransport(ABC):
     def click(self, rec: dict[str, Any], args: argparse.Namespace, *, pretty: bool) -> int:
         return emit_error("click is only supported for desktop sessions.", error_class="config", pretty=pretty)
 
+    def answer(self, rec: dict[str, Any], args: argparse.Namespace, *, pretty: bool) -> int:
+        return emit_error("answer is only supported for desktop sessions.", error_class="config", pretty=pretty)
+
     def cancel(self, rec: dict[str, Any], *, pretty: bool) -> int:
         return emit_error("cancel is only supported for active desktop sessions.", pretty=pretty)
 
