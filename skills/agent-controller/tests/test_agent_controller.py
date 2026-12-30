@@ -30,6 +30,7 @@ from controller.models import (
     ChatGuard,
     PendingTurn,
     driver_error_class,
+    extract_reply_fingerprints,
     is_placeholder_chat_title,
 )
 from controller.stores import NativeStoreAdapter, StoreRegistry
@@ -1337,6 +1338,160 @@ class AiNativeContractTests(unittest.TestCase):
             )
             self.assertEqual(drift_out.exit_code, EXIT_WAITING_FOR_ACTION)
             self.assertEqual(drift_out.driver_res["pendingQuestion"]["title"], "Name already in use")
+
+    def test_dual_anchor_fingerprint_and_reply_extraction_contracts(self) -> None:
+        # Short/boilerplate replies are rejected as reply fingerprints
+        self.assertEqual(extract_reply_fingerprints("OK."), ())
+        self.assertEqual(extract_reply_fingerprints("   "), ())
+
+        # Markdown link URLs are stripped and trailing hidden thinking summaries never mask visible bottom prose
+        md_reply = (
+            "## Phase 1 — Problem Definition\n\n"
+            "| Stage | Status |\n|---|---|\n| 1 | Done |\n\n"
+            "See [Learn more about Product Harness](https://example.internal/wiki/spaces/origami/12345).\n\n"
+            "What difficulty has a customer or merchant run into with a recurring payment today?\n\n"
+            "I'm about to send the message exactly as written and keep the Clarify heading intact."
+        )
+        fps = extract_reply_fingerprints(md_reply)
+        self.assertGreaterEqual(len(fps), 2)
+        self.assertTrue(all("https://" not in fp for fp in fps))
+        self.assertTrue(any("recurring payment today?" in fp for fp in fps))
+
+        guard = ChatGuard(
+            expected_chat="Product Harness run",
+            expected_workspace="Embeded-Finance-ARL-Enablement-Workspace",
+            chat_rank=0,
+            verify_turn="Initiative name: Account-to-account payments",
+            verify_replies=fps,
+        )
+        self.assertIn("--verify-reply", guard.to_driver_args(for_open_chat=False))
+        self.assertIn("--verify-reply", guard.to_driver_args(for_open_chat=True))
+
+        # cursor.json must exclude sidebar hover action buttons (Pin / Archive)
+        cursor_spec = json.loads((_SCRIPTS_DIR / "adapters" / "cursor.json").read_text(encoding="utf-8"))
+        chrome = set(cursor_spec["chats"]["chromeExclude"])
+        for label in ("Pin", "Unpin", "Archive", "Delete", "Rename"):
+            self.assertIn(label, chrome)
+
+    def test_resolve_guard_uses_store_dual_fingerprints_and_answer_lifecycle(self) -> None:
+        parser = agent_controller.build_parser()
+        with tempfile.TemporaryDirectory(prefix="ac_dual_fp_") as td:
+            repo = session_store.SessionRepository(root_provider=lambda: Path(td) / "sessions")
+            rec = repo.create(
+                {
+                    "transport": "desktop",
+                    "target": "cursor",
+                    "target_session_id": "sid-long-chat",
+                    "window": "Cursor",
+                    "workspace": "Embeded-Finance-ARL-Enablement-Workspace",
+                    "chat_title": "Product Harness run",
+                    "turns_completed": 3,
+                    "last_sent_prompt": "Initiative name: Account-to-account payments\n\nBased on SPD-60.",
+                }
+            )
+
+            answer_calls: list[dict[str, Any]] = []
+            send_calls: list[dict[str, Any]] = []
+            fetch_calls: list[dict[str, Any]] = []
+            store_reply_holder = {
+                "reply": "What difficulty has a customer or merchant run into with a recurring payment today?"
+            }
+
+            class StoreReader:
+                @staticmethod
+                def native_watch_path(_t: str, _s: str | None) -> None:
+                    return None
+
+                @staticmethod
+                def native_store_path(_t: str, _s: str | None) -> Path:
+                    return Path("/tmp/sid-long-chat.jsonl")
+
+                @staticmethod
+                def resolve_session_locator(**_kw: Any) -> dict[str, Any]:
+                    return {
+                        "title": "Product Harness run",
+                        "workspace_name": "Embeded-Finance-ARL-Enablement-Workspace",
+                        "rank": 0,
+                    }
+
+                @staticmethod
+                def read_native_session(**_kw: Any) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "title": "Product Harness run",
+                        "turn_count": 6,
+                        "turns": [
+                            {"role": "user", "text": "Initiative name: Account-to-account payments\n\nBased on SPD-60."},
+                            {"role": "assistant", "text": store_reply_holder["reply"]},
+                        ],
+                        "latest_reply": store_reply_holder["reply"],
+                        "subagents": [],
+                    }
+
+                @staticmethod
+                def fetch_fresh_turn_from_store(**kw: Any) -> dict[str, Any]:
+                    fetch_calls.append(kw)
+                    return {
+                        "fresh": True,
+                        "reply": store_reply_holder["reply"],
+                        "source": "store:cursor-transcript-jsonl",
+                        "subagents_spawned": [],
+                    }
+
+            class DualDriver:
+                @staticmethod
+                def desktop_answer(**kw: Any) -> tuple[int, dict[str, Any]]:
+                    answer_calls.append(kw)
+                    if kw.get("options") == ["opt-fail"]:
+                        return EXIT_ERROR, {"ok": False, "answered": False, "error": "card gone", "errorClass": "target_error"}
+                    return EXIT_OK, {
+                        "ok": True,
+                        "answered": True,
+                        "selectedOptions": ["Keep local"],
+                        "submitted": True,
+                        "chatTitle": "Product Harness run",
+                        "latestReply": store_reply_holder["reply"],
+                    }
+
+                @staticmethod
+                def desktop_send(**kw: Any) -> tuple[int, dict[str, Any]]:
+                    send_calls.append(kw)
+                    return EXIT_OK, {"ok": True, "sent": True, "latestReply": "Got it, thanks."}
+
+            transport = DesktopSessionTransport(repo=repo, driver=DualDriver(), reader=StoreReader())
+
+            # 1) Failed answer() must not leave a dangling pending turn
+            with redirect_stdout(io.StringIO()):
+                rc_fail = transport.answer(
+                    rec, parser.parse_args(["answer", "--session", rec["session"], "--option", "opt-fail", "--wait", "30"]), pretty=False
+                )
+            self.assertEqual(rc_fail, EXIT_ERROR)
+            self.assertNotIn("pending", repo.load(rec["session"]) or {})
+
+            # 2) Successful answer() sets pending with before_turns=None, reconciles store, and caches last_reply_fingerprint
+            with redirect_stdout(io.StringIO()):
+                rc_ok = transport.answer(
+                    rec, parser.parse_args(["answer", "--session", rec["session"], "--option", "opt-1", "--wait", "30"]), pretty=False
+                )
+            self.assertEqual(rc_ok, EXIT_OK)
+            self.assertIsNone(fetch_calls[0]["before_store_turns"])
+            self.assertIn("Initiative name", str(fetch_calls[0]["prompt_needle"]))
+            saved = repo.load(rec["session"])
+            assert saved is not None
+            self.assertIn("recurring payment today?", saved.get("last_reply_fingerprint", ""))
+
+            # 3) Next send() receives BOTH verify_turn and verify_replies (protects against virtualized user bubble)
+            with redirect_stdout(io.StringIO()):
+                rc_send = transport.send(
+                    saved,
+                    "Merchants with repeat invoices still get paid by bank transfer.",
+                    parser.parse_args(["send", "--session", rec["session"], "--prompt", "Merchants..."]),
+                )
+            self.assertEqual(rc_send, EXIT_OK)
+            self.assertEqual(fetch_calls[1]["before_store_turns"], 6)
+            self.assertTrue(send_calls[-1]["verify_turn"].startswith("Initiative name:"))
+            self.assertTrue(send_calls[-1]["verify_replies"])
+            self.assertIn("recurring payment today?", send_calls[-1]["verify_replies"][0])
 
 
 if __name__ == "__main__":

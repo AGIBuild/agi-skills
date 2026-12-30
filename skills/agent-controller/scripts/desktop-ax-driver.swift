@@ -606,6 +606,37 @@ func collectCleanTextBounded(_ root: AXUIElement, skipSubtree: (AXUIElement) -> 
             if !v.isEmpty { parts.append(v) }
             return
         }
+        if role == "AXColumn" {
+            return
+        }
+        if role == "AXTable" {
+            let rows = axChildren(el).filter { axRole($0) == "AXRow" }
+            if !rows.isEmpty {
+                for row in rows { walk(row, depth + 1) }
+                if let last = parts.last, !last.hasSuffix("\n") {
+                    parts.append("\n")
+                }
+                return
+            }
+        }
+        if role == "AXRow" {
+            let cells = axChildren(el)
+            var wroteCell = false
+            for cell in cells {
+                let beforeCount = parts.count
+                walk(cell, depth + 1)
+                if parts.count > beforeCount {
+                    if wroteCell {
+                        parts.insert(" | ", at: beforeCount)
+                    }
+                    wroteCell = true
+                }
+            }
+            if wroteCell, let last = parts.last, !last.hasSuffix("\n") {
+                parts.append("\n")
+            }
+            return
+        }
         let kids = axChildren(el)
         // Treat multi-child containers or AXList as block boundaries; avoid breaking inline bold/link spans
         let isBlock = (role == "AXList") || (role == "AXGroup" && kids.count > 1 && !axHasClass(el, "ui-16yb5cb"))
@@ -2143,16 +2174,50 @@ func normalizeAlnum(_ text: String) -> String {
     return String(lower.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
 }
 
-func snapshotMatchesTurnNeedle(_ snap: WindowSnapshot, _ needle: String) -> Bool {
-    let normNeedle = normalizeAlnum(String(needle.prefix(64)))
-    if normNeedle.count < 4 { return true }
-    let targetSlice = normNeedle.count > 48 ? String(normNeedle.prefix(48)) : normNeedle
-    // Prefer visible user turns (from bottom up, immune to top-truncation in long chats)
-    for t in snap.turns.reversed() where t.role == "user" {
-        if normalizeAlnum(t.text).contains(targetSlice) { return true }
+func hasFingerprintNeedles(verifyTurn: String?, verifyReplies: [String]) -> Bool {
+    if let vt = verifyTurn, normalizeAlnum(String(vt.prefix(64))).count >= 4 {
+        return true
     }
-    for t in snap.turns.reversed() {
-        if normalizeAlnum(t.text).contains(targetSlice) { return true }
+    return verifyReplies.contains { normalizeAlnum($0).count >= 12 }
+}
+
+func snapshotMatchesFingerprint(_ snap: WindowSnapshot, verifyTurn: String?, verifyReplies: [String] = []) -> Bool {
+    let rawTurn = (verifyTurn ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let normTurn = normalizeAlnum(String(rawTurn.prefix(64)))
+    let turnSlice = normTurn.count >= 4 ? (normTurn.count > 48 ? String(normTurn.prefix(48)) : normTurn) : ""
+
+    let replySlices: [String] = verifyReplies.compactMap { raw in
+        let n = normalizeAlnum(raw)
+        guard n.count >= 12 else { return nil }
+        return n.count > 64 ? String(n.suffix(64)) : n
+    }
+
+    if turnSlice.isEmpty && replySlices.isEmpty { return true }
+
+    let userTurns = snap.turns.filter { $0.role == "user" }
+    if !turnSlice.isEmpty {
+        // Prefer visible user turns (from bottom up)
+        for t in userTurns.reversed() {
+            if normalizeAlnum(t.text).contains(turnSlice) { return true }
+        }
+        if userTurns.isEmpty {
+            for t in snap.turns.reversed() {
+                if normalizeAlnum(t.text).contains(turnSlice) { return true }
+            }
+        }
+    }
+
+    if !replySlices.isEmpty {
+        // Bottom assistant reply stays mounted even when long tool runs / AskQuestion continuations
+        // scroll the last user prompt above a virtualized transcript scroller.
+        let recentAsst = snap.turns.filter { $0.role == "assistant" }.suffix(2).reversed().map { normalizeAlnum($0.text) }
+        for rs in replySlices {
+            // Require a distinctive reply slice (>=24 alnum chars) if contradicting visible user turns exist.
+            let allowed = userTurns.isEmpty || turnSlice.isEmpty || rs.count >= 24
+            if allowed && recentAsst.contains(where: { $0.contains(rs) }) {
+                return true
+            }
+        }
     }
     return false
 }
@@ -2199,6 +2264,7 @@ func openChatInWindow(
     rank: Int? = nil,
     forceSwitch: Bool = false,
     verifyTurn: String? = nil,
+    verifyReplies: [String] = [],
     restoreFocus: Bool
 ) -> OpenChatOutcome {
     let allItems = adapter.listChats(window: window)
@@ -2240,10 +2306,20 @@ func openChatInWindow(
             extra: ["available": Array(allItems.prefix(30).map { $0.title })]
         )
     }
-    let target: ChatItem
+
+    let hasFp = hasFingerprintNeedles(verifyTurn: verifyTurn, verifyReplies: verifyReplies)
+    let maxProbeCandidates = 5
+    let candidateIndices: [Int]
     if matches.count > 1 {
         if let r = rank, r >= 0, r < matches.count {
-            target = matches[r]
+            if hasFp {
+                let others = (0..<matches.count).filter { $0 != r }
+                candidateIndices = Array(([r] + others).prefix(maxProbeCandidates))
+            } else {
+                candidateIndices = [r]
+            }
+        } else if hasFp {
+            candidateIndices = Array(0..<min(matches.count, maxProbeCandidates))
         } else {
             return OpenChatOutcome(
                 ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
@@ -2254,134 +2330,195 @@ func openChatInWindow(
             )
         }
     } else {
-        target = matches[0]
+        candidateIndices = [0]
     }
+
+    let primaryTarget = matches[candidateIndices[0]]
     let alreadyActive = !forceSwitch && (snap.chatTitle.isEmpty
-        ? target.selected
-        : chatTitlesMatch(snap.chatTitle, target.title))
+        ? primaryTarget.selected
+        : chatTitlesMatch(snap.chatTitle, primaryTarget.title))
     if alreadyActive {
         return OpenChatOutcome(
-            ok: true, alreadyOpen: true, openedTitle: target.title, snapshot: snap,
+            ok: true, alreadyOpen: true, openedTitle: primaryTarget.title, snapshot: snap,
             error: nil, errorClass: nil, hint: nil, extra: [:]
         )
     }
+
+    // If only one matching sidebar row exists and the window is already on it, re-clicking it cannot change chats.
+    if forceSwitch && hasFp && candidateIndices.count == 1 && chatTitlesMatch(snap.chatTitle, primaryTarget.title) {
+        return OpenChatOutcome(
+            ok: false, alreadyOpen: true, openedTitle: primaryTarget.title, snapshot: snap,
+            error: "Window is already showing '\(primaryTarget.title)' but its transcript did not satisfy the session fingerprint.",
+            errorClass: "session_drifted",
+            hint: "Switch back to the original session manually or run 'rebind --session <handle>'.",
+            extra: ["expectedChat": cleanQuery, "actualChat": snap.chatTitle, "fingerprintMismatch": true]
+        )
+    }
+
     let restoreCtx = WindowRestoreContext.capture(targetApp: app, targetWindow: window)
-    var opened = false
     var usedMouseClick = false
-    AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
-    Thread.sleep(forTimeInterval: 0.10)
-    if target.pressable {
-        opened = AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+    var sawFingerprintMismatch = false
+    var lastAfter = snap
+    var anyOpened = false
+
+    func transcriptContentChanged(_ candidate: WindowSnapshot, from prev: WindowSnapshot) -> Bool {
+        return !candidate.turns.isEmpty && (
+            candidate.latestReply != prev.latestReply || candidate.turns.count != prev.turns.count
+        )
     }
 
-    let trimmedVerify = (verifyTurn ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    func didSwitchChat(_ candidate: WindowSnapshot) -> Bool {
-        guard chatTitlesMatch(candidate.chatTitle, target.title) else { return false }
-        if !forceSwitch { return true }
-        if !trimmedVerify.isEmpty {
-            return !candidate.turns.isEmpty && snapshotMatchesTurnNeedle(candidate, trimmedVerify)
-        }
-        return candidate.latestReply != snap.latestReply || candidate.turns.count != snap.turns.count
-    }
-
-    var after = snap
-    var switched = false
-    if opened {
-        let maxAttempts = forceSwitch ? 6 : 8
-        for _ in 0..<maxAttempts {
-            Thread.sleep(forTimeInterval: 0.18)
-            after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
-            if didSwitchChat(after) {
-                switched = true
-                break
-            }
+    func finishRestoreIfNeeded() {
+        if restoreFocus && usedMouseClick {
+            restoreCtx.restoreFocusNow()
+            restoreCtx.restoreMinimizedAndHidden()
         }
     }
 
-    // Fallback to real mouse click when non-pressable OR when AXPress on a scrolled-out/duplicate row did not switch chats
-    if !switched || (forceSwitch && !target.pressable) {
-        if !CGPreflightPostEventAccess() {
-            if !target.pressable {
-                return OpenChatOutcome(
-                    ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
-                    error: "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
-                    errorClass: "permission",
-                    hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
-                    extra: [:]
-                )
+    for candIdx in candidateIndices {
+        let target = matches[candIdx]
+        let beforeTry = lastAfter
+        var opened = false
+        var switched = false
+        var switchedToWrongDuplicate = false
+
+        func didSwitchChat(_ candidate: WindowSnapshot) -> Bool {
+            guard chatTitlesMatch(candidate.chatTitle, target.title) else { return false }
+            if hasFp {
+                return !candidate.turns.isEmpty && snapshotMatchesFingerprint(candidate, verifyTurn: verifyTurn, verifyReplies: verifyReplies)
             }
-        } else if activateWindowAndVerifyFrontmost(app: app, window: window) {
-            usedMouseClick = true
-            // Re-acquire the row AX element after window activation/unminimize so stale handles never click at (0,0).
-            var clickRowEl = target.element
-            let freshItems = adapter.listChats(window: window)
-            let freshFiltered: [ChatItem]
-            if !cleanWs.isEmpty {
-                let f = freshItems.filter {
-                    !$0.workspace.isEmpty && (
-                        $0.workspace.caseInsensitiveCompare(cleanWs) == .orderedSame ||
-                        $0.workspace.localizedCaseInsensitiveContains(cleanWs) ||
-                        cleanWs.localizedCaseInsensitiveContains($0.workspace)
+            if !forceSwitch { return true }
+            return candidate.latestReply != snap.latestReply || candidate.turns.count != snap.turns.count
+        }
+
+        AXUIElementPerformAction(target.element, "AXScrollToVisible" as CFString)
+        Thread.sleep(forTimeInterval: 0.10)
+        if target.pressable {
+            opened = AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+            if opened { anyOpened = true }
+        }
+
+        var after = beforeTry
+        if opened {
+            let maxAttempts = (forceSwitch || hasFp) ? 5 : 8
+            for attempt in 0..<maxAttempts {
+                Thread.sleep(forTimeInterval: 0.18)
+                after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+                if didSwitchChat(after) {
+                    switched = true
+                    break
+                }
+                if hasFp && attempt >= 1 && chatTitlesMatch(after.chatTitle, target.title) && transcriptContentChanged(after, from: beforeTry) {
+                    switchedToWrongDuplicate = true
+                    sawFingerprintMismatch = true
+                    break
+                }
+            }
+        }
+
+        // Fallback to real mouse click when non-pressable OR when AXPress did not switch chats at all.
+        if !switched && !switchedToWrongDuplicate {
+            if !CGPreflightPostEventAccess() {
+                if !target.pressable {
+                    finishRestoreIfNeeded()
+                    return OpenChatOutcome(
+                        ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                        error: "macOS keyboard-event permission not granted to driver (CGPreflightPostEventAccess=false); this chat list needs a real mouse click",
+                        errorClass: "permission",
+                        hint: "Run 'python3 scripts/agent_controller.py grant-accessibility' to guide the user through consent, or use --transport cli.",
+                        extra: [:]
                     )
                 }
-                freshFiltered = f.isEmpty ? freshItems : f
-            } else {
-                freshFiltered = freshItems
-            }
-            let freshMatches = freshFiltered.filter { $0.title.caseInsensitiveCompare(target.title) == .orderedSame }
-            if let r = rank, r >= 0, r < freshMatches.count {
-                clickRowEl = freshMatches[r].element
-            } else if let first = freshMatches.first {
-                clickRowEl = first.element
-            }
+            } else if activateWindowAndVerifyFrontmost(app: app, window: window) {
+                usedMouseClick = true
+                // Re-acquire the row AX element after window activation/unminimize so stale handles never click at (0,0).
+                var clickRowEl = target.element
+                let freshItems = adapter.listChats(window: window)
+                let freshFiltered: [ChatItem]
+                if !cleanWs.isEmpty {
+                    let f = freshItems.filter {
+                        !$0.workspace.isEmpty && (
+                            $0.workspace.caseInsensitiveCompare(cleanWs) == .orderedSame ||
+                            $0.workspace.localizedCaseInsensitiveContains(cleanWs) ||
+                            cleanWs.localizedCaseInsensitiveContains($0.workspace)
+                        )
+                    }
+                    freshFiltered = f.isEmpty ? freshItems : f
+                } else {
+                    freshFiltered = freshItems
+                }
+                let freshExact = freshFiltered.filter { $0.title.caseInsensitiveCompare(target.title) == .orderedSame }
+                let freshMatches = freshExact.isEmpty ? freshFiltered.filter { $0.title.localizedCaseInsensitiveContains(cleanQuery) } : freshExact
+                if candIdx >= 0 && candIdx < freshMatches.count {
+                    clickRowEl = freshMatches[candIdx].element
+                } else if let first = freshMatches.first {
+                    clickRowEl = first.element
+                }
 
-            AXUIElementPerformAction(clickRowEl, "AXScrollToVisible" as CFString)
-            Thread.sleep(forTimeInterval: 0.25)
-            let titleClickTarget = findFirst(clickRowEl, maxDepth: 6, maxNodes: 20, match: {
-                guard axRole($0) == "AXStaticText" else { return false }
-                let f = axWindowFrame($0)
-                return f.width > 4 && f.height > 4 && !axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            })
-            if clickCenter(of: titleClickTarget ?? clickRowEl) {
-                opened = true
-                for attempt in 0..<12 {
-                    Thread.sleep(forTimeInterval: 0.2)
-                    after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
-                    if didSwitchChat(after) { switched = true; break }
-                    if attempt == 4 && !target.pressable {
-                        sendKey(36)
+                AXUIElementPerformAction(clickRowEl, "AXScrollToVisible" as CFString)
+                Thread.sleep(forTimeInterval: 0.25)
+                let titleClickTarget = findFirst(clickRowEl, maxDepth: 6, maxNodes: 20, match: {
+                    guard axRole($0) == "AXStaticText" else { return false }
+                    let f = axWindowFrame($0)
+                    return f.width > 4 && f.height > 4 && !axValueStr($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                })
+                if clickCenter(of: titleClickTarget ?? clickRowEl) {
+                    opened = true
+                    anyOpened = true
+                    let clickAttempts = (candidateIndices.count > 1) ? 8 : 12
+                    for attempt in 0..<clickAttempts {
+                        Thread.sleep(forTimeInterval: 0.2)
+                        after = adapter.inspectWindow(app: app, window: window, index: snap.windowIndex)
+                        if didSwitchChat(after) { switched = true; break }
+                        if hasFp && attempt >= 1 && chatTitlesMatch(after.chatTitle, target.title) && transcriptContentChanged(after, from: beforeTry) {
+                            switchedToWrongDuplicate = true
+                            sawFingerprintMismatch = true
+                            break
+                        }
+                        if attempt == 4 && !target.pressable {
+                            sendKey(36)
+                        }
                     }
                 }
-            }
-        } else {
-            restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
-            if !target.pressable {
-                return OpenChatOutcome(
-                    ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
-                    error: "Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.",
-                    errorClass: "target_error", hint: nil, extra: [:]
-                )
+            } else {
+                restoreWindowStateIfNeeded(restoreCtx, window: window, restoreFocus: restoreFocus)
+                if !target.pressable {
+                    return OpenChatOutcome(
+                        ok: false, alreadyOpen: false, openedTitle: "", snapshot: snap,
+                        error: "Refused to click: could not confirm \(snap.appName) window '\(snap.windowTitle)' became frontmost.",
+                        errorClass: "target_error", hint: nil, extra: [:]
+                    )
+                }
             }
         }
+
+        lastAfter = after
+        if opened && switched {
+            finishRestoreIfNeeded()
+            return OpenChatOutcome(
+                ok: true, alreadyOpen: false, openedTitle: target.title, snapshot: after,
+                error: nil, errorClass: nil, hint: nil, extra: [:]
+            )
+        }
     }
-    if restoreFocus && usedMouseClick {
-        restoreCtx.restoreFocusNow()
-        restoreCtx.restoreMinimizedAndHidden()
-    }
-    if opened && switched {
+
+    finishRestoreIfNeeded()
+    if hasFp && (sawFingerprintMismatch || (anyOpened && chatTitlesMatch(lastAfter.chatTitle, primaryTarget.title))) {
         return OpenChatOutcome(
-            ok: true, alreadyOpen: false, openedTitle: target.title, snapshot: after,
-            error: nil, errorClass: nil, hint: nil, extra: [:]
+            ok: false, alreadyOpen: false, openedTitle: primaryTarget.title, snapshot: lastAfter,
+            error: "Activated '\(primaryTarget.title)' but no matching sidebar chat satisfied the session fingerprint.",
+            errorClass: "session_drifted",
+            hint: "Switch back to the original session manually or run 'rebind --session <handle>'.",
+            extra: ["expectedChat": cleanQuery, "actualChat": lastAfter.chatTitle, "fingerprintMismatch": true]
         )
     }
     return OpenChatOutcome(
-        ok: false, alreadyOpen: false, openedTitle: target.title, snapshot: after,
-        error: "Activated '\(target.title)' but the window did not switch to that chat",
+        ok: false, alreadyOpen: false, openedTitle: primaryTarget.title, snapshot: lastAfter,
+        error: "Activated '\(primaryTarget.title)' but the window did not switch to that chat",
         errorClass: "target_error", hint: nil, extra: [:]
     )
 }
 
-/// Shared pre-action Chat Title + Turn Fingerprint Guard used by send, wait, and click.
+/// Shared pre-action Chat Title + Turn/Reply Fingerprint Guard used by send, wait, click, and answer.
 func ensureExpectedChat(
     adapter: DesktopAppAdapter,
     app: NSRunningApplication,
@@ -2391,6 +2528,7 @@ func ensureExpectedChat(
     expectedWorkspace: String?,
     chatRank: Int?,
     verifyTurn: String?,
+    verifyReplies: [String] = [],
     restoreCtx: WindowRestoreContext,
     restoreFocus: Bool
 ) -> (snapshot: WindowSnapshot, chatRebound: Bool) {
@@ -2400,7 +2538,8 @@ func ensureExpectedChat(
     if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatTitlesMatch(snap.chatTitle, exp) {
         let rebindRes = openChatInWindow(
             adapter: adapter, app: app, window: window, snap: snap,
-            query: exp, workspace: expectedWorkspace, rank: chatRank, verifyTurn: verifyTurn, restoreFocus: false
+            query: exp, workspace: expectedWorkspace, rank: chatRank,
+            verifyTurn: verifyTurn, verifyReplies: verifyReplies, restoreFocus: false
         )
         if !rebindRes.ok {
             if restoreFocus {
@@ -2426,12 +2565,13 @@ func ensureExpectedChat(
     }
 
     // Content fingerprint verification: catches duplicate-title chats (same sidebar title, different session!)
-    if let vt = verifyTurn, !vt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-       !snap.turns.isEmpty, !snapshotMatchesTurnNeedle(snap, vt) {
+    if hasFingerprintNeedles(verifyTurn: verifyTurn, verifyReplies: verifyReplies),
+       !snap.turns.isEmpty, !snapshotMatchesFingerprint(snap, verifyTurn: verifyTurn, verifyReplies: verifyReplies) {
         if let exp = expectedChat, !isPlaceholderChatTitle(exp), !chatRebound {
             let forceRes = openChatInWindow(
                 adapter: adapter, app: app, window: window, snap: snap,
-                query: exp, workspace: expectedWorkspace, rank: chatRank, forceSwitch: true, verifyTurn: vt, restoreFocus: false
+                query: exp, workspace: expectedWorkspace, rank: chatRank,
+                forceSwitch: true, verifyTurn: verifyTurn, verifyReplies: verifyReplies, restoreFocus: false
             )
             if forceRes.ok {
                 snap = forceRes.snapshot
@@ -2439,7 +2579,7 @@ func ensureExpectedChat(
                 if restoreFocus { restoreCtx.restoreFocusNow() }
             }
         }
-        if !snap.turns.isEmpty && !snapshotMatchesTurnNeedle(snap, vt) {
+        if !snap.turns.isEmpty && !snapshotMatchesFingerprint(snap, verifyTurn: verifyTurn, verifyReplies: verifyReplies) {
             if restoreFocus {
                 restoreCtx.restoreFocusNow()
                 restoreCtx.restoreMinimizedAndHidden()
@@ -2448,7 +2588,7 @@ func ensureExpectedChat(
             if let exp = expectedChat, !exp.isEmpty { driftExtra["expectedChat"] = exp }
             if let ws = expectedWorkspace, !ws.isEmpty { driftExtra["expectedWorkspace"] = ws }
             fail(
-                "Session drifted: window chat '\(snap.chatTitle)' does not match the bound session's last prompt fingerprint (possible duplicate-title chat).",
+                "Session drifted: window chat '\(snap.chatTitle)' does not match the bound session's transcript fingerprint (possible duplicate-title chat).",
                 hint: "Switch back to the original session manually or run 'rebind --session <handle>' and verify.",
                 errorClass: "session_drifted",
                 extra: driftExtra
@@ -2472,6 +2612,7 @@ struct ChatGuardOptions {
     let expectedWorkspace: String?
     let chatRank: Int?
     let verifyTurn: String?
+    let verifyReplies: [String]
     let waitSec: Int
     let stallSec: Int
     let watchFile: String?
@@ -2483,6 +2624,7 @@ struct ChatGuardOptions {
             expectedWorkspace: argVal("--expected-workspace"),
             chatRank: argVal("--chat-rank").flatMap { Int($0) },
             verifyTurn: argVal("--verify-turn"),
+            verifyReplies: argVals("--verify-reply"),
             waitSec: Int(argVal("--wait") ?? "\(defaultWaitSec)") ?? defaultWaitSec,
             stallSec: Int(argVal("--stall-timeout") ?? "120") ?? 120,
             watchFile: argVal("--watch-file"),
@@ -2778,20 +2920,23 @@ func cmdOpenChat() {
     let wsFilter = argVal("--workspace")
     let rankFilter = argVal("--rank").flatMap { Int($0) }
     let verifyTurn = argVal("--verify-turn")
+    let verifyReplies = argVals("--verify-reply")
     let restoreFocus = !hasFlag("--no-restore-focus")
     let (adapter, app, win, snap) = resolveAppAndWindow(appKey: appKey, windowFilter: argVal("--window"))
-    let forceSw = (verifyTurn != nil && !snap.turns.isEmpty && !snapshotMatchesTurnNeedle(snap, verifyTurn!))
+    let hasFp = hasFingerprintNeedles(verifyTurn: verifyTurn, verifyReplies: verifyReplies)
+    let forceSw = (hasFp && !snap.turns.isEmpty && !snapshotMatchesFingerprint(snap, verifyTurn: verifyTurn, verifyReplies: verifyReplies))
     let res = openChatInWindow(
         adapter: adapter, app: app, window: win, snap: snap,
-        query: query, workspace: wsFilter, rank: rankFilter, forceSwitch: forceSw, verifyTurn: verifyTurn, restoreFocus: restoreFocus
+        query: query, workspace: wsFilter, rank: rankFilter,
+        forceSwitch: forceSw, verifyTurn: verifyTurn, verifyReplies: verifyReplies, restoreFocus: restoreFocus
     )
     if !res.ok {
         fail(res.error ?? "Failed to open chat '\(query)'", hint: res.hint, errorClass: res.errorClass, extra: res.extra)
     }
-    if let vt = verifyTurn, !vt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-       !res.snapshot.turns.isEmpty, !snapshotMatchesTurnNeedle(res.snapshot, vt) {
+    if hasFp, !res.snapshot.turns.isEmpty,
+       !snapshotMatchesFingerprint(res.snapshot, verifyTurn: verifyTurn, verifyReplies: verifyReplies) {
         fail(
-            "Opened chat '\(res.openedTitle)' but its transcript did not match expected turn fingerprint.",
+            "Opened chat '\(res.openedTitle)' but its transcript did not match expected session fingerprint.",
             hint: "Switch back to the original session manually (duplicate-title sidebar collision).",
             errorClass: "session_drifted",
             extra: ["expectedChat": query, "actualChat": res.snapshot.chatTitle, "fingerprintMismatch": true]
@@ -2888,7 +3033,7 @@ func cmdClick() {
     let (snap, chatRebound) = ensureExpectedChat(
         adapter: adapter, app: app, window: win, initialSnap: initialSnap,
         expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
-        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+        verifyTurn: opts.verifyTurn, verifyReplies: opts.verifyReplies, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
     )
 
     // Safety invariant: when both --action-id and --label are supplied, require BOTH to match (guards against stale indices).
@@ -3110,7 +3255,7 @@ func cmdAnswer() {
     let (snap, chatRebound) = ensureExpectedChat(
         adapter: adapter, app: app, window: win, initialSnap: initialSnap,
         expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
-        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+        verifyTurn: opts.verifyTurn, verifyReplies: opts.verifyReplies, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
     )
 
     guard let pq = snap.pendingQuestion else {
@@ -3351,7 +3496,7 @@ func cmdSend() {
     let (snap, chatRebound) = ensureExpectedChat(
         adapter: adapter, app: app, window: win, initialSnap: initialSnap,
         expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
-        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+        verifyTurn: opts.verifyTurn, verifyReplies: opts.verifyReplies, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
     )
 
     guard snap.hasChatPanel else {
@@ -3455,7 +3600,7 @@ func cmdWait() {
     let (snap, chatRebound) = ensureExpectedChat(
         adapter: adapter, app: app, window: win, initialSnap: initialSnap,
         expectedChat: opts.expectedChat, expectedWorkspace: opts.expectedWorkspace, chatRank: opts.chatRank,
-        verifyTurn: opts.verifyTurn, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
+        verifyTurn: opts.verifyTurn, verifyReplies: opts.verifyReplies, restoreCtx: restoreCtx, restoreFocus: opts.restoreFocus
     )
     let sig0 = adapter.inspectTurnSignal(window: win)
     let baseline: TurnSignal? = argVal("--baseline-count").flatMap { Int($0) }.map { count in

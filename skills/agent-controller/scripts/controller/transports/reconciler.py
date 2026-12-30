@@ -17,7 +17,9 @@ from ..models import (
     ReconciledTurn,
     copy_diagnostic_fields,
     driver_error_class,
+    extract_reply_fingerprints,
     is_placeholder_chat_title,
+    norm_alnum,
 )
 
 
@@ -65,16 +67,59 @@ class DesktopTurnReconciler:
             expected_chat = ""
 
         verify_turn: str | None = None
-        if include_verify_turn and int(rec.get("turns_completed") or 0) > 0:
-            last_p = str(rec.get("last_sent_prompt") or "").strip()
-            if last_p:
-                verify_turn = last_p[:64]
+        verify_replies: tuple[str, ...] = ()
+        if include_verify_turn:
+            store_user = ""
+            store_reply = ""
+            if native_sid:
+                read_fn = getattr(self._store(), "read_native_session", None)
+                if callable(read_fn):
+                    snap = read_fn(target=rec["target"], session_id=str(native_sid), turns_limit=2)
+                    if isinstance(snap, dict) and snap.get("ok"):
+                        for t in reversed(snap.get("turns") or []):
+                            role = t.get("role")
+                            txt = str(t.get("text") or "").strip()
+                            if role == "assistant" and txt and not store_reply:
+                                store_reply = txt
+                            elif role == "user" and txt and not store_user:
+                                store_user = txt
+                            if store_user and store_reply:
+                                break
+                        if not store_reply and snap.get("latest_reply"):
+                            store_reply = str(snap["latest_reply"]).strip()
+
+            if int(rec.get("turns_completed") or 0) > 0:
+                last_p = str(rec.get("last_sent_prompt") or "").strip()
+                if last_p:
+                    verify_turn = last_p[:64]
+            if not verify_turn and store_user:
+                verify_turn = store_user[:64]
+
+            store_fps = extract_reply_fingerprints(store_reply, max_needles=3)
+            cached_fps = extract_reply_fingerprints(str(rec.get("last_reply_fingerprint") or ""), max_needles=1)
+            combined: list[str] = []
+            seen_keys: set[str] = set()
+            if cached_fps:
+                c_norm = norm_alnum(cached_fps[0])
+                if not store_reply or (c_norm and c_norm[-48:] in norm_alnum(store_reply)):
+                    # Keep DOM-captured tail first when it still belongs to the latest store reply
+                    # (DOM tail never contains hidden thinking summaries appended in JSONL exports).
+                    combined.append(cached_fps[0])
+                    if c_norm:
+                        seen_keys.add(c_norm[-48:])
+            for fp in store_fps:
+                key = norm_alnum(fp)[-48:]
+                if key not in seen_keys and len(combined) < 3:
+                    seen_keys.add(key)
+                    combined.append(fp)
+            verify_replies = tuple(combined)
 
         return ChatGuard(
             expected_chat=expected_chat or None,
             expected_workspace=ws or None,
             chat_rank=rank,
             verify_turn=verify_turn,
+            verify_replies=verify_replies,
         )
 
     def bind_session_id_early(
@@ -220,6 +265,7 @@ class DesktopTurnReconciler:
                 workspace=guard.expected_workspace,
                 rank=guard.chat_rank,
                 verify_turn=verify_turn,
+                verify_replies=guard.verify_replies,
                 restore_focus=bool(rec.get("restore_focus", True)),
             )
             if o_rc == 0 and snap.get("ok"):

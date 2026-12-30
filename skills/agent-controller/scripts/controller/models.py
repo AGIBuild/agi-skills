@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,48 @@ DRIVER_DIAGNOSTIC_KEYS: tuple[str, ...] = (
 )
 
 _PLACEHOLDER_TITLES = frozenset(("", "new agent", "new chat", "new session"))
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
+def norm_alnum(text: str) -> str:
+    return "".join(ch.lower() for ch in text if ch.isalnum())
+
+
+def extract_reply_fingerprints(text: str | None, *, max_needles: int = 3) -> tuple[str, ...]:
+    """Extract distinctive bottom-of-viewport reply tail fingerprints compatible with AX DOM text.
+
+    Samples up to `max_needles` non-table trailing paragraphs (bottom-up) so Grok Build's trailing
+    collapsed thinking summaries in JSONL transcripts never mask the visible bottom DOM paragraph.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ()
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", raw) if p.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for para in reversed(paragraphs):
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip() and not ln.strip().startswith("|")]
+        if not lines:
+            continue
+        cleaned = " ".join(_MD_LINK_RE.sub(r"\1", " ".join(lines)).split())
+        if not cleaned:
+            continue
+        tail = cleaned[-96:].strip()
+        norm = norm_alnum(tail)
+        if len(norm) < 12:
+            continue
+        key = norm[-48:]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tail)
+        if len(out) >= max_needles:
+            break
+    if out:
+        return tuple(out)
+    cleaned_all = " ".join(_MD_LINK_RE.sub(r"\1", raw).split())
+    tail_all = cleaned_all[-96:].strip()
+    return (tail_all,) if len(norm_alnum(tail_all)) >= 12 else ()
 
 
 @dataclass(frozen=True)
@@ -49,6 +92,7 @@ class ChatGuard:
     expected_workspace: str | None = None
     chat_rank: int | None = None
     verify_turn: str | None = None
+    verify_replies: tuple[str, ...] = ()
 
     def to_driver_args(self, *, for_open_chat: bool = False) -> list[str]:
         args: list[str] = []
@@ -60,6 +104,9 @@ class ChatGuard:
             args += ["--rank" if for_open_chat else "--chat-rank", str(self.chat_rank)]
         if self.verify_turn:
             args += ["--verify-turn", self.verify_turn]
+        for needle in self.verify_replies:
+            if needle:
+                args += ["--verify-reply", needle]
         return args
 
 

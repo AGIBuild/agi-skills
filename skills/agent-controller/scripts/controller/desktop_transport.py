@@ -567,6 +567,7 @@ def desktop_send(
     expected_workspace: str | None = None,
     chat_rank: int | None = None,
     verify_turn: str | None = None,
+    verify_replies: tuple[str, ...] | list[str] = (),
     verify: str | None = None,
     wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
     stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
@@ -579,6 +580,7 @@ def desktop_send(
         expected_workspace=expected_workspace,
         chat_rank=chat_rank,
         verify_turn=verify_turn,
+        verify_replies=tuple(verify_replies),
     )
     return DEFAULT_DRIVER_CLIENT.send(
         target=target,
@@ -602,6 +604,7 @@ def desktop_click(
     expected_workspace: str | None = None,
     chat_rank: int | None = None,
     verify_turn: str | None = None,
+    verify_replies: tuple[str, ...] | list[str] = (),
     action_id: str | None = None,
     label: str | None = None,
     wait_sec: int = 0,
@@ -614,6 +617,7 @@ def desktop_click(
         expected_workspace=expected_workspace,
         chat_rank=chat_rank,
         verify_turn=verify_turn,
+        verify_replies=tuple(verify_replies),
     )
     return DEFAULT_DRIVER_CLIENT.click(
         target=target,
@@ -636,6 +640,7 @@ def desktop_answer(
     expected_workspace: str | None = None,
     chat_rank: int | None = None,
     verify_turn: str | None = None,
+    verify_replies: tuple[str, ...] | list[str] = (),
     options: list[str] | tuple[str, ...] = (),
     text: str | None = None,
     skip: bool = False,
@@ -650,6 +655,7 @@ def desktop_answer(
         expected_workspace=expected_workspace,
         chat_rank=chat_rank,
         verify_turn=verify_turn,
+        verify_replies=tuple(verify_replies),
     )
     return DEFAULT_DRIVER_CLIENT.answer(
         target=target,
@@ -678,9 +684,15 @@ def desktop_open_chat(
     workspace: str | None = None,
     rank: int | None = None,
     verify_turn: str | None = None,
+    verify_replies: tuple[str, ...] | list[str] = (),
     restore_focus: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    guard = ChatGuard(expected_workspace=workspace, chat_rank=rank, verify_turn=verify_turn)
+    guard = ChatGuard(
+        expected_workspace=workspace,
+        chat_rank=rank,
+        verify_turn=verify_turn,
+        verify_replies=tuple(verify_replies),
+    )
     return DEFAULT_DRIVER_CLIENT.open_chat(
         target=target,
         title=title,
@@ -715,6 +727,7 @@ def desktop_wait(
     expected_workspace: str | None = None,
     chat_rank: int | None = None,
     verify_turn: str | None = None,
+    verify_replies: tuple[str, ...] | list[str] = (),
     wait_sec: int = DEFAULT_DESKTOP_TIMEOUT_SEC,
     stall_timeout_sec: int = DEFAULT_DESKTOP_STALL_TIMEOUT_SEC,
     watch_file: str | None = None,
@@ -726,6 +739,7 @@ def desktop_wait(
         expected_workspace=expected_workspace,
         chat_rank=chat_rank,
         verify_turn=verify_turn,
+        verify_replies=tuple(verify_replies),
     )
     return DEFAULT_DRIVER_CLIENT.wait(
         target=target,

@@ -22,6 +22,7 @@ from ..models import (
     driver_error_class,
     emit_error,
     emit_json,
+    extract_reply_fingerprints,
     is_placeholder_chat_title,
     prune_empty,
 )
@@ -193,17 +194,34 @@ class DesktopSessionTransport(SessionTransport):
         )
         return EXIT_OK
 
+    @staticmethod
+    def _record_reply_fingerprint(rec: dict[str, Any], reply: str, res: dict[str, Any]) -> None:
+        if res.get("driftedWhileWaiting") or driver_error_class(res) == "session_drifted":
+            return
+        # Prefer live DOM latestReply tail (exact visible AX text without hidden thinking summaries);
+        # fall back to reconciled store reply when DOM reply was absent.
+        dom_fps = extract_reply_fingerprints(str(res.get("latestReply") or ""), max_needles=1)
+        if dom_fps:
+            rec["last_reply_fingerprint"] = dom_fps[0]
+            return
+        fps = extract_reply_fingerprints(reply, max_needles=1)
+        if fps:
+            rec["last_reply_fingerprint"] = fps[0]
+
     def _snapshot_pre_turn_store(self, rec: dict[str, Any]) -> tuple[int | None, set[str]]:
         existing_sid = rec.get("target_session_id")
         if not existing_sid:
             return None, set()
-        pre_snap = self._store().read_native_session(
+        read_fn = getattr(self._store(), "read_native_session", None)
+        if not callable(read_fn):
+            return None, set()
+        pre_snap = read_fn(
             target=rec["target"],
             session_id=existing_sid,
             turns_limit=1,
             include_subagents=True,
         )
-        if not pre_snap.get("ok"):
+        if not isinstance(pre_snap, dict) or not pre_snap.get("ok"):
             return None, set()
         before_turns = int(pre_snap.get("turn_count") or 0)
         before_subs = {str(s.get("id")) for s in (pre_snap.get("subagents") or []) if s.get("id")}
@@ -257,6 +275,7 @@ class DesktopSessionTransport(SessionTransport):
             expected_workspace=guard.expected_workspace,
             chat_rank=guard.chat_rank,
             verify_turn=guard.verify_turn,
+            verify_replies=guard.verify_replies,
             verify=getattr(args, "verify", None),
             wait_sec=0 if split_early_bind else wait_sec,
             stall_timeout_sec=stall_sec,
@@ -281,6 +300,7 @@ class DesktopSessionTransport(SessionTransport):
                     expected_workspace=guard.expected_workspace,
                     chat_rank=guard.chat_rank,
                     verify_turn=guard.verify_turn,
+                    verify_replies=guard.verify_replies,
                     verify=getattr(args, "verify", None),
                     wait_sec=wait_sec,
                     stall_timeout_sec=stall_sec,
@@ -391,6 +411,7 @@ class DesktopSessionTransport(SessionTransport):
             and driver_error_class(res) != "session_drifted"
         ):
             rec["chat_title"] = res["chatTitle"]
+        self._record_reply_fingerprint(rec, outcome.reply, res)
         self._repo.save(rec)
 
         self._repo.append_ledger(
@@ -522,6 +543,7 @@ class DesktopSessionTransport(SessionTransport):
                 expected_workspace=guard.expected_workspace,
                 chat_rank=guard.chat_rank,
                 verify_turn=guard.verify_turn,
+                verify_replies=guard.verify_replies,
                 wait_sec=wait_sec,
                 stall_timeout_sec=stall_sec,
                 watch_file=str(watch_path) if watch_path else None,
@@ -530,6 +552,7 @@ class DesktopSessionTransport(SessionTransport):
             )
             outcome = self._reconciler.finalize_turn(rec, res, rc)
 
+        self._record_reply_fingerprint(rec, outcome.reply, outcome.driver_res)
         self._repo.save(rec)
         rc, res = outcome.exit_code, outcome.driver_res
         max_chars = resolve_max_reply_chars(rec, args)
@@ -594,6 +617,7 @@ class DesktopSessionTransport(SessionTransport):
             expected_workspace=guard.expected_workspace,
             chat_rank=guard.chat_rank,
             verify_turn=guard.verify_turn,
+            verify_replies=guard.verify_replies,
             wait_sec=args.wait,
             stall_timeout_sec=stall_sec,
             watch_file=str(watch_path) if watch_path else None,
@@ -608,6 +632,7 @@ class DesktopSessionTransport(SessionTransport):
         if "latestReply" in res or res.get("driftedWhileWaiting"):
             outcome = self._reconciler.finalize_turn(rec, res, rc)
             rc, res, turn_error = outcome.exit_code, outcome.driver_res, outcome.turn_error
+            self._record_reply_fingerprint(rec, outcome.reply, res)
             self._repo.save(rec)
             max_chars = resolve_max_reply_chars(rec, args)
             bounded, truncated, reply_file = self.bound_reply(
@@ -706,7 +731,22 @@ class DesktopSessionTransport(SessionTransport):
         stall_arg = getattr(args, "stall_timeout", None)
         stall_sec = stall_arg if stall_arg is not None else DEFAULT_DESKTOP_STALL_TIMEOUT_SEC
         watch_path = self._store().native_watch_path(rec["target"], rec.get("target_session_id"))
+        _, before_subagent_ids = self._snapshot_pre_turn_store(rec)
         guard = self._reconciler.resolve_guard(rec, include_verify_turn=True)
+
+        prev_pending = rec.get("pending")
+        existing_pending = PendingTurn.from_dict(prev_pending)
+        if not no_submit:
+            # AskQuestion continuation updates the current assistant turn in-place without adding a new user
+            # JSONL turn, so keep before_turns=None and rely on prompt needle + store_covers_dom_reply().
+            rec["pending"] = PendingTurn(
+                needle=existing_pending.needle or str(rec.get("last_sent_prompt") or "")[:80] or str(guard.verify_turn or ""),
+                since=time.time(),
+                before_turns=None,
+                before_subagents=tuple(sorted(before_subagent_ids)),
+                baseline=None,
+            ).to_dict()
+            self._repo.save(rec)
 
         rc, res = self._drv().desktop_answer(
             target=rec["target"],
@@ -719,11 +759,19 @@ class DesktopSessionTransport(SessionTransport):
             expected_workspace=guard.expected_workspace,
             chat_rank=guard.chat_rank,
             verify_turn=guard.verify_turn,
+            verify_replies=guard.verify_replies,
             wait_sec=wait_sec,
             stall_timeout_sec=stall_sec,
             watch_file=str(watch_path) if watch_path else None,
             restore_focus=bool(rec.get("restore_focus", True)),
         )
+
+        if not no_submit and not res.get("answered"):
+            if prev_pending is None:
+                rec.pop("pending", None)
+            else:
+                rec["pending"] = prev_pending
+            self._repo.save(rec)
 
         out: dict[str, Any] = {
             "ok": bool(res.get("ok")),
@@ -737,6 +785,14 @@ class DesktopSessionTransport(SessionTransport):
         if "latestReply" in res or res.get("driftedWhileWaiting"):
             outcome = self._reconciler.finalize_turn(rec, res, rc)
             rc, res, turn_error = outcome.exit_code, outcome.driver_res, outcome.turn_error
+            if (
+                res.get("chatTitle")
+                and not is_placeholder_chat_title(res.get("chatTitle"))
+                and not res.get("driftedWhileWaiting")
+                and driver_error_class(res) != "session_drifted"
+            ):
+                rec["chat_title"] = res["chatTitle"]
+            self._record_reply_fingerprint(rec, outcome.reply, res)
             self._repo.save(rec)
             max_chars = resolve_max_reply_chars(rec, args)
             bounded, truncated, reply_file = self.bound_reply(
@@ -857,13 +913,15 @@ class DesktopSessionTransport(SessionTransport):
 
         restore_focus = not bool(args.no_restore_focus) if args.no_restore_focus else bool(rec.get("restore_focus", True))
         if chat_title:
+            keep_verify = not args.session_id and not likely_different_chat
             rc, snap = self._drv().desktop_open_chat(
                 target=desktop_target,
                 title=chat_title,
                 window=target_window,
                 workspace=guard.expected_workspace,
                 rank=guard.chat_rank if not args.chat_title else None,
-                verify_turn=guard.verify_turn if (not args.session_id and not likely_different_chat) else None,
+                verify_turn=guard.verify_turn if keep_verify else None,
+                verify_replies=guard.verify_replies if keep_verify else (),
                 restore_focus=restore_focus,
             )
         else:
@@ -914,10 +972,12 @@ class DesktopSessionTransport(SessionTransport):
             )
             rec.pop("pending", None)
             rec.pop("last_sent_prompt", None)
+            rec.pop("last_reply_fingerprint", None)
         elif sid_changed:
             rec["target_session_id"] = args.session_id
             rec.pop("pending", None)
             rec.pop("last_sent_prompt", None)
+            rec.pop("last_reply_fingerprint", None)
         elif native_sid:
             rec["target_session_id"] = native_sid
         if guard.expected_workspace and not rec.get("workspace"):
